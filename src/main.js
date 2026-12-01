@@ -9,6 +9,7 @@ const syncPackages = require('./sync/packages');
 const syncBackground = require('./sync/background');
 const siteApi = require('./sync/remote-api');
 const account = require('./sync/account');
+const notifications = require('./sync/notifications');
 
 // Starting and stopping are looked up on the module at each call rather than
 // bound here, so tests can make them fail (e.g. a stop that leaves the servers
@@ -65,6 +66,23 @@ account.configure({
   openExternal: url => shell.openExternal(url),
   canReachSite: () => !isDevMode() || Boolean(process.env.HAMICHLOL_SITE_URL)
 });
+
+// The notifications of the account, announced by the system
+notifications.configure({
+  dataPath: () => getPaths().dataPath,
+  notify: ({ title, body }) => {
+    const { Notification } = electron;
+    if (!Notification || !Notification.isSupported()) {
+      return;
+    }
+    const shown = new Notification({ title, body });
+    shown.on('click', () => showNotificationsWindow());
+    shown.show();
+  }
+});
+
+// The window that lists the notifications, while it is open
+let notificationsWindow = null;
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -125,8 +143,13 @@ function setupApp() {
     }
     // Stop servers left running by a previous run that crashed or was killed
     cleanupStaleProcesses().catch(error => console.error('Failed to clean up leftover servers:', error));
+    // Notifications of Windows name the app by this id (the installer sets the same)
+    if (process.platform === 'win32' && app.setAppUserModelId) {
+      app.setAppUserModelId('com.hamichlol.offline');
+    }
     createWindow();
     syncState();
+    followAccount();
     // Which MediaWiki release a download or an upgrade would get, for the
     // setup screen, when one is to come; without a connection the pinned one
     // is named, and nothing waits for it
@@ -171,6 +194,7 @@ function setupApp() {
     event.preventDefault();
     isQuitting = true;
     account.cancelLogin();
+    notifications.stop();
     try {
       await serverManager.stopServers();
     } catch (error) {
@@ -183,8 +207,16 @@ function setupApp() {
   serverManager.events.on('change', () => syncState());
   // The work an import leaves for the background starts, moves on or ends
   syncBackground.events.on('change', () => syncState());
-  // Logged in or out, or a login starts or ends
-  account.events.on('change', () => syncState());
+  // Logged in or out, or a login starts or ends; notifications are checked
+  // while the user is logged in
+  account.events.on('change', () => {
+    followAccount();
+    syncState();
+  });
+  notifications.events.on('change', () => {
+    syncState();
+    sendNotifications();
+  });
 }
 
 function sendToPage(channel, message) {
@@ -205,7 +237,9 @@ function currentState() {
     // The background work of imports: { phase, label, pending, lastError }
     syncWork: syncBackground.getStatus(),
     // The account on the site (see account.getStatus)
-    account: account.getStatus()
+    account: account.getStatus(),
+    // Its notifications, without the list (see notifications.getStatus)
+    notifications: notificationSummary()
   };
 }
 
@@ -365,6 +399,57 @@ const operations = {
   }, 'Failed to import pages')
 };
 
+// Check the notifications while the user is logged in
+function followAccount() {
+  if (account.getStatus().loggedIn) {
+    notifications.start();
+  } else {
+    notifications.stop();
+  }
+}
+
+function notificationSummary() {
+  const { loggedIn, unread, lastCheck, checking, problem } = notifications.getStatus();
+  return { loggedIn, unread, lastCheck, checking, problem };
+}
+
+function sendNotifications() {
+  if (notificationsWindow && !notificationsWindow.isDestroyed()) {
+    notificationsWindow.webContents.send('notifications-changed', notifications.getStatus());
+  }
+}
+
+function showNotificationsWindow() {
+  if (notificationsWindow && !notificationsWindow.isDestroyed()) {
+    if (notificationsWindow.isMinimized()) {
+      notificationsWindow.restore();
+    }
+    notificationsWindow.focus();
+    return;
+  }
+  const window = new BrowserWindow({
+    width: 460,
+    height: 600,
+    minWidth: 320,
+    minHeight: 300,
+    title: 'הודעות מאתר המכלול',
+    backgroundColor: WINDOW_BACKGROUND,
+    autoHideMenuBar: true,
+    webPreferences: { nodeIntegration: true, contextIsolation: false }
+  });
+  notificationsWindow = window;
+  window.on('page-title-updated', event => event.preventDefault());
+  // Links never open inside it: notifications open in the system browser
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', event => event.preventDefault());
+  window.loadFile(path.join(__dirname, 'renderer', 'notifications.html'));
+  window.on('closed', () => {
+    if (notificationsWindow === window) {
+      notificationsWindow = null;
+    }
+  });
+}
+
 // Log in to the site in the user's browser, and say how it went
 async function loginToSite() {
   try {
@@ -439,6 +524,7 @@ const menuActions = {
   login: () => loginToSite(),
   cancelLogin: () => account.cancelLogin(),
   logout: () => account.logout(),
+  showNotifications: () => showNotificationsWindow(),
   quit: () => app.quit(),
   wikiHome: () => wikiView.goHome(),
   wikiBack: () => wikiView.goBack(),
@@ -487,7 +573,8 @@ function updateMenu(status = getStatus()) {
       upgrade: status.upgrade,
       syncBlocked: status.syncBlocked,
       devMode: status.devMode,
-      account: account.getStatus()
+      account: account.getStatus(),
+      notifications: notificationSummary()
     },
     menuActions
   );
@@ -504,6 +591,23 @@ if (app.requestSingleInstanceLock()) {
 
 // IPC handlers for communication with renderer process
 ipcMain.handle('get-status', () => currentState());
+
+// The notifications window, and the bell in the wiki bar
+ipcMain.handle('show-notifications', () => showNotificationsWindow());
+ipcMain.handle('notifications-state', () => notifications.getStatus());
+ipcMain.handle('notifications-check', () => notifications.checkNow().then(() => notifications.getStatus()));
+ipcMain.handle('notifications-mark-all-read', () => notifications.markAllRead());
+// Open a notification in the system browser (only pages of the site; see
+// notifications.toItem) and mark it read
+ipcMain.handle('notifications-open', async (event, id) => {
+  const item = notifications.find(id);
+  if (!item) {
+    return false;
+  }
+  notifications.markRead([item.id]);
+  await shell.openExternal(item.url);
+  return true;
+});
 
 ipcMain.handle('download-servers', () => operations.download());
 

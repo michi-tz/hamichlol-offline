@@ -7,11 +7,11 @@
 
 const APP_NAME = 'המכלול אופליין';
 
-// `state`: { installed, running, busy, wikiShown, upgrade, syncBlocked, devMode, account }
+// `state`: { installed, running, busy, wikiShown, upgrade, syncBlocked, devMode, account, notifications }
 //   (upgrade: { from, to } or null; syncBlocked: getStatus().syncBlocked;
-//   account: sync/account's getStatus())
+//   account: sync/account's getStatus(); notifications: { loggedIn, unread })
 // `actions`: start, stop, restart, upgrade, retrySettings, importFile, login,
-//   cancelLogin, logout, quit, wikiHome,
+//   cancelLogin, logout, showNotifications, quit, wikiHome,
 //   wikiBack, wikiForward, wikiReload, wikiOpenExternal, zoomIn, zoomOut,
 //   zoomReset, toggleDevTools, about, openDataFolder
 function buildMenuTemplate(state, actions, { platform = process.platform } = {}) {
@@ -94,6 +94,7 @@ function buildMenuTemplate(state, actions, { platform = process.platform } = {})
     label: 'סנכרון',
     submenu: [
       accountItem(state.account, actions),
+      notificationsItem(state.notifications, actions),
       { type: 'separator' },
       { id: 'importFile', label: 'ייבוא דפים מקובץ ייצוא של האתר...', enabled: canImport, click: () => actions.importFile() },
       { type: 'separator' },
@@ -162,6 +163,18 @@ function accountItem(account, actions) {
     label = 'התחברות לאתר המכלול (לא במצב פיתוח)';
   }
   return { id: 'account', label, enabled: Boolean(status.available), click: () => actions.login() };
+}
+
+// The notifications of the account on the site, with the number of unread ones
+function notificationsItem(notifications, actions) {
+  const loggedIn = Boolean(notifications && notifications.loggedIn);
+  const unread = loggedIn ? notifications.unread : 0;
+  return {
+    id: 'notifications',
+    label: unread ? `הודעות מהאתר (${unread} שלא נקראו)` : 'הודעות מהאתר',
+    enabled: loggedIn,
+    click: () => actions.showNotifications()
+  };
 }
 
 // Find a menu item (or submenu) of a template by its id, for tests and updates

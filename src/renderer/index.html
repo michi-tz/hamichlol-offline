@@ -541,6 +541,25 @@
       margin: 0 4px;
     }
 
+    .notifications-btn { position: relative; }
+    .notifications-btn[hidden] { display: none; }
+    .notifications-count {
+      position: absolute;
+      top: 1px;
+      inset-inline-start: 1px;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 8px;
+      background: var(--danger);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 16px;
+      text-align: center;
+    }
+    .notifications-count[hidden] { display: none; }
+
     .icon-btn {
       width: 34px;
       height: 34px;
@@ -711,6 +730,10 @@
       <svg class="bar-status-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5"/><path d="M12 16.5v.01"/></svg>
       <span class="bar-status-text" id="serversIndicatorText"><span class="bar-status-label">השרתים פועלים</span><bdi class="bar-status-detail" dir="auto"></bdi></span>
     </div>
+    <button type="button" class="icon-btn notifications-btn" id="notificationsBtn" title="הודעות מאתר המכלול" aria-label="הודעות מאתר המכלול" hidden>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg>
+      <span class="notifications-count" id="notificationsCount" hidden></span>
+    </button>
     <button type="button" class="icon-btn" id="wikiExternalBtn" title="פתח בדפדפן חיצוני" aria-label="פתח בדפדפן חיצוני">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
     </button>
@@ -1106,6 +1129,7 @@
       setLoading(retrySettingsBtn, busy === 'retrySettings');
 
       showServersIndicator();
+      showNotificationsButton(state.notifications);
 
       if (busy) {
         setStatus(busyText(busy), 'busy');
@@ -1122,6 +1146,22 @@
       }
       return state;
     }
+
+    // The notifications of the user's account on the site: a bell with the
+    // number of unread ones, while the user is logged in
+    const notificationsBtn = document.getElementById('notificationsBtn');
+    const notificationsCount = document.getElementById('notificationsCount');
+    function showNotificationsButton(status) {
+      const loggedIn = Boolean(status && status.loggedIn);
+      notificationsBtn.hidden = !loggedIn;
+      const unread = loggedIn ? status.unread : 0;
+      notificationsCount.hidden = unread === 0;
+      notificationsCount.textContent = unread > 99 ? '99+' : String(unread);
+      const label = unread ? `הודעות מאתר המכלול: ${unread} שלא נקראו` : 'הודעות מאתר המכלול';
+      notificationsBtn.title = status && status.problem ? `${label}\n${status.problem}` : label;
+      notificationsBtn.setAttribute('aria-label', label);
+    }
+    notificationsBtn.addEventListener('click', () => ipcRenderer.invoke('show-notifications'));
 
     // Ask the main process for the current state and draw it
     async function refreshView(newState) {

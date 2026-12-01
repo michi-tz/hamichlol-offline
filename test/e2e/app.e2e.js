@@ -206,6 +206,51 @@ describe('Application window (dev mode)', function() {
       await clickMenuItem('account');
       expect(await menuItem('account')).to.include({ label: 'התחברות לאתר המכלול...' });
     });
+
+    it('should list the notifications in a window of their own, as text, and open them in the browser', async function() {
+      site.notifications = [{
+        id: 7,
+        timestamp: { utciso8601: '2026-12-01T10:00:00Z' },
+        agent: { name: 'עורך' },
+        '*': {
+          header: '<img src=x onerror="window.injected=1"><strong>עורך</strong> הזכיר אותך',
+          body: 'בדף השיחה',
+          links: { primary: { url: `${site.url}/w/index.php?title=Talk:X` } }
+        }
+      }];
+      await app.evaluate(({ shell, dialog }) => {
+        global.openedExternally = [];
+        dialog.showMessageBox = async () => ({ response: 0 });
+        shell.openExternal = async url => {
+          if (url.includes('/oauth2/authorize')) {
+            await fetch(url, { redirect: 'follow' });
+          } else {
+            global.openedExternally.push(url);
+          }
+        };
+      });
+      await clickMenuItem('account');
+      for (let i = 0; i < 100 && (await menuItem('notifications')).label !== 'הודעות מהאתר (1 שלא נקראו)'; i++) {
+        await page.waitForTimeout(100);
+      }
+      expect(await menuItem('notifications')).to.include({ label: 'הודעות מהאתר (1 שלא נקראו)', enabled: true });
+      // The bell of the wiki bar shows the number as well
+      await page.waitForFunction(() => !document.getElementById('notificationsBtn').hidden);
+      expect(await page.textContent('#notificationsCount')).to.equal('1');
+
+      const opening = app.waitForEvent('window');
+      await clickMenuItem('notifications');
+      const list = await opening;
+      await list.waitForSelector('li button');
+      expect(await list.textContent('li .header')).to.equal('עורך הזכיר אותך');
+      expect(await list.evaluate(() => window.injected)).to.be.undefined;
+
+      await list.click('li button');
+      expect(await openedExternally()).to.deep.equal([`${site.url}/w/index.php?title=Talk:X`]);
+      await list.waitForSelector('li button.read');
+      expect((await menuItem('notifications')).label).to.equal('הודעות מהאתר');
+      await page.waitForFunction(() => document.getElementById('notificationsCount').hidden);
+    });
   });
 
   describe('First run', function() {
