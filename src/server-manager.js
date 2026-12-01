@@ -1867,10 +1867,18 @@ async function stopMysql() {
 
 // Stop all servers
 async function stopServers() {
-  // Maintenance scripts first, while their database still runs
+  // Maintenance scripts first, while their database still runs: those the
+  // hooks stop, then any other (an import in progress)
   for (const hook of [...beforeStopHooks]) {
     try {
       await hook();
+    } catch (error) {
+      console.error(`Failed to stop a maintenance script: ${error.message}`);
+    }
+  }
+  for (const child of [...maintenanceChildren]) {
+    try {
+      await terminate(child);
     } catch (error) {
       console.error(`Failed to stop a maintenance script: ${error.message}`);
     }
@@ -1922,9 +1930,14 @@ async function stopServers() {
 //
 // The sync features run MediaWiki's maintenance scripts (importDump,
 // refreshLinks, ...) on the wiki while its servers run. Some run for hours in
-// the background; whatever stops the servers stops them first (see
-// beforeStop), so none is left writing to a database that is going away.
+// the background. stopServers() stops every one of them before it stops the
+// servers (and calls the beforeStop hooks before that, so the background work
+// knows it was stopped and does not start again), so none is left writing to
+// a database that is going away.
 // ---------------------------------------------------------------------------
+
+// The maintenance scripts running now
+const maintenanceChildren = new Set();
 
 // Kept from the output of a maintenance script, for its error message: the end
 // of the output tells why it failed
@@ -1982,6 +1995,8 @@ function startMaintenance(script, args, { label = script, onOutput, input } = {}
     child.once('close', () => input.destroy());
     input.pipe(child.stdin);
   }
+  maintenanceChildren.add(child);
+  child.once('close', () => maintenanceChildren.delete(child));
   let output = '';
   const collect = chunk => {
     const text = chunk.toString();

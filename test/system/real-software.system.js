@@ -14,6 +14,7 @@
 
 const { describe, it, before, after } = require('mocha');
 const { expect } = require('chai');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
@@ -45,6 +46,10 @@ const FIXTURE = {
     ''
   ].join('\n')]
 };
+
+// The SHA-1 of a revision's text, as exports carry it (in base 36). importDump
+// compares it to tell a revision it already has.
+const sha1Base36 = text => BigInt(`0x${crypto.createHash('sha1').update(text).digest('hex')}`).toString(36).padStart(31, '0');
 
 const CONFIG = {
   dbName: 'hamichlol_test',
@@ -268,6 +273,7 @@ describe('Real installed software', function() {
       <model>wikitext</model>
       <format>text/x-wiki</format>
       <text xml:space="preserve">${escape(text)}</text>
+      <sha1>${sha1Base36(text)}</sha1>
     </revision>
   </page>
 `;
@@ -309,6 +315,46 @@ ${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיוב
     // Never attributed to a local user
     const revisions = await api(`action=query&prop=revisions&rvprop=user&titles=${encodeURIComponent('ערך מיובא')}`);
     expect(Object.values(revisions.query.pages)[0].revisions[0].user).to.match(/^imported>/);
+  });
+
+  // The history of a page, oldest first: [{ user, content }]
+  async function history(title) {
+    const { query } = await api(`action=query&prop=revisions&rvprop=user|content&rvslots=main&formatversion=2&rvlimit=50&rvdir=newer&titles=${encodeURIComponent(title)}`);
+    return query.pages[0].revisions.map(revision => ({ user: revision.user, content: revision.slots.main.content }));
+  }
+
+  it('should skip pages already imported at the same revision', async function() {
+    const syncPackages = require('../../src/sync/packages');
+    const before = await history('ערך מיובא');
+    const result = await syncPackages.importExportFile(path.join(dataDir, 'ייצוא מהאתר.xml'));
+    expect(result).to.include({ pages: 2, added: 0, updated: 0 });
+    expect(await history('ערך מיובא')).to.deep.equal(before);
+  });
+
+  it('should keep a local edit current when an older revision of the site is imported after it', async function() {
+    const syncPackages = require('../../src/sync/packages');
+    const mediaWikiPath = getPaths().mediaWikiPath;
+    execFileSync(systemTools.findSystemPhp().exe, [path.join(mediaWikiPath, 'maintenance', 'run.php'), 'edit', '--user', CONFIG.adminUser, 'ערך מיובא'], {
+      cwd: mediaWikiPath,
+      input: 'עריכה מקומית',
+      env: { ...process.env, HAMICHLOL_DB_PORT: String(ports.mysqlPort) }
+    });
+    // A newer revision of the site, made before the local edit
+    const file = path.join(dataDir, 'ייצוא מאוחר יותר.xml');
+    fs.writeFileSync(file, fs.readFileSync(path.join(dataDir, 'ייצוא מהאתר.xml'), 'utf8')
+      .replace('<id>90002</id>', '<id>90005</id>')
+      .replace(/<timestamp>2026-11-20T10:00:00Z<\/timestamp>(?=[\s\S]*?צפרדעון)/, '<timestamp>2026-11-21T10:00:00Z</timestamp>')
+      .replace('צפרדעון {{', 'צפרדעון מעודכן {{')
+      .replace(sha1Base36('צפרדעון {{בדיקת ייבוא|פרמטר}} [[קטגוריה:ייבוא בדיקה]]'),
+        sha1Base36('צפרדעון מעודכן {{בדיקת ייבוא|פרמטר}} [[קטגוריה:ייבוא בדיקה]]')));
+
+    await syncPackages.importExportFile(file);
+
+    const revisions = await history('ערך מיובא');
+    expect(revisions.map(revision => revision.content)).to.have.lengthOf(3);
+    expect(revisions[revisions.length - 1]).to.deep.equal({ user: CONFIG.adminUser, content: 'עריכה מקומית' });
+    expect(revisions[1].content).to.include('צפרדעון מעודכן');
+    expect(await waitFor(() => !require('../../src/sync/background').isRunning(), 240000)).to.be.true;
   });
 
   it('should listen on the loopback interface only', async function() {

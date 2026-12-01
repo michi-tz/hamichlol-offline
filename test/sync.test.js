@@ -428,6 +428,22 @@ describe('Sync: importing an export into the wiki', function() {
     expect(state().pending).to.be.null;
   });
 
+  it('should stop an import in progress before the servers stop', async function() {
+    await serverManager.startServers();
+    process.env.FAKE_PHP_HANG_SCRIPT = 'importDump';
+    const importing = importExportFile(exportFile).catch(e => e);
+    expect(await waitFor(() => scripts().includes('importDump'))).to.be.true;
+
+    await serverManager.stopServers();
+    const error = await importing;
+    expect(error).to.be.an('error');
+    expect(error.message).to.include('ייבוא הדפים (importDump.php) נכשל');
+    expect(serverManager.getStatus().running).to.be.false;
+    // The pages it may have imported still get their links at the next start
+    expect(state().pending).to.include({ refreshLinks: true });
+    expect(syncState.readPages(tempDir)).to.deep.equal({});
+  });
+
   it('should do nothing in the background for a wiki without pages', async function() {
     await serverManager.startServers();
     process.env.FAKE_PHP_MAX_PAGE_ID = 'none';
