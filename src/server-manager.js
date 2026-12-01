@@ -119,6 +119,36 @@ function setFetch(implementation) {
   fetchImpl = implementation;
 }
 
+// Sent with every download. Wikimedia's servers (MediaWiki's releases) refuse
+// requests that look automated without naming the program that sends them
+// (their User-Agent policy: a name, a version and a way to reach its authors).
+let downloadUserAgent = null;
+
+function setUserAgent(value) {
+  downloadUserAgent = value;
+}
+
+function downloadOptions(options = {}) {
+  return downloadUserAgent ? { ...options, headers: { ...(options.headers || {}), 'User-Agent': downloadUserAgent } } : options;
+}
+
+// A server that refuses because of too many requests (HTTP 429). Trying its
+// other addresses at once would only make it worse.
+class RateLimitedError extends Error {
+  constructor(url, retryAfter) {
+    const host = (() => {
+      try {
+        return new URL(url).host;
+      } catch (error) {
+        return url;
+      }
+    })();
+    const wait = Number(retryAfter) > 0 ? ` (בעוד ${Math.ceil(Number(retryAfter) / 60)} דקות לפחות)` : '';
+    super(`השרת ${host} מגביל כרגע הורדות מהמחשב הזה (HTTP 429). אפשר לנסות שוב מאוחר יותר${wait}`);
+    this.host = host;
+  }
+}
+
 // Downloaded PHP releases that can be used: complete folders (php.exe and the
 // php.ini written after unpacking) of the pinned branch, newest first. One
 // older than the pinned release still runs (a computer may be offline), and is
@@ -983,7 +1013,10 @@ function getStatus() {
 // Windows, a scanner can keep a freshly written archive with thousands of
 // entries (MediaWiki) locked for minutes, without reporting anything.
 async function downloadFile(url) {
-  const response = await fetchImpl(url, { redirect: 'follow' });
+  const response = await fetchImpl(url, downloadOptions({ redirect: 'follow' }));
+  if (response.status === 429) {
+    throw new RateLimitedError(url, response.headers && response.headers.get('retry-after'));
+  }
   if (!response.ok || !response.body) {
     throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
   }
@@ -992,12 +1025,26 @@ async function downloadFile(url) {
 
 async function downloadFirstAvailable(urls) {
   let lastError = null;
+  const limited = new Set();
   for (const url of urls) {
+    let host;
+    try {
+      host = new URL(url).host;
+    } catch (error) {
+      host = url;
+    }
+    // Not again from a server that just asked to be left alone
+    if (limited.has(host)) {
+      continue;
+    }
     try {
       console.log(`Downloading ${url}`);
       return await downloadFile(url);
     } catch (error) {
       console.error(`Download failed from ${url}: ${error.message}`);
+      if (error instanceof RateLimitedError) {
+        limited.add(error.host);
+      }
       lastError = error;
     }
   }
@@ -1099,7 +1146,7 @@ async function fetchReleaseList(url) {
     }, RELEASES_TIMEOUT_MS);
   });
   try {
-    const response = await Promise.race([fetchImpl(url, { redirect: 'follow', signal: controller.signal }), timeout]);
+    const response = await Promise.race([fetchImpl(url, downloadOptions({ redirect: 'follow', signal: controller.signal })), timeout]);
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
@@ -2830,6 +2877,7 @@ async function upgradeMediaWiki() {
 module.exports = {
   setDataPath,
   setFetch,
+  setUserAgent,
   dbServerArgs,
   bufferPoolSizeMb,
   getPaths,
@@ -2871,6 +2919,7 @@ module.exports = {
     latestPhpRelease,
     newestMediaWikiInListing,
     latestMediaWikiRelease,
+    setUserAgent,
     recoverFromFailedPhp,
     setPhpCheck,
     removeOlderPhp,

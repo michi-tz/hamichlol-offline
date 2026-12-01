@@ -55,7 +55,11 @@ setDataPath(process.env.HAMICHLOL_DATA_DIR || path.join(app.getPath('userData'),
 // proxy and the certificates configured on the computer, which matters behind
 // content filters and corporate proxies.
 setFetch((url, options) => net.fetch(url, options));
+// Named in every download, as Wikimedia's servers require (see server-manager)
+serverManager.setUserAgent(`HamichlolOffline/${app.getVersion()} (desktop app)`);
 siteApi.setFetch((url, options) => net.fetch(url, options));
+// Named in every download, as Wikimedia's servers require (see server-manager)
+serverManager.setUserAgent(`HamichlolOffline/${app.getVersion()} (desktop app)`);
 siteApi.setUserAgent(`HamichlolOffline/${app.getVersion()} (desktop app)`);
 
 // The account on the site. In dev mode the app reaches no site, unless it is

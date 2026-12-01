@@ -41,6 +41,8 @@ describe('Downloads', function() {
   let requests;    // URL paths requested, in order
   let redirects;   // URL path -> path it redirects to
   let truncated;   // URL paths whose download is cut off half-way
+  let limited;     // URL paths answered with 429 Too Many Requests
+  let userAgents;  // the User-Agent of each request, in order
   let restoreEnv;
   let savedUrls;
   let savedPhpReleases;
@@ -49,6 +51,12 @@ describe('Downloads', function() {
   before(async function() {
     server = http.createServer((request, response) => {
       requests.push(request.url);
+      userAgents.push(request.headers['user-agent']);
+      if (limited.has(request.url)) {
+        response.writeHead(429, { 'Retry-After': '600', 'Content-Type': 'text/plain' });
+        response.end('We suspect this request is automated');
+        return;
+      }
       if (redirects[request.url]) {
         response.writeHead(302, { Location: redirects[request.url] });
         response.end();
@@ -86,6 +94,8 @@ describe('Downloads', function() {
     requests = [];
     redirects = {};
     truncated = new Set();
+    limited = new Set();
+    userAgents = [];
     savedUrls = {};
     for (const [name, entry] of Object.entries(DOWNLOADS)) {
       savedUrls[name] = entry.urls;
@@ -537,6 +547,28 @@ describe('Downloads', function() {
     beforeEach(function() {
       useArchives();
       createDatabaseFolder();
+    });
+
+    it('should name the app in every download, as Wikimedia\'s servers require', async function() {
+      _internal.setUserAgent('HamichlolOffline/9.9 (desktop app)');
+      try {
+        await downloadAsWindows();
+      } finally {
+        _internal.setUserAgent(null);
+      }
+      expect(userAgents).to.have.lengthOf(3);
+      expect(new Set(userAgents)).to.deep.equal(new Set(['HamichlolOffline/9.9 (desktop app)']));
+    });
+
+    it('should say when a server limits the downloads, and not ask it again at once', async function() {
+      limited.add('/mediawiki.zip');
+      DOWNLOADS.mediawiki.urls = [`${baseUrl}/mediawiki.zip`, `${baseUrl}/mediawiki-copy.zip`];
+      files['/mediawiki-copy.zip'] = files['/mediawiki.zip'];
+
+      const error = await downloadAsWindows().catch(e => e);
+
+      expect(error.message).to.include('מגביל כרגע הורדות').and.to.include('HTTP 429').and.to.include('10 דקות');
+      expect(requests.filter(url => url.startsWith('/mediawiki'))).to.deep.equal(['/mediawiki.zip']);
     });
 
     it('should download and set up all three components', async function() {
