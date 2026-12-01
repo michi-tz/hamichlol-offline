@@ -1267,6 +1267,7 @@
       }
       const panel = status && status.panel;
       const wasOpen = !panelEl.hidden;
+      const tabBefore = panelTab;
       panelEl.hidden = !(panel && panel.open);
       if (panel && panel.open) {
         panelTab = panel.tab;
@@ -1277,8 +1278,13 @@
           });
           panelTabs[panelTab].focus();
         }
+        // Only when it opened or its tab changed: any other state update
+        // leaves the list as it is (where it was scrolled, what has the focus)
+        if (!wasOpen || tabBefore !== panelTab) {
+          panelList.scrollTop = 0;
+          renderPanel();
+        }
       }
-      renderPanel();
     }
 
     const formatTime = iso => {
@@ -1286,10 +1292,16 @@
       return date && !Number.isNaN(date.getTime()) ? date.toLocaleString('he-IL', { dateStyle: 'short', timeStyle: 'short' }) : '';
     };
 
+    // Draw the panel from the list. The list is drawn again only when it
+    // changed (or the tab did), keeping where it was scrolled and, where it
+    // can, which item has the keyboard focus.
+    let drawnList = null;
     function renderPanel() {
       if (panelEl.hidden) {
         return;
       }
+      const scrolled = panelList.scrollTop;
+      const focusedId = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.id : null;
       const list = notificationList || { loggedIn: false, items: [], unreadBySection: { alert: 0, message: 0 } };
       for (const [section, tab] of Object.entries(panelTabs)) {
         const unread = list.unreadBySection ? list.unreadBySection[section] : 0;
@@ -1310,6 +1322,11 @@
       }
       panelCheckBtn.disabled = !list.loggedIn || list.checking;
       panelMarkAllBtn.disabled = !list.loggedIn || unread === 0;
+      const drawing = JSON.stringify([panelTab, list.loggedIn, Boolean(list.lastCheck), items]);
+      if (drawing === drawnList) {
+        return;
+      }
+      drawnList = drawing;
       panelList.textContent = '';
       if (list.loggedIn && items.length === 0 && list.lastCheck) {
         const empty = document.createElement('li');
@@ -1331,9 +1348,15 @@
             button.append(line);
           }
         }
+        button.dataset.id = item.id;
         button.addEventListener('click', () => ipcRenderer.invoke('notifications-open', item.id));
         entry.append(button);
         panelList.append(entry);
+      }
+      panelList.scrollTop = scrolled;
+      const focused = focusedId ? panelList.querySelector(`button[data-id="${CSS.escape(focusedId)}"]`) : null;
+      if (focused) {
+        focused.focus();
       }
     }
 

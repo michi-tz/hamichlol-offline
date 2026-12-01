@@ -228,6 +228,10 @@ function setupApp() {
   // while the user is logged in
   account.events.on('change', () => {
     followAccount();
+    // Nothing to show once logged out
+    if (!account.getStatus().loggedIn) {
+      closeNotifications();
+    }
     syncState();
   });
   notifications.events.on('change', () => {

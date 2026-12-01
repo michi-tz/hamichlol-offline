@@ -268,6 +268,25 @@ describe('Application window (dev mode)', function() {
       await page.keyboard.press('Escape');
       await page.waitForSelector('#notificationsPanel', { state: 'hidden' });
       expect((await viewInfo()).bounds).to.deep.equal(before.bounds);
+
+      // A long list stays where it was scrolled when the state changes
+      site.notifications = Array.from({ length: 25 }, (unused, index) => notice(100 + index, 'alert', `התראה ${index}`));
+      await page.click('#alertsBtn');
+      await page.click('#panelCheckBtn');
+      await page.waitForFunction(() => document.querySelectorAll('.panel-list button').length === 25);
+      await page.$eval('#panelList', list => {
+        list.scrollTop = list.scrollHeight;
+      });
+      const scrolled = await page.$eval('#panelList', list => list.scrollTop);
+      expect(scrolled).to.be.above(0);
+      await page.click('#panelCheckBtn');
+      await page.waitForFunction(() => !document.getElementById('panelCheckBtn').disabled);
+      expect(await page.$eval('#panelList', list => list.scrollTop)).to.equal(scrolled);
+
+      // Logging out closes the panel, and the wiki fills the window again
+      await clickMenuItem('account');
+      await page.waitForSelector('#notificationsPanel', { state: 'hidden' });
+      expect((await viewInfo()).bounds).to.deep.equal(before.bounds);
     });
   });
 

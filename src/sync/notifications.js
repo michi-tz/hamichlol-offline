@@ -192,6 +192,10 @@ async function check() {
       notformat: 'model',
       notsections: SECTIONS.join('|'),
       notgroupbysection: '1',
+      // Unread ones first in each kind, so that the counts cover them even
+      // when more than FETCH_LIMIT were read
+      notalertunreadfirst: '1',
+      notmessageunreadfirst: '1',
       notlimit: String(FETCH_LIMIT)
     });
     const state = userState(username);

@@ -85,7 +85,7 @@ describe('Sync: notifications from the site', function() {
 
     const request = site.requests.find(entry => entry.params.meta === 'notifications');
     expect(request.auth).to.be.a('string');
-    expect(request.params).to.include({ notformat: 'model', notprop: 'list|count', format: 'json', notgroupbysection: '1', notsections: 'alert|message' });
+    expect(request.params).to.include({ notformat: 'model', notprop: 'list|count', format: 'json', notgroupbysection: '1', notsections: 'alert|message', notalertunreadfirst: '1', notmessageunreadfirst: '1' });
     const status = notifications.getStatus();
     expect(status).to.include({ loggedIn: true, unread: 1, problem: null, checking: false });
     expect(status.items).to.have.lengthOf(2);
