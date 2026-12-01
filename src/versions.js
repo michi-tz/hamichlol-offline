@@ -27,9 +27,10 @@
 //   downloads, and what it downloads when the list cannot be read. There is no
 //   checksum to verify it against (the site publishes only GPG signatures); it
 //   comes from Wikimedia's own site over HTTPS.
-//   An installed wiki keeps its patch release: patch releases of a branch need
-//   no schema update, and the owner decided (December 2026) that a wiki is
-//   upgraded only to a new branch. Wikis of an older branch are upgraded in
+//   An installed wiki keeps its patch release: the owner decided (December
+//   2026) that a wiki is upgraded only to a new branch (MediaWiki's mailing
+//   list says patch releases of a branch need no update.php). Security fixes
+//   within the branch therefore do not reach an installed wiki. Wikis of an older branch are upgraded in
 //   place, on request (server-manager's upgradeMediaWiki, which runs
 //   update.php), to the newest release of this branch. A MediaWiki already
 //   installed on the computer is used only if it is of this branch.

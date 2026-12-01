@@ -193,6 +193,27 @@ describe('Upgrading an installed wiki', function() {
       expect(version()).to.equal(older);
     });
 
+    it('should refuse to upgrade a wiki of the app\'s branch to a newer patch release on request', async function() {
+      const { MEDIAWIKI_BRANCH } = require('../src/versions');
+      fs.writeFileSync(path.join(getPaths().mediaWikiPath, 'includes', 'Defines.php'), defines(NEW_VERSION));
+      fs.writeFileSync(path.join(tempDir, 'mediawiki-release.json'), JSON.stringify({ version: `${MEDIAWIKI_BRANCH}.99` }));
+      const savedReleases = DOWNLOADS.mediawiki.releases;
+      DOWNLOADS.mediawiki.releases = `${baseUrl}/mw/`;
+      let error;
+      try {
+        expect(getStatus().versions.mediawiki).to.equal(`${MEDIAWIKI_BRANCH}.99`);
+        expect(getStatus().upgrade).to.be.null;
+        error = await failure(upgradeMediaWiki());
+      } finally {
+        DOWNLOADS.mediawiki.releases = savedReleases;
+      }
+      expect(error.message).to.include('ורק מעבר לענף חדש');
+      // Refused before anything was downloaded or written
+      expect(requests).to.deep.equal([]);
+      expect(fs.existsSync(getPaths().upgradeJournal)).to.be.false;
+      expect(version()).to.equal(NEW_VERSION);
+    });
+
     it('should offer nothing when the version cannot be read', function() {
       fs.rmSync(path.join(getPaths().mediaWikiPath, 'includes', 'Defines.php'));
       expect(getStatus().upgrade).to.be.null;

@@ -1166,6 +1166,9 @@ function newestMediaWikiInListing(html) {
 // The release last seen on the list ({ version, url }), if it is of this
 // branch and not older than the pinned one; else null
 function knownMediaWikiRelease() {
+  if (!DOWNLOADS.mediawiki.releases) {
+    return null;
+  }
   let seen;
   try {
     seen = JSON.parse(fs.readFileSync(path.join(dataPath, MEDIAWIKI_RELEASE_FILE), 'utf8'));
@@ -1189,7 +1192,8 @@ function mediaWikiZipUrl(version) {
 // the pinned release. What it finds is kept for the status.
 async function latestMediaWikiRelease() {
   const { releases } = DOWNLOADS.mediawiki;
-  if (!releases) {
+  // Dev mode downloads nothing real
+  if (!releases || isDevMode()) {
     return null;
   }
   let newest;
@@ -2735,8 +2739,14 @@ async function upgradeMediaWiki() {
   // The tree that is carried over must hold the settings the database matches
   await recoverInterruptedSettingsUpdate();
   const from = readMediaWikiVersion(paths.mediaWikiPath);
-  // A wiki of this branch keeps its patch release (see versions.js)
-  if (numericVersion(from) && !isOlderBranch(from) && systemTools.compareVersions(numericVersion(from), DOWNLOADS.mediawiki.version) < 0) {
+  // A wiki of this branch keeps its patch release (see versions.js); refused
+  // before anything is asked of the network or written to the journal
+  if (numericVersion(from) && numericVersion(from).startsWith(`${MEDIAWIKI_BRANCH}.`)) {
+    // Up to date, or newer than any release known: said as such
+    const newest = mediaWikiDownloadVersion();
+    if (systemTools.compareVersions(numericVersion(from), newest) >= 0) {
+      checkUpgradeVersions(from, newest);
+    }
     throw new Error(`MediaWiki ${from} כבר מהענף ${MEDIAWIKI_BRANCH}, ורק מעבר לענף חדש משדרג ויקי מותקן`);
   }
   // Asked only when there is an upgrade to make

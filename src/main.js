@@ -113,9 +113,13 @@ function setupApp() {
     cleanupStaleProcesses().catch(error => console.error('Failed to clean up leftover servers:', error));
     createWindow();
     syncState();
-    // Which MediaWiki release a download would get, for the setup screen;
-    // without a connection the pinned one is named, and nothing waits for it
-    serverManager.checkMediaWikiRelease().then(() => syncState(), error => console.error('MediaWiki release check failed:', error.message));
+    // Which MediaWiki release a download or an upgrade would get, for the
+    // setup screen, when one is to come; without a connection the pinned one
+    // is named, and nothing waits for it
+    const startStatus = getStatus();
+    if (startStatus.tools.mediawiki.source === 'download' || startStatus.upgrade) {
+      serverManager.checkMediaWikiRelease().then(() => syncState(), error => console.error('MediaWiki release check failed:', error.message));
+    }
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
