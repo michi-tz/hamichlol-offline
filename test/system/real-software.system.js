@@ -279,7 +279,7 @@ describe('Real installed software', function() {
     <generator>MediaWiki ${version}</generator>
     <case>first-letter</case>
   </siteinfo>
-${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיובאת {{{1}}}')}${page('ערך מיובא', 0, 5002, 90002, 'מילתבדיקהייחודית {{בדיקת ייבוא|פרמטר}} [[קטגוריה:ייבוא בדיקה]]')}</mediawiki>
+${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיובאת {{{1}}}')}${page('ערך מיובא', 0, 5002, 90002, 'צפרדעון {{בדיקת ייבוא|פרמטר}} [[קטגוריה:ייבוא בדיקה]]')}</mediawiki>
 `;
     const file = path.join(dataDir, 'ייצוא מהאתר.xml');
     fs.writeFileSync(file, xml);
@@ -301,7 +301,10 @@ ${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיוב
     expect(members.query.categorymembers.map(member => member.title)).to.deep.equal(['ערך מיובא']);
     const used = await api(`action=query&prop=templates&titles=${encodeURIComponent('ערך מיובא')}`);
     expect(Object.values(used.query.pages)[0].templates.map(template => template.title)).to.include('תבנית:בדיקת ייבוא');
-    const search = await api(`action=query&list=search&srsearch=${encodeURIComponent('מילתבדיקהייחודית')}`);
+    // In the text, as Special:Search looks (the API's default looks elsewhere).
+    // MySQL's index spells every Hebrew letter in 6 characters, and drops words
+    // longer than 84: a word of more than 14 letters cannot be found.
+    const search = await api(`action=query&list=search&srwhat=text&srsearch=${encodeURIComponent('צפרדעון')}`);
     expect(search.query.search.map(hit => hit.title)).to.include('ערך מיובא');
     // Never attributed to a local user
     const revisions = await api(`action=query&prop=revisions&rvprop=user&titles=${encodeURIComponent('ערך מיובא')}`);
