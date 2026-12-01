@@ -4,6 +4,8 @@ const path = require('path');
 const serverManager = require('./server-manager');
 const { APP_NAME, buildMenuTemplate } = require('./menu');
 const { WikiView } = require('./wiki-view');
+const syncPackages = require('./sync/packages');
+const syncBackground = require('./sync/background');
 
 // Starting and stopping are looked up on the module at each call rather than
 // bound here, so tests can make them fail (e.g. a stop that leaves the servers
@@ -20,8 +22,9 @@ let isQuitting = false;
 
 // What the app is doing now, shared by the page, the menu and the wiki view.
 // `busy` is the operation in progress (only one at a time); `error` is the
-// failure of the last one: { action, message }.
-const appState = { busy: null, error: null };
+// failure of the last one: { action, message }. `progress` is what the
+// operation in progress is doing now, for those that say (the import).
+const appState = { busy: null, error: null, progress: null };
 // Whether the servers were running at the last update, to notice a crash
 let serversWereRunning = false;
 
@@ -156,6 +159,8 @@ function setupApp() {
 
   // A server that stops on its own (crash, killed from outside)
   serverManager.events.on('change', () => syncState());
+  // The work an import leaves for the background starts, moves on or ends
+  syncBackground.events.on('change', () => syncState());
 }
 
 function sendToPage(channel, message) {
@@ -167,7 +172,15 @@ function sendToPage(channel, message) {
 
 // Everything the page needs to draw itself
 function currentState() {
-  return { ...getStatus(), busy: appState.busy, error: appState.error, wikiShown: wikiView.isShown() };
+  return {
+    ...getStatus(),
+    busy: appState.busy,
+    error: appState.error,
+    progress: appState.progress,
+    wikiShown: wikiView.isShown(),
+    // The background work of imports: { phase, label, pending, lastError }
+    syncWork: syncBackground.getStatus()
+  };
 }
 
 // Bring the wiki view, the menu and the page in line with the servers' state.
@@ -179,6 +192,12 @@ function syncState() {
     appState.error = { action: 'crash', message: 'השרתים נעצרו באופן בלתי צפוי. אפשר להפעיל אותם שוב.' };
   }
   serversWereRunning = status.running;
+
+  // Work an import left (it goes on after a restart of the app); the
+  // operations stop it themselves when they need to
+  if (status.running && !appState.busy) {
+    syncBackground.start();
+  }
 
   if (status.running && mainWindow && !mainWindow.isDestroyed()) {
     wikiView.show(mainWindow, status.phpPort);
@@ -242,6 +261,7 @@ async function runOperation(action, task, errorLabel) {
     return { success: false, error: error.message };
   } finally {
     appState.busy = null;
+    appState.progress = null;
     // Servers started or stopped by the operation itself are no surprise
     serversWereRunning = getStatus().running;
     syncState();
@@ -305,8 +325,61 @@ const operations = {
       await serverManager.stopServers();
     }
     return startServers();
-  }, 'Failed to update the wiki settings')
+  }, 'Failed to update the wiki settings'),
+
+  // Import pages from an export of the site (Special:Export) into the wiki
+  importFile: file => runOperation('import', async () => {
+    const result = await syncPackages.importExportFile(file, {
+      onProgress: text => {
+        appState.progress = text;
+        syncState();
+      }
+    });
+    return { imported: result };
+  }, 'Failed to import pages')
 };
+
+function showMessage(options) {
+  const shown = mainWindow && !mainWindow.isDestroyed()
+    ? dialog.showMessageBox(mainWindow, options)
+    : dialog.showMessageBox(options);
+  return Promise.resolve(shown).catch(error => console.error('Failed to show a message box:', error));
+}
+
+// Ask for the file, import it, and say how it went. The failure is also shown
+// in the status line, like any operation's.
+async function chooseAndImportFile() {
+  const options = {
+    title: 'ייבוא דפים מקובץ ייצוא של אתר המכלול',
+    buttonLabel: 'ייבוא',
+    properties: ['openFile'],
+    filters: [
+      { name: 'ייצוא XML של מדיה־ויקי', extensions: ['xml', 'gz'] },
+      { name: 'כל הקבצים', extensions: ['*'] }
+    ]
+  };
+  const { canceled, filePaths } = mainWindow && !mainWindow.isDestroyed()
+    ? await dialog.showOpenDialog(mainWindow, options)
+    : await dialog.showOpenDialog(options);
+  if (canceled || !filePaths || filePaths.length === 0) {
+    return { success: false, canceled: true };
+  }
+  const result = await operations.importFile(filePaths[0]);
+  if (result.success) {
+    const { pages, added, updated } = result.imported;
+    await showMessage({
+      type: 'info',
+      title: 'הייבוא הסתיים',
+      message: `יובאו ${pages.toLocaleString('he-IL')} דפים`,
+      detail: `${added.toLocaleString('he-IL')} מהם חדשים בוויקי המקומי, ו-${updated.toLocaleString('he-IL')} עודכנו לגרסה חדשה יותר.\n` +
+        'אפשר לקרוא אותם כבר עכשיו. הקטגוריות, "דפים המקושרים לכאן" והחיפוש מתעדכנים ברקע, ועד שהעדכון יסתיים הם חלקיים.',
+      buttons: ['סגור']
+    });
+  } else if (!result.canceled) {
+    await showMessage({ type: 'error', title: 'הייבוא נכשל', message: 'הייבוא נכשל', detail: result.error, buttons: ['סגור'] });
+  }
+  return result;
+}
 
 const menuActions = {
   start: () => operations.start(),
@@ -314,6 +387,7 @@ const menuActions = {
   restart: () => operations.restart(),
   upgrade: () => operations.upgrade(),
   retrySettings: () => operations.retrySettings(),
+  importFile: () => chooseAndImportFile(),
   quit: () => app.quit(),
   wikiHome: () => wikiView.goHome(),
   wikiBack: () => wikiView.goBack(),
@@ -360,7 +434,8 @@ function updateMenu(status = getStatus()) {
       busy: appState.busy,
       wikiShown: wikiView.isShown(),
       upgrade: status.upgrade,
-      syncBlocked: status.syncBlocked
+      syncBlocked: status.syncBlocked,
+      devMode: status.devMode
     },
     menuActions
   );

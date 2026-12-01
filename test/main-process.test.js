@@ -258,9 +258,17 @@ function createFakeElectron(tempDir, { gotLock = true } = {}) {
 
   const dialog = {
     shown: [],
+    // What the next open dialogs answer, in turn; cancelled when none is left
+    openAnswers: [],
+    opened: [],
     showMessageBox: (...args) => {
       dialog.shown.push(args[args.length - 1]);
       return Promise.resolve({ response: 0 });
+    },
+    showOpenDialog: (...args) => {
+      dialog.opened.push(args[args.length - 1]);
+      const file = dialog.openAnswers.shift();
+      return Promise.resolve(file ? { canceled: false, filePaths: [file] } : { canceled: true, filePaths: [] });
     }
   };
 
@@ -586,12 +594,12 @@ describe('Electron main process', function() {
       expect(stateUpdates(fake.windows[0]).pop()).to.include({ running: false, wikiShown: false });
     });
 
-    it('should only offer site synchronisation as a disabled placeholder', function() {
+    it('should offer no site synchronisation in dev mode, which has no real wiki to import into', function() {
       const sync = fake.menu.current.find(entry => entry.label === 'סנכרון');
-      expect(sync.submenu).to.not.be.empty;
-      for (const entry of sync.submenu) {
+      const entries = sync.submenu.filter(entry => entry.type !== 'separator');
+      expect(entries).to.not.be.empty;
+      for (const entry of entries) {
         expect(entry.enabled, entry.label).to.be.false;
-        expect(entry.click).to.be.undefined;
       }
     });
 
@@ -600,6 +608,25 @@ describe('Electron main process', function() {
       expect(fake.dialog.shown).to.have.lengthOf(1);
       expect(fake.dialog.shown[0].message).to.equal('המכלול אופליין');
       expect(fake.dialog.shown[0].detail).to.include('1.2.3');
+    });
+
+    it('should do nothing when choosing the export file to import is cancelled', async function() {
+      const before = stateUpdates(fake.windows[0]).length;
+      const result = await item('importFile').click();
+      expect(result).to.include({ success: false, canceled: true });
+      expect(fake.dialog.opened).to.have.lengthOf(1);
+      expect(fake.dialog.shown).to.deep.equal([]);
+      expect(stateUpdates(fake.windows[0])).to.have.lengthOf(before);
+    });
+
+    it('should refuse to import in dev mode, and say why', async function() {
+      fake.dialog.openAnswers.push('/nowhere/export.xml');
+      const result = await item('importFile').click();
+      expect(result.success).to.be.false;
+      expect(fake.dialog.shown).to.have.lengthOf(1);
+      expect(fake.dialog.shown[0]).to.include({ type: 'error', title: 'הייבוא נכשל' });
+      expect(fake.dialog.shown[0].detail).to.include('במצב פיתוח');
+      expect(stateUpdates(fake.windows[0]).pop().error).to.deep.equal({ action: 'import', message: fake.dialog.shown[0].detail });
     });
 
     it('should open the data folder', async function() {

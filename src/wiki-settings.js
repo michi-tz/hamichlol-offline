@@ -344,6 +344,20 @@ function replaceFile(file, content) {
   fs.renameSync(`${file}.tmp`, file);
 }
 
+// Make MediaWiki throw away its cached pages (the parser cache and the file
+// cache), as it does when LocalSettings.php changes
+// ($wgInvalidateCacheOnLocalSettingsChange): the file's time is moved. Used
+// after new settings, and after pages were imported without link updates,
+// which leave the cached pages that use a changed template as they were.
+function invalidateCachedPages(mediaWikiDir) {
+  try {
+    const now = new Date();
+    fs.utimesSync(path.join(mediaWikiDir, 'LocalSettings.php'), now, now);
+  } catch (error) {
+    console.error(`Could not mark LocalSettings.php as changed: ${error.message}`);
+  }
+}
+
 // What writeSettings() would write, without writing anything:
 // { hash, schemaUpToDate }, as writeSettings() returns it.
 function planSettings(mediaWikiDir) {
@@ -367,15 +381,9 @@ function writeSettings(mediaWikiDir) {
   if (patched !== source) {
     fs.writeFileSync(localSettings, patched);
   } else if (changed) {
-    // MediaWiki throws its cached pages away when LocalSettings.php changes
-    // ($wgInvalidateCacheOnLocalSettingsChange), not when a file it includes
-    // does: its time is moved so that pages show the new settings
-    try {
-      const now = new Date();
-      fs.utimesSync(localSettings, now, now);
-    } catch (error) {
-      console.error(`Could not mark LocalSettings.php as changed: ${error.message}`);
-    }
+    // MediaWiki throws its cached pages away when LocalSettings.php changes,
+    // not when a file it includes does
+    invalidateCachedPages(mediaWikiDir);
   }
   prepareBundledPrograms(mediaWikiDir);
   const hash = settingsHash(content);
@@ -506,6 +514,7 @@ module.exports = {
   prepareBundledPrograms,
   planSettings,
   writeSettings,
+  invalidateCachedPages,
   previousFiles,
   restoreFiles,
   readSchemaStamp,

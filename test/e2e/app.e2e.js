@@ -181,6 +181,7 @@ describe('Application window (dev mode)', function() {
       expect(labels).to.include.members(['שרתים', 'ויקי', 'סנכרון', 'תצוגה', 'עריכה', 'עזרה']);
       expect(await menuItem('start')).to.include({ enabled: false });
       expect(await menuItem('syncSite')).to.include({ enabled: false });
+      expect(await menuItem('importFile')).to.include({ enabled: false });
     });
 
     it('should be a right-to-left Hebrew page', async function() {

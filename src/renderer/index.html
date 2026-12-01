@@ -893,6 +893,7 @@
       upgrade: 'שגיאה בשדרוג MediaWiki',
       retrySettings: 'שגיאה בעדכון הגדרות הוויקי',
       settings: 'שגיאה בעדכון הגדרות הוויקי',
+      import: 'שגיאה בייבוא הדפים',
       crash: 'שגיאה'
     };
 
@@ -903,7 +904,8 @@
       stop: 'מכבה שרתים...',
       restart: 'מפעיל מחדש את השרתים...',
       upgrade: 'משדרג את MediaWiki...',
-      retrySettings: 'מעדכן את הגדרות הוויקי...'
+      retrySettings: 'מעדכן את הגדרות הוויקי...',
+      import: 'מייבא דפים...'
     };
 
     // Short forms for the wiki bar; the full text is in its tooltip
@@ -913,7 +915,8 @@
       restart: 'ההפעלה מחדש נכשלה',
       upgrade: 'השדרוג נכשל',
       retrySettings: 'עדכון ההגדרות נכשל',
-      settings: 'עדכון ההגדרות נכשל'
+      settings: 'עדכון ההגדרות נכשל',
+      import: 'הייבוא נכשל'
     };
 
     // The wiki runs, but synchronisation with the site must wait
@@ -924,7 +927,8 @@
     const syncBlockedTitle = blocked =>
       blocked.details ? `${blocked.message}\n\nפרטי השגיאה:\n${blocked.details}` : blocked.message;
 
-    const busyText = busy => BUSY_MESSAGES[busy] || 'עובד...';
+    // What the operation in progress does now (state.progress), when it says
+    const busyText = busy => (state && state.progress) || BUSY_MESSAGES[busy] || 'עובד...';
     const errorText = error => `${ERROR_PREFIXES[error.action] || 'שגיאה'}: ${error.message}`;
 
     // The pill in the wiki bar. While the wiki is shown it covers the status
@@ -951,6 +955,17 @@
         label = 'הסנכרון חסום:';
         detail = SYNC_BLOCKED_DETAILS[syncBlocked.reason] || syncBlocked.message;
         title = syncBlockedTitle(syncBlocked);
+      } else if (state.syncWork && state.syncWork.phase) {
+        // The wiki can be read meanwhile; its lists are still incomplete
+        kind = 'busy';
+        label = 'מעדכן ברקע:';
+        detail = state.syncWork.phase === 'refreshLinks' ? 'קישורים וקטגוריות' : 'אינדקס החיפוש';
+        title = `${state.syncWork.label}. אפשר לקרוא בוויקי בינתיים, אבל רשימות הקטגוריות, "דפים המקושרים לכאן" והחיפוש עדיין חלקיים`;
+      } else if (state.syncWork && state.syncWork.pending && state.syncWork.lastError) {
+        kind = 'warning';
+        label = 'העדכון ברקע נכשל:';
+        detail = 'קישורים וחיפוש חלקיים';
+        title = `${state.syncWork.lastError.message}\n\nהעדכון ינוסה שוב בהפעלה הבאה של השרתים, או אחרי ייבוא נוסף.`;
       }
       serversIndicator.className = `bar-status ${kind}`;
       serversIndicator.title = title;

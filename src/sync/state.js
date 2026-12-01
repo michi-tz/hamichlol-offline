@@ -1,0 +1,105 @@
+// What synchronisation with the site keeps between runs, in the app's data
+// folder (next to run-state.json):
+//
+//   sync-state.json  the imports done so far, and the work they left to do in
+//                    the background (see background.js):
+//                    { imports: [{ file, importedAt, generator, pages }],
+//                      pending: { refreshLinks, searchIndex, since } | null,
+//                      lastBackgroundError: { at, message } | null }
+//   sync-pages.json  for every imported page, the site's revision it was
+//                    imported at: { "<title>": { rev, timestamp } }. Uploading
+//                    a local edit sends it as the base revision, so the site
+//                    can tell whether the page changed there in the meantime.
+//                    Kept apart from sync-state.json: it holds an entry for
+//                    every page, hundreds of thousands of them.
+//
+// Both are written aside and renamed, so a crash never leaves half a file.
+
+const fs = require('fs');
+const path = require('path');
+
+const STATE_FILE = 'sync-state.json';
+const PAGES_FILE = 'sync-pages.json';
+// The imports listed in the state; older ones are dropped
+const MAX_IMPORTS_KEPT = 50;
+
+function emptyState() {
+  return { imports: [], pending: null, lastBackgroundError: null };
+}
+
+function readJson(file, fallback) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      return fallback();
+    }
+    throw error;
+  }
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    // A damaged file is kept aside for inspection, and must not stop the app
+    console.error(`${file} is damaged, starting over: ${error.message}`);
+    fs.renameSync(file, `${file}.damaged`);
+    return fallback();
+  }
+}
+
+function writeJson(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = `${file}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(value));
+  fs.renameSync(temp, file);
+}
+
+function readState(dataPath) {
+  return { ...emptyState(), ...readJson(path.join(dataPath, STATE_FILE), emptyState) };
+}
+
+function writeState(dataPath, state) {
+  writeJson(path.join(dataPath, STATE_FILE), state);
+}
+
+// Change the state through `change(state)`, which changes it in place
+function updateState(dataPath, change) {
+  const state = readState(dataPath);
+  change(state);
+  state.imports = state.imports.slice(-MAX_IMPORTS_KEPT);
+  writeState(dataPath, state);
+  return state;
+}
+
+function readPages(dataPath) {
+  return readJson(path.join(dataPath, PAGES_FILE), () => ({}));
+}
+
+// Record the site's revisions of imported pages ([{ title, revId, timestamp }]).
+// A page keeps the newest revision recorded for it: a file exported earlier,
+// imported after a newer one, does not move it back (importDump.php does not
+// make the older revision the page's current one either).
+// Returns { added, updated }.
+function recordPages(dataPath, pages) {
+  const known = readPages(dataPath);
+  let added = 0;
+  let updated = 0;
+  for (const page of pages) {
+    const entry = known[page.title];
+    if (!entry) {
+      added++;
+    } else if ((page.timestamp || '') > (entry.timestamp || '') ||
+      ((page.timestamp || '') === (entry.timestamp || '') && page.revId > entry.rev)) {
+      updated++;
+    } else {
+      continue;
+    }
+    known[page.title] = { rev: page.revId, timestamp: page.timestamp };
+  }
+  if (added || updated) {
+    writeJson(path.join(dataPath, PAGES_FILE), known);
+  }
+  return { added, updated };
+}
+
+module.exports = { STATE_FILE, PAGES_FILE, readState, writeState, updateState, readPages, recordPages };

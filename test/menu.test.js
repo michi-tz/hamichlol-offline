@@ -6,7 +6,7 @@ const { expect } = require('chai');
 const { buildMenuTemplate, findItem } = require('../src/menu');
 
 const ACTIONS = [
-  'start', 'stop', 'restart', 'upgrade', 'retrySettings', 'quit', 'wikiHome', 'wikiBack', 'wikiForward', 'wikiReload',
+  'start', 'stop', 'restart', 'upgrade', 'retrySettings', 'importFile', 'quit', 'wikiHome', 'wikiBack', 'wikiForward', 'wikiReload',
   'wikiOpenExternal', 'zoomIn', 'zoomOut', 'zoomReset', 'toggleDevTools', 'about', 'openDataFolder'
 ];
 
@@ -121,10 +121,25 @@ describe('Application menu', function() {
     }
   });
 
-  it('should only hold disabled placeholders under "sync"', function() {
+  it('should offer importing an export file only while the wiki runs and nothing else is done', function() {
+    const enabled = state => findItem(build(state), 'importFile').enabled;
+    expect(enabled(STATES.running)).to.be.true;
+    expect(enabled(STATES.stopped)).to.be.false;
+    expect(enabled(STATES.notInstalled)).to.be.false;
+    expect(enabled(STATES.busy)).to.be.false;
+    expect(enabled({ ...STATES.running, devMode: true })).to.be.false;
+    expect(enabled({ ...STATES.running, syncBlocked: { reason: 'settings-update-failed' } })).to.be.false;
+
+    const { actions, calls } = recordingActions();
+    findItem(buildMenuTemplate(STATES.running, actions, { platform: 'linux' }), 'importFile').click();
+    expect(calls).to.deep.equal(['importFile']);
+  });
+
+  it('should hold only disabled placeholders under "sync" besides the import', function() {
     const sync = findItem(build(STATES.running), 'sync');
-    expect(sync.submenu.length).to.be.within(1, 3);
-    for (const item of sync.submenu) {
+    const others = sync.submenu.filter(item => item.type !== 'separator' && item.id !== 'importFile');
+    expect(others.length).to.be.within(1, 3);
+    for (const item of others) {
       expect(item.enabled).to.be.false;
       expect(item.click).to.be.undefined;
       expect(item.label).to.include('בקרוב');

@@ -250,6 +250,64 @@ describe('Real installed software', function() {
     expect((await login.json()).clientlogin).to.include({ status: 'PASS', username: CONFIG.adminUser });
   });
 
+  it('should import an export of the site, and fill its links and search index in the background', async function() {
+    const syncPackages = require('../../src/sync/packages');
+    const syncBackground = require('../../src/sync/background');
+    const syncState = require('../../src/sync/state');
+    const version = getStatus().tools.mediawiki.version;
+    const escape = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const page = (title, ns, id, revId, text) => `  <page>
+    <title>${escape(title)}</title>
+    <ns>${ns}</ns>
+    <id>${id}</id>
+    <revision>
+      <id>${revId}</id>
+      <timestamp>2026-11-20T10:00:00Z</timestamp>
+      <contributor><username>עורך באתר</username><id>77</id></contributor>
+      <comment>יובא לבדיקה</comment>
+      <model>wikitext</model>
+      <format>text/x-wiki</format>
+      <text xml:space="preserve">${escape(text)}</text>
+    </revision>
+  </page>
+`;
+    const xml = `<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0.11" xml:lang="he">
+  <siteinfo>
+    <sitename>המכלול</sitename>
+    <dbname>hamichlol_main-mw_</dbname>
+    <base>https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99</base>
+    <generator>MediaWiki ${version}</generator>
+    <case>first-letter</case>
+  </siteinfo>
+${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיובאת {{{1}}}')}${page('ערך מיובא', 0, 5002, 90002, 'מילתבדיקהייחודית {{בדיקת ייבוא|פרמטר}} [[קטגוריה:ייבוא בדיקה]]')}</mediawiki>
+`;
+    const file = path.join(dataDir, 'ייצוא מהאתר.xml');
+    fs.writeFileSync(file, xml);
+
+    const result = await syncPackages.importExportFile(file);
+    expect(result).to.include({ pages: 2, added: 2 });
+    expect(syncState.readPages(dataDir)['ערך מיובא']).to.deep.equal({ rev: 90002, timestamp: '2026-11-20T10:00:00Z' });
+
+    // Readable at once, the template included
+    const { parse } = await api(`action=parse&prop=text&formatversion=2&page=${encodeURIComponent('ערך מיובא')}`);
+    expect(parse.text).to.include('תבנית-מיובאת פרמטר');
+
+    expect(await waitFor(() => !syncBackground.isRunning(), 240000), 'background work').to.be.true;
+    const { pending, lastBackgroundError } = syncState.readState(dataDir);
+    expect(lastBackgroundError, JSON.stringify(lastBackgroundError)).to.be.null;
+    expect(pending).to.be.null;
+
+    const members = await api(`action=query&list=categorymembers&cmtitle=${encodeURIComponent('קטגוריה:ייבוא בדיקה')}`);
+    expect(members.query.categorymembers.map(member => member.title)).to.deep.equal(['ערך מיובא']);
+    const used = await api(`action=query&prop=templates&titles=${encodeURIComponent('ערך מיובא')}`);
+    expect(Object.values(used.query.pages)[0].templates.map(template => template.title)).to.include('תבנית:בדיקת ייבוא');
+    const search = await api(`action=query&list=search&srsearch=${encodeURIComponent('מילתבדיקהייחודית')}`);
+    expect(search.query.search.map(hit => hit.title)).to.include('ערך מיובא');
+    // Never attributed to a local user
+    const revisions = await api(`action=query&prop=revisions&rvprop=user&titles=${encodeURIComponent('ערך מיובא')}`);
+    expect(Object.values(revisions.query.pages)[0].revisions[0].user).to.match(/^imported>/);
+  });
+
   it('should listen on the loopback interface only', async function() {
     if (process.platform !== 'linux') {
       this.skip();

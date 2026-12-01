@@ -9,6 +9,16 @@
 //                                 current folder, sends one query to the database
 //                                 on $HAMICHLOL_DB_PORT (so it shows in the fake
 //                                 server's queries.log) and writes update-args.json
+//   php [-c ini] .../run.php <script> ...  the maintenance scripts the sync
+//                                 runs (importDump, initSiteStats,
+//                                 rebuildrecentchanges, sql, refreshLinks,
+//                                 rebuildtextindex): each appends
+//                                 { script, args, dbPort, input } to
+//                                 maintenance.log in the current folder (input:
+//                                 what it read from its standard input);
+//                                 sql prints a MAX(page_id) of
+//                                 $FAKE_PHP_MAX_PAGE_ID (default 10; 'none':
+//                                 NULL, a wiki without pages)
 //   php [-c ini] -S host:port -t docroot
 //                                 web server: answers every request with JSON
 //                                 describing how it was started
@@ -22,6 +32,9 @@
 //                            until the database server goes away
 //   FAKE_PHP_UPDATE_THEN_MKDIR  after a successful schema update, create this
 //                            folder (e.g. to make a later file write fail)
+//   FAKE_PHP_FAIL_SCRIPT     this maintenance script prints an error and exits with 1
+//   FAKE_PHP_HANG_SCRIPT     this maintenance script logs its start, then runs
+//                            until it is killed
 
 const fs = require('fs');
 const http = require('http');
@@ -32,8 +45,44 @@ const DEFAULT_EXTENSIONS = 'mysqli,ctype,dom,fileinfo,iconv,intl,json,mbstring,o
 const args = process.argv.slice(2);
 const valueAfter = flag => (args.includes(flag) ? args[args.indexOf(flag) + 1] : null);
 const installer = args.find(arg => path.basename(arg) === 'install.php');
-const updater = args.find(arg => path.basename(arg) === 'update.php') ||
-  (args.some(arg => path.basename(arg) === 'run.php') && args.includes('update'));
+const runner = args.findIndex(arg => path.basename(arg) === 'run.php');
+const maintenanceScript = runner === -1 ? null : args[runner + 1];
+const updater = args.find(arg => path.basename(arg) === 'update.php') || maintenanceScript === 'update';
+const SYNC_SCRIPTS = ['importDump', 'initSiteStats', 'rebuildrecentchanges', 'sql', 'refreshLinks', 'rebuildtextindex'];
+
+function runSyncScript(script, scriptArgs) {
+  const chunks = [];
+  const finish = () => {
+    const entry = {
+      script,
+      args: scriptArgs,
+      dbPort: process.env.HAMICHLOL_DB_PORT || null,
+      input: chunks.length ? Buffer.concat(chunks).toString('utf8') : null
+    };
+    fs.appendFileSync('maintenance.log', `${JSON.stringify(entry)}\n`);
+    if (process.env.FAKE_PHP_HANG_SCRIPT === script) {
+      setInterval(() => {}, 1000);
+      return;
+    }
+    if (process.env.FAKE_PHP_FAIL_SCRIPT === script) {
+      console.log(`Fake ${script}: working`);
+      console.error(`Fake ${script} error: something broke`);
+      process.exit(1);
+    }
+    if (script === 'sql') {
+      const max = process.env.FAKE_PHP_MAX_PAGE_ID || '10';
+      console.log(JSON.stringify([{ max_id: max === 'none' ? null : max }], null, 4));
+    } else {
+      console.log('Done!');
+    }
+  };
+  if (script === 'importDump') {
+    process.stdin.on('data', chunk => chunks.push(chunk));
+    process.stdin.on('end', finish);
+  } else {
+    finish();
+  }
+}
 
 if (args[0] === '-r') {
   console.log(JSON.stringify({
@@ -92,6 +141,8 @@ if (args[0] === '-r') {
     }
     console.log('Done.');
   });
+} else if (SYNC_SCRIPTS.includes(maintenanceScript)) {
+  runSyncScript(maintenanceScript, args.slice(runner + 2));
 } else if (args.includes('-S')) {
   if (process.env.FAKE_PHP_SERVER_FAILS) {
     process.exit(1);

@@ -7,9 +7,9 @@
 
 const APP_NAME = 'המכלול אופליין';
 
-// `state`: { installed, running, busy, wikiShown, upgrade, syncBlocked }
+// `state`: { installed, running, busy, wikiShown, upgrade, syncBlocked, devMode }
 //   (upgrade: { from, to } or null; syncBlocked: getStatus().syncBlocked)
-// `actions`: start, stop, restart, upgrade, retrySettings, quit, wikiHome,
+// `actions`: start, stop, restart, upgrade, retrySettings, importFile, quit, wikiHome,
 //   wikiBack, wikiForward, wikiReload, wikiOpenExternal, zoomIn, zoomOut,
 //   zoomReset, toggleDevTools, about, openDataFolder
 function buildMenuTemplate(state, actions, { platform = process.platform } = {}) {
@@ -83,11 +83,16 @@ function buildMenuTemplate(state, actions, { platform = process.platform } = {})
     ]
   });
 
-  // Room for synchronising with the Hamichlol website, which is still to come
+  // Synchronising with the Hamichlol website; most of it is still to come.
+  // Importing needs the running wiki, and is refused while sync is blocked
+  // and in dev mode (which has no real wiki to import into).
+  const canImport = Boolean(state.running) && !busy && !state.syncBlocked && !state.devMode;
   template.push({
     id: 'sync',
     label: 'סנכרון',
     submenu: [
+      { id: 'importFile', label: 'ייבוא דפים מקובץ ייצוא של האתר...', enabled: canImport, click: () => actions.importFile() },
+      { type: 'separator' },
       { id: 'syncSite', label: 'סנכרון עם אתר המכלול (בקרוב)', enabled: false },
       { id: 'syncSettings', label: 'הגדרות סנכרון (בקרוב)', enabled: false }
     ]

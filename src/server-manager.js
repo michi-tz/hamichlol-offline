@@ -1867,6 +1867,15 @@ async function stopMysql() {
 
 // Stop all servers
 async function stopServers() {
+  // Maintenance scripts first, while their database still runs
+  for (const hook of [...beforeStopHooks]) {
+    try {
+      await hook();
+    } catch (error) {
+      console.error(`Failed to stop a maintenance script: ${error.message}`);
+    }
+  }
+
   if (devServer) {
     const server = devServer;
     devServer = null;
@@ -1897,8 +1906,113 @@ async function stopServers() {
     if (wasRunning) {
       writeRunState();
     }
+    for (const hook of [...afterStopHooks]) {
+      try {
+        hook();
+      } catch (error) {
+        console.error(`An after-stop hook failed: ${error.message}`);
+      }
+    }
   }
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Maintenance scripts for synchronisation with the site
+//
+// The sync features run MediaWiki's maintenance scripts (importDump,
+// refreshLinks, ...) on the wiki while its servers run. Some run for hours in
+// the background; whatever stops the servers stops them first (see
+// beforeStop), so none is left writing to a database that is going away.
+// ---------------------------------------------------------------------------
+
+// Kept from the output of a maintenance script, for its error message: the end
+// of the output tells why it failed
+const MAINTENANCE_OUTPUT_TAIL = 64 * 1024;
+
+// Functions stopServers() awaits before it stops anything, and calls once it
+// has stopped them (whether it succeeded or not)
+const beforeStopHooks = new Set();
+const afterStopHooks = new Set();
+
+function beforeStop(hook) {
+  beforeStopHooks.add(hook);
+  return () => beforeStopHooks.delete(hook);
+}
+
+function afterStop(hook) {
+  afterStopHooks.add(hook);
+  return () => afterStopHooks.delete(hook);
+}
+
+// The last lines of a script's output, without the backtrace of an exception,
+// which would push out the message itself
+function outputTail(output, lines = 6) {
+  return output.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+    .filter(line => !/^(#\d+ |Backtrace:$)/.test(line)).slice(-lines).join('\n');
+}
+
+// Start the maintenance script `script` (a name run.php knows, e.g.
+// 'importDump') with `args` on the wiki. The database server must run.
+// Returns { child, done }: `done` resolves with the script's output, or
+// rejects with a message that names `label` (Hebrew) and ends with the end of
+// its output. `onOutput` receives each piece of output as it comes; `input`, a
+// readable stream, is piped to the script's standard input.
+function startMaintenance(script, args, { label = script, onOutput, input } = {}) {
+  if (!mysqlProcess && !isDevMode()) {
+    throw new Error('שרת מסד הנתונים אינו פועל');
+  }
+  const { mediaWikiPath } = getPaths();
+  const php = requirePhp();
+  const runner = path.join(mediaWikiPath, 'maintenance', 'run.php');
+  const child = spawn(php.exe, phpArgs(php, [runner, script, ...args]), {
+    cwd: mediaWikiPath,
+    windowsHide: true,
+    // LocalSettings.php takes the database port from here
+    env: { ...process.env, [DB_PORT_ENV]: String(mysqlPort) },
+    stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe']
+  });
+  if (input) {
+    input.on('error', error => {
+      console.error(`Could not read the input of ${script}: ${error.message}`);
+      child.kill();
+    });
+    // The script may stop reading (it failed, or was stopped)
+    child.stdin.on('error', () => {});
+    child.once('close', () => input.destroy());
+    input.pipe(child.stdin);
+  }
+  let output = '';
+  const collect = chunk => {
+    const text = chunk.toString();
+    output = (output + text).slice(-MAINTENANCE_OUTPUT_TAIL);
+    if (onOutput) {
+      onOutput(text);
+    }
+  };
+  child.stdout.on('data', collect);
+  child.stderr.on('data', collect);
+  const done = new Promise((resolve, reject) => {
+    child.once('error', error => {
+      reject(new Error(`${label} נכשל.\n${error.code === 'ENOENT' ? 'PHP לא נמצא' : error.message}`));
+    });
+    child.once('close', (code, signal) => {
+      if (code === 0) {
+        resolve(output);
+        return;
+      }
+      const error = new Error(`${label} נכשל.\n${outputTail(output) || (signal ? `נעצר (${signal})` : `קוד יציאה ${code}`)}`);
+      error.signal = signal;
+      error.output = output;
+      reject(error);
+    });
+  });
+  return { child, done };
+}
+
+// Run a maintenance script to its end (see startMaintenance)
+function runMaintenance(script, args, options) {
+  return startMaintenance(script, args, options).done;
 }
 
 // ---------------------------------------------------------------------------
@@ -2606,6 +2720,11 @@ module.exports = {
   startServers,
   stopServers,
   updatePhp,
+  startMaintenance,
+  runMaintenance,
+  beforeStop,
+  afterStop,
+  terminate,
   // Building blocks, exported for the tests only
   _internal: {
     configurePhpIni,
