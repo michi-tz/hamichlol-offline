@@ -154,7 +154,8 @@ function accountItem(account, actions) {
   if (status.loggingIn) {
     return { id: 'account', label: 'ביטול ההתחברות לאתר (ממתין לדפדפן)', click: () => actions.cancelLogin() };
   }
-  let label = 'התחברות לאתר המכלול...';
+  // Logged out by the site (the access expired or was revoked): said here
+  let label = status.problem ? 'התחברות מחדש לאתר המכלול (ההתחברות פגה)...' : 'התחברות לאתר המכלול...';
   if (!status.configured) {
     label = 'התחברות לאתר המכלול (היישום טרם נרשם באתר)';
   } else if (!status.available) {

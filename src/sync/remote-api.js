@@ -70,6 +70,9 @@ async function request(url, options = {}) {
     if (error instanceof SiteUnreachableError) {
       throw error;
     }
+    // What went wrong, without the address (it can hold a code or a token)
+    const cause = error.cause && (error.cause.code || error.cause.message);
+    console.error(`A request to the site failed: ${error.name}: ${String(error.message).replace(/\S*:\/\/\S*/g, '<url>')}${cause ? ` (${String(cause).replace(/\S*:\/\/\S*/g, '<url>')})` : ''}`);
     throw new SiteUnreachableError('אין חיבור לאינטרנט, או שהאתר אינו עונה');
   } finally {
     clearTimeout(timer);
@@ -110,7 +113,8 @@ async function apiGet(params, { accessToken } = {}) {
   if (errors.length > 0) {
     const { code, text, info } = errors[0];
     // The OAuth extension's codes for a token it does not accept
-    if (response.status === 401 || /^mwoauth-|^oauth|invalid.?token|badtoken/i.test(code || '')) {
+    // (SessionProvider: mwoauth-invalid-authorization and its variants)
+    if (response.status === 401 || /^mwoauth-invalid-authorization/.test(code || '')) {
       throw new AuthError(text || info || code);
     }
     throw new ApiError(code, text || info);

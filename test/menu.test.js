@@ -146,6 +146,7 @@ describe('Application menu', function() {
     expect(account({ ...base, configured: false, available: false }).enabled).to.be.false;
     expect(account({ ...base, available: false }).label).to.include('לא במצב פיתוח');
     expect(account({ ...base, loggingIn: true }).label).to.include('ביטול ההתחברות');
+    expect(account({ ...base, problem: 'פגה' })).to.include({ label: 'התחברות מחדש לאתר המכלול (ההתחברות פגה)...', enabled: true });
     expect(account({ ...base, loggedIn: true, username: 'מוטי בוט' }).label).to.equal('התנתקות מהאתר (מוטי בוט)');
     // No account state (e.g. before it is known): nothing to click
     expect(findItem(build(STATES.running), 'account').enabled).to.be.false;

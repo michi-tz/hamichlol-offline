@@ -85,6 +85,10 @@ function load() {
   }
   try {
     const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+    // A login to another site (a test site) is never sent to this one
+    if (stored.site !== site.siteUrl()) {
+      return;
+    }
     const secret = JSON.parse(config.safeStorage.decryptString(Buffer.from(stored.tokens, 'base64')));
     session = { username: stored.username, ...secret };
   } catch (error) {
@@ -108,7 +112,7 @@ function save(value) {
   const { username, ...secret } = value;
   const tokens = config.safeStorage.encryptString(JSON.stringify(secret)).toString('base64');
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(`${file}.tmp`, JSON.stringify({ username, tokens }));
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify({ site: site.siteUrl(), username, tokens }));
   fs.renameSync(`${file}.tmp`, file);
 }
 
@@ -153,6 +157,8 @@ function listenForCallback(state) {
     const result = new Promise((done, failed) => {
       settle = { done, failed };
     });
+    // Settled (cancelled, timed out) maybe before anyone waits for it
+    result.catch(() => {});
     let finished = false;
     const server = http.createServer((req, res) => {
       const url = new URL(req.url, 'http://127.0.0.1');
@@ -196,13 +202,21 @@ function closeServer(server) {
   });
 }
 
-// Exchange `form` at the token endpoint for tokens. A refusal of the site
-// (invalid_grant, invalid_client, ...) is an AuthError.
+// The token endpoint's answers that refuse the grant or the client (RFC 6749,
+// 5.2); any other failure (a wrong path, a server error, rate limiting) says
+// nothing about the account
+const REFUSALS = new Set(['invalid_grant', 'invalid_client', 'unauthorized_client', 'access_denied']);
+
+// Exchange `form` at the token endpoint for tokens. A refusal of the site is
+// an AuthError; any other failure a SiteUnreachableError.
 async function requestTokens(form) {
   const response = await remote.restPost('/oauth2/access_token', { client_id: site.oauthClientId(), ...form });
   const json = response.json || {};
   if (response.status !== 200 || !json.access_token) {
-    throw new remote.AuthError(json.error_description || json.message || json.error || `קוד ${response.status}`);
+    if (REFUSALS.has(json.error)) {
+      throw new remote.AuthError(json.error_description || json.message || json.error);
+    }
+    throw new remote.SiteUnreachableError(`תשובה לא צפויה מהאתר (קוד ${response.status})`);
   }
   return {
     accessToken: json.access_token,
@@ -267,7 +281,9 @@ function cancelLogin() {
   }
 }
 
-// Forget the tokens. `reason` (Hebrew): why the site logged the user out.
+// Forget the tokens, on this computer only: the access stays granted on the
+// site until the user revokes it there (Special:OAuthManageMyGrants).
+// `reason` (Hebrew): why the site logged the user out.
 function logout(reason = null) {
   load();
   session = null;

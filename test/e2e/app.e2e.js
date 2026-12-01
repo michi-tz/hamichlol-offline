@@ -18,6 +18,7 @@ const path = require('path');
 const { _electron: electron } = require('playwright-core');
 
 const { makeTempDir, removeDir } = require('../helpers');
+const { startFakeSite } = require('../fixtures/fake-site');
 
 const APP_DIR = path.join(__dirname, '..', '..');
 // The main process's own copy, reached from app.evaluate()
@@ -37,14 +38,14 @@ describe('Application window (dev mode)', function() {
   let page;
   let pageErrors;
 
-  async function launch() {
+  async function launch(extraEnv = {}) {
     app = await electron.launch({
       executablePath: require('electron'),
       // Its own profile: nothing is written to the profile of a real
       // installation, and the single-instance lock cannot clash with an app
       // that is already open. Kept for the whole test, so restarts share it.
       args: [...(NO_SANDBOX ? ['--no-sandbox'] : []), `--user-data-dir=${profileDir}`, APP_DIR],
-      env: { ...process.env, DEV_MODE: 'true', HAMICHLOL_DATA_DIR: dataDir }
+      env: { ...process.env, DEV_MODE: 'true', HAMICHLOL_DATA_DIR: dataDir, ...extraEnv }
     });
     page = await app.firstWindow();
     pageErrors = [];
@@ -157,6 +158,54 @@ describe('Application window (dev mode)', function() {
     removeDir(dataDir);
     removeDir(profileDir);
     expect(pageErrors, 'errors thrown in the page').to.deep.equal([]);
+  });
+
+  describe('The account on the site', function() {
+    let site;
+
+    beforeEach(async function() {
+      site = await startFakeSite();
+      // Pointed at the fake site, the app reaches it also in dev mode
+      await close();
+      await launch({ HAMICHLOL_SITE_URL: site.url, HAMICHLOL_OAUTH_CLIENT_ID: site.clientId });
+    });
+
+    afterEach(async function() {
+      await site.close();
+    });
+
+    it('should log in through the browser, over the app\'s own network stack, and log out', async function() {
+      expect(await menuItem('account')).to.include({ label: 'התחברות לאתר המכלול...', enabled: true });
+      // The "browser" approves and comes back to the app; message boxes are recorded
+      await app.evaluate(({ shell, dialog }) => {
+        global.messages = [];
+        dialog.showMessageBox = async (...args) => {
+          global.messages.push(args[args.length - 1]);
+          return { response: 0 };
+        };
+        shell.openExternal = async url => {
+          await fetch(url, { redirect: 'follow' });
+        };
+      });
+
+      await clickMenuItem('account');
+      for (let i = 0; i < 100 && (await menuItem('account')).label !== 'התנתקות מהאתר (מוטי בוט)'; i++) {
+        await page.waitForTimeout(100);
+      }
+      expect(await menuItem('account')).to.include({ label: 'התנתקות מהאתר (מוטי בוט)' });
+      const messages = await app.evaluate(() => global.messages);
+      expect(messages[0]).to.include({ title: 'מחובר לאתר' });
+
+      // The token exchange and the profile went out through the app, with its own name
+      const fromApp = site.requests.filter(request => !request.path.endsWith('/oauth2/authorize'));
+      expect(fromApp.map(request => request.path)).to.include('/w/rest.php/oauth2/access_token').and.to.include('/w/rest.php/oauth2/resource/profile');
+      for (const request of fromApp) {
+        expect(request.userAgent).to.match(/^HamichlolOffline\/[\d.]+ \(desktop app\)$/);
+      }
+
+      await clickMenuItem('account');
+      expect(await menuItem('account')).to.include({ label: 'התחברות לאתר המכלול...' });
+    });
   });
 
   describe('First run', function() {

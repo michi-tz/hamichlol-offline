@@ -17,6 +17,8 @@
 //   revoked    the tokens are refused (as after the user revoked the access)
 //   deny       the user does not approve the access
 //   expiresIn  the lifetime of access tokens, in seconds
+//   tokenEndpointStatus  the token endpoint answers this HTTP status with a
+//              JSON error that is not an OAuth refusal (e.g. 404, 500)
 // `requests` lists what was asked: { method, path, params, auth }.
 
 const crypto = require('crypto');
@@ -32,6 +34,7 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
     revoked: false,
     deny: false,
     expiresIn: 3600,
+    tokenEndpointStatus: null,
     requests: [],
     notifications: [],
     codes: new Map(),
@@ -91,6 +94,10 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
     }
 
     if (url.pathname === '/w/rest.php/oauth2/access_token' && req.method === 'POST') {
+      if (site.tokenEndpointStatus) {
+        json(res, site.tokenEndpointStatus, { messageTranslations: { en: 'Internal error' }, httpCode: site.tokenEndpointStatus });
+        return;
+      }
       if (params.client_id !== site.clientId) {
         json(res, 401, { error: 'invalid_client', message: 'Client authentication failed' });
         return;

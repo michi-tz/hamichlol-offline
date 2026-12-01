@@ -208,6 +208,29 @@ describe('Sync: the account on the site', function() {
     expect(account.getStatus().loggedIn).to.be.true;
   });
 
+  it('should stay logged in when renewing fails for a reason other than a refusal', async function() {
+    site.expiresIn = 30;
+    await account.login();
+    for (const status of [404, 500, 429]) {
+      site.tokenEndpointStatus = status;
+      const error = await account.accessToken().catch(e => e);
+      expect(error, String(status)).to.be.instanceOf(remote.SiteUnreachableError);
+      expect(account.getStatus().loggedIn, String(status)).to.be.true;
+    }
+    site.tokenEndpointStatus = null;
+    expect(site.accessTokens.has(await account.accessToken())).to.be.true;
+  });
+
+  it('should not use a login kept for another site', async function() {
+    await account.login();
+    process.env.HAMICHLOL_SITE_URL = 'http://127.0.0.1:1';
+    configure();
+    expect(account.getStatus().loggedIn).to.be.false;
+    process.env.HAMICHLOL_SITE_URL = site.url;
+    configure();
+    expect(account.getStatus().loggedIn).to.be.true;
+  });
+
   it('should send no personal details to the site', async function() {
     remote.setUserAgent('HamichlolOffline/9.9 (desktop app)');
     await account.login();
