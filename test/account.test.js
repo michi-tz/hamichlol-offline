@@ -75,7 +75,8 @@ describe('Sync: the account on the site', function() {
 
   it('should not offer to log in before the app is registered on the site, or where it may not reach it', async function() {
     restoreEnv();
-    restoreEnv = setEnv({ HAMICHLOL_SITE_URL: site.url, HAMICHLOL_OAUTH_CLIENT_ID: undefined });
+    // An empty override: as before the app was registered on the site
+    restoreEnv = setEnv({ HAMICHLOL_SITE_URL: site.url, HAMICHLOL_OAUTH_CLIENT_ID: '' });
     expect(account.getStatus()).to.include({ configured: false, available: false, loggedIn: false });
     expect((await account.login().catch(e => e)).message).to.include('עדיין לא נרשם');
 

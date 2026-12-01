@@ -12,10 +12,12 @@ const SITE_HOSTS = ['www.hamichlol.org.il', 'hamichlol.org.il'];
 const SCRIPT_PATH = '/w';
 
 // The app's OAuth 2.0 client ("consumer") on the site, registered at
-// Special:OAuthConsumerRegistration (see docs/sync-sketch.md). Not secret: the
-// client is not confidential. Empty until it is registered;
-// HAMICHLOL_OAUTH_CLIENT_ID overrides it.
-const OAUTH_CLIENT_ID = '';
+// Special:OAuthConsumerRegistration by the owner on 1 December 2026 (see
+// docs/sync-sketch.md). Public: it is in the address of every login, and the
+// client is not confidential (the "secret" the site showed is not used).
+// HAMICHLOL_OAUTH_CLIENT_ID overrides it; set to an empty value, the app acts
+// as if no client were registered.
+const OAUTH_CLIENT_ID = 'ba8bdbe9f6854a76f1c692ede1b52efe';
 
 function siteUrl() {
   return (process.env.HAMICHLOL_SITE_URL || DEFAULT_SITE_URL).replace(/\/+$/, '');
@@ -25,7 +27,8 @@ const apiUrl = () => `${siteUrl()}${SCRIPT_PATH}/api.php`;
 const restUrl = path => `${siteUrl()}${SCRIPT_PATH}/rest.php${path}`;
 
 function oauthClientId() {
-  return process.env.HAMICHLOL_OAUTH_CLIENT_ID || OAUTH_CLIENT_ID;
+  const override = process.env.HAMICHLOL_OAUTH_CLIENT_ID;
+  return override !== undefined ? override : OAUTH_CLIENT_ID;
 }
 
 // Whether `url` is a page of the site: https on its hosts, or the site the
