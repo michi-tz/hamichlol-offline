@@ -2,6 +2,10 @@
 // the user is logged in, whether or not the local wiki runs. See
 // docs/sync-sketch.md, "הודעות".
 //
+// Like the site, they come in two kinds, fetched apart (so many of one kind
+// never push the other out of the list): alerts ("התראות": mentions, thanks,
+// ...) and messages ("הודעות": e.g. on the user's talk page).
+//
 // - What is shown comes from the site and is treated as text: the formatted
 //   header and body are stripped of markup, and only links to the site itself
 //   are opened.
@@ -23,7 +27,9 @@ const { decodeEntities } = require('./export-reader');
 const STATE_FILE = 'notifications.json';
 const POLL_INTERVAL_MS = 15 * 60 * 1000;
 const RETRY_FIRST_MS = 60 * 1000;
-const FETCH_LIMIT = 50;
+// Of each kind
+const FETCH_LIMIT = 25;
+const SECTIONS = ['alert', 'message'];
 // Ids remembered as read or seen, per user
 const MAX_REMEMBERED = 1000;
 
@@ -101,13 +107,14 @@ function fallbackUrl() {
 }
 
 // One notification of the API's answer (notformat=model), as shown
-function toItem(notification, localRead) {
+function toItem(notification, localRead, section = notification.section) {
   const model = notification['*'] || {};
   const primary = model.links && model.links.primary && model.links.primary.url;
   const id = String(notification.id);
   const time = notification.timestamp || {};
   return {
     id,
+    section: SECTIONS.includes(section) ? section : 'alert',
     header: plainText(model.header) || plainText(model.compactHeader) || 'הודעה',
     body: plainText(model.body),
     url: primary && site.isSiteUrl(primary) ? primary : fallbackUrl(),
@@ -122,29 +129,45 @@ function getStatus() {
   // Never another user's list, nor what failed for them
   const mine = loggedIn && itemsUser === username;
   const shown = mine ? items : [];
+  const unreadOf = section => shown.filter(item => item.section === section && !item.read).length;
   return {
     loggedIn,
     items: shown,
     unread: shown.filter(item => !item.read).length,
+    // { alert, message }
+    unreadBySection: Object.fromEntries(SECTIONS.map(section => [section, unreadOf(section)])),
     lastCheck: mine ? lastCheck : null,
     checking: polling !== null,
     problem: mine ? problem : null
   };
 }
 
+// "3 התראות ו-2 הודעות", for the counts of each kind (none: left out)
+function describeCounts(alerts, messages) {
+  const parts = [];
+  if (alerts) {
+    parts.push(alerts === 1 ? 'התראה אחת' : `${alerts} התראות`);
+  }
+  if (messages) {
+    parts.push(messages === 1 ? 'הודעה אחת' : `${messages} הודעות`);
+  }
+  // "ו" joins a word as it is, and a number with a hyphen
+  return parts.length < 2 ? parts.join('') : `${parts[0]} ו${/^\d/.test(parts[1]) ? '-' : ''}${parts[1]}`;
+}
+
 function announce(fresh, firstCheck) {
   if (fresh.length === 0) {
     return;
   }
-  if (firstCheck || fresh.length > 1) {
-    const count = fresh.length;
-    config.notify({
-      title: 'אתר המכלול',
-      body: firstCheck ? (count === 1 ? 'יש לך הודעה אחת שלא נקראה' : `יש לך ${count} הודעות שלא נקראו`) : `${count} הודעות חדשות`
-    });
-    return;
+  const alerts = fresh.filter(item => item.section === 'alert').length;
+  const messages = fresh.length - alerts;
+  if (firstCheck) {
+    config.notify({ title: 'אתר המכלול', body: `יש לך ${describeCounts(alerts, messages)} שלא נקראו` });
+  } else if (fresh.length > 1) {
+    config.notify({ title: 'אתר המכלול', body: `חדש באתר: ${describeCounts(alerts, messages)}` });
+  } else {
+    config.notify({ title: fresh[0].section === 'message' ? 'הודעה חדשה באתר המכלול' : 'התראה חדשה באתר המכלול', body: fresh[0].header });
   }
-  config.notify({ title: 'הודעה חדשה באתר המכלול', body: fresh[0].header });
 }
 
 async function check() {
@@ -167,12 +190,14 @@ async function check() {
       meta: 'notifications',
       notprop: 'list|count',
       notformat: 'model',
-      notsections: 'alert|message',
+      notsections: SECTIONS.join('|'),
+      notgroupbysection: '1',
       notlimit: String(FETCH_LIMIT)
     });
     const state = userState(username);
-    const list = (answer.query && answer.query.notifications && answer.query.notifications.list) || [];
-    items = list.map(notification => toItem(notification, state.read))
+    const grouped = (answer.query && answer.query.notifications) || {};
+    items = SECTIONS.flatMap(section => ((grouped[section] && grouped[section].list) || [])
+      .map(notification => toItem(notification, state.read, section)))
       .sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)));
     const fresh = items.filter(item => !item.read && !state.seen.has(item.id));
     announce(fresh, !state.known);
@@ -257,8 +282,9 @@ function markRead(ids) {
   events.emit('change');
 }
 
-function markAllRead() {
-  markRead(items.filter(item => !item.read).map(item => item.id));
+// All of one kind (`section`), or of both
+function markAllRead(section = null) {
+  markRead(items.filter(item => !item.read && (!section || item.section === section)).map(item => item.id));
 }
 
 // The notification with `id`, or null
@@ -268,5 +294,5 @@ function find(id) {
 
 module.exports = {
   events, configure, start, stop, isRunning, checkNow, getStatus, markRead, markAllRead, find,
-  POLL_INTERVAL_MS, _internal: { plainText, toItem }
+  POLL_INTERVAL_MS, SECTIONS, _internal: { plainText, toItem, describeCounts }
 };

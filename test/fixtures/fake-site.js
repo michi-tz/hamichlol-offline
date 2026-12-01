@@ -10,7 +10,9 @@
 //        Every refresh revokes the refresh token used, as the site does.
 //   GET  /w/rest.php/oauth2/resource/profile  { username }
 //   GET  /w/api.php                      meta=notifications (the list in
-//        `notifications`); anything else answers an error
+//        `notifications`, each with its `section`: 'alert' (the default) or
+//        'message'; grouped by section with notgroupbysection); anything else
+//        answers an error
 //
 // Switches (properties of the returned object):
 //   blocked    every answer is Cloudflare's HTML challenge (403)
@@ -158,8 +160,21 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
           json(res, 200, { errors: [{ code: 'login-required', text: 'You must be logged in.' }] });
           return;
         }
-        const list = site.notifications.slice(0, Number(params.notlimit) || 25);
-        json(res, 200, { batchcomplete: true, query: { notifications: { list, count: String(list.filter(item => !item.read).length), rawcount: list.filter(item => !item.read).length } } });
+        const limit = Number(params.notlimit) || 25;
+        const counted = list => ({ count: String(list.filter(item => !item.read).length), rawcount: list.filter(item => !item.read).length });
+        if (params.notgroupbysection) {
+          // As Echo answers: a list per section, each up to the limit
+          const sections = {};
+          for (const section of (params.notsections || 'alert|message').split('|')) {
+            const list = site.notifications.filter(item => (item.section || 'alert') === section).slice(0, limit);
+            sections[section] = { list, continue: null, ...counted(list) };
+          }
+          const all = Object.values(sections).flatMap(section => section.list);
+          json(res, 200, { batchcomplete: true, query: { notifications: { ...sections, ...counted(all) } } });
+          return;
+        }
+        const list = site.notifications.slice(0, limit);
+        json(res, 200, { batchcomplete: true, query: { notifications: { list, ...counted(list) } } });
         return;
       }
       json(res, 200, { errors: [{ code: 'badvalue', text: 'Unrecognized value' }] });

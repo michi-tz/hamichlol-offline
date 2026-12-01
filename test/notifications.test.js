@@ -19,14 +19,14 @@ const safeStorage = {
 };
 
 // A notification as Echo's API gives it with notformat=model
-function notification(id, { header = `<strong>עורך</strong> הזכיר אותך בדף &quot;שיחה&quot;`, url, read = false, minutesAgo = id } = {}) {
+function notification(id, { header = `<strong>עורך</strong> הזכיר אותך בדף &quot;שיחה&quot;`, url, read = false, minutesAgo = id, section = 'alert' } = {}) {
   const time = new Date(Date.UTC(2026, 11, 1, 12, 0) - minutesAgo * 60000);
   return {
     wiki: 'hamichlol_main-mw_',
     id,
     type: 'mention',
     category: 'mention',
-    section: 'alert',
+    section,
     timestamp: { utciso8601: time.toISOString().replace(/\.\d+Z$/, 'Z'), utcunix: String(time / 1000) },
     title: { full: 'שיחה:ירושלים', namespace: 'שיחה', 'namespace-key': 1, text: 'ירושלים' },
     agent: { id: 5, name: 'עורך' },
@@ -85,12 +85,13 @@ describe('Sync: notifications from the site', function() {
 
     const request = site.requests.find(entry => entry.params.meta === 'notifications');
     expect(request.auth).to.be.a('string');
-    expect(request.params).to.include({ notformat: 'model', notprop: 'list|count', format: 'json' });
+    expect(request.params).to.include({ notformat: 'model', notprop: 'list|count', format: 'json', notgroupbysection: '1', notsections: 'alert|message' });
     const status = notifications.getStatus();
     expect(status).to.include({ loggedIn: true, unread: 1, problem: null, checking: false });
     expect(status.items).to.have.lengthOf(2);
     expect(status.items[0]).to.include({
       id: '1',
+      section: 'alert',
       header: 'עורך הזכיר אותך בדף "שיחה"',
       body: 'תוכן ההודעה',
       read: false,
@@ -122,21 +123,53 @@ describe('Sync: notifications from the site', function() {
     expect(toItem(notification(5, { url: 'http://www.hamichlol.org.il/x' }), new Set()).url).to.equal('https://www.hamichlol.org.il/w/index.php?title=Special%3ANotifications');
   });
 
-  it('should announce new unread notifications: a summary at first, then what is new', async function() {
-    site.notifications = [notification(1), notification(2), notification(3, { read: true })];
+  it('should announce new unread ones: a summary at first, then what is new, by kind', async function() {
+    site.notifications = [notification(1), notification(2), notification(3, { read: true }), notification(8, { section: 'message' })];
     await notifications.checkNow();
-    expect(announced).to.deep.equal([{ title: 'אתר המכלול', body: 'יש לך 2 הודעות שלא נקראו' }]);
+    expect(announced).to.deep.equal([{ title: 'אתר המכלול', body: 'יש לך 2 התראות והודעה אחת שלא נקראו' }]);
 
     await notifications.checkNow();
     expect(announced).to.have.lengthOf(1);
 
     site.notifications.unshift(notification(4, { header: 'תודה <b>ממשתמש</b>', minutesAgo: 0 }));
     await notifications.checkNow();
-    expect(announced[1]).to.deep.equal({ title: 'הודעה חדשה באתר המכלול', body: 'תודה ממשתמש' });
+    expect(announced[1]).to.deep.equal({ title: 'התראה חדשה באתר המכלול', body: 'תודה ממשתמש' });
 
-    site.notifications.unshift(notification(5, { minutesAgo: 0 }), notification(6, { minutesAgo: 0 }));
+    site.notifications.unshift(notification(9, { header: 'הודעה בדף השיחה', minutesAgo: 0, section: 'message' }));
     await notifications.checkNow();
-    expect(announced[2]).to.deep.equal({ title: 'אתר המכלול', body: '2 הודעות חדשות' });
+    expect(announced[2]).to.deep.equal({ title: 'הודעה חדשה באתר המכלול', body: 'הודעה בדף השיחה' });
+
+    site.notifications.unshift(notification(5, { minutesAgo: 0 }), notification(6, { minutesAgo: 0 }), notification(7, { minutesAgo: 0, section: 'message' }));
+    await notifications.checkNow();
+    expect(announced[3]).to.deep.equal({ title: 'אתר המכלול', body: 'חדש באתר: 2 התראות והודעה אחת' });
+  });
+
+  it('should keep alerts and messages apart, each with its own count, and fetch each kind on its own', async function() {
+    // More alerts than one request brings: the messages are still there
+    site.notifications = [
+      ...Array.from({ length: 30 }, (unused, index) => notification(100 + index)),
+      notification(1, { section: 'message', minutesAgo: 500 }),
+      notification(2, { section: 'message', minutesAgo: 600, read: true })
+    ];
+    await notifications.checkNow();
+    const status = notifications.getStatus();
+    expect(status.items.filter(item => item.section === 'alert')).to.have.lengthOf(25);
+    expect(status.items.filter(item => item.section === 'message').map(item => item.id)).to.deep.equal(['1', '2']);
+    expect(status.unreadBySection).to.deep.equal({ alert: 25, message: 1 });
+    expect(status.unread).to.equal(26);
+
+    notifications.markAllRead('message');
+    expect(notifications.getStatus().unreadBySection).to.deep.equal({ alert: 25, message: 0 });
+    notifications.markAllRead('alert');
+    expect(notifications.getStatus().unread).to.equal(0);
+  });
+
+  it('should count each kind in Hebrew', function() {
+    const { describeCounts } = notifications._internal;
+    expect(describeCounts(3, 2)).to.equal('3 התראות ו-2 הודעות');
+    expect(describeCounts(1, 1)).to.equal('התראה אחת והודעה אחת');
+    expect(describeCounts(0, 4)).to.equal('4 הודעות');
+    expect(describeCounts(2, 0)).to.equal('2 התראות');
   });
 
   it('should keep notifications marked read on this computer, across restarts', async function() {
