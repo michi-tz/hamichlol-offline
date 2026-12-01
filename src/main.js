@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const serverManager = require('./server-manager');
 const { APP_NAME, buildMenuTemplate } = require('./menu');
-const { WikiView, SIDE_PANEL_WIDTH } = require('./wiki-view');
+const { WikiView, SIDE_PANEL_WIDTH, isRightToLeft } = require('./wiki-view');
 const syncPackages = require('./sync/packages');
 const syncBackground = require('./sync/background');
 const siteApi = require('./sync/remote-api');
@@ -35,6 +35,9 @@ const panel = { open: false, tab: 'alert' };
 let serversWereRunning = false;
 
 const wikiView = new WikiView({
+  // The window is mirrored when Chromium's interface language is written
+  // right to left (it runs in Hebrew: see the 'lang' switch below)
+  mirrored: () => isRightToLeft(app.isReady() ? app.getLocale() : 'he'),
   onChange: () => {
     updateWindowTitle();
     sendToPage('wiki-changed', wikiView.describe());

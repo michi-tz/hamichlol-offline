@@ -81,11 +81,12 @@ function errorPage(homeUrl, description) {
 
 class WikiView {
   // `onChange` is called when the page shown in the view changes (title, history)
-  // `mirrored`: whether the window's content is laid out right to left, so
-  // that x counts from its right edge. Windows mirrors the window of an app
-  // whose interface language is written right to left (main.js runs Chromium
-  // in Hebrew); other systems do not.
-  constructor({ onChange = () => {}, mirrored = process.platform === 'win32' } = {}) {
+  // `mirrored()`: whether the window's content is laid out right to left, so
+  // that x counts from its right edge. Chromium does that, on every system,
+  // when the interface language is written right to left (main.js runs it in
+  // Hebrew); asked at each layout, since the language is known only once the
+  // app is ready.
+  constructor({ onChange = () => {}, mirrored = () => false } = {}) {
     this.mirrored = mirrored;
     this.window = null;
     this.view = null;
@@ -206,9 +207,9 @@ class WikiView {
 
   // The whole content area of the window below the bar, but the room kept
   // for the side panel at its left. In a mirrored window x counts from the
-  // right, so the view starts at 0 to leave the left free (seen on Windows: at
-  // x = the panel's width, the room was left on the right, and the panel,
-  // drawn on the left, was under the wiki).
+  // right, so the view starts at 0 to leave the left free (at x = the panel's
+  // width, the room was left on the right, and the panel, drawn on the left,
+  // was under the wiki).
   layout() {
     if (!this.view || !this.window || this.window.isDestroyed()) {
       return;
@@ -216,7 +217,7 @@ class WikiView {
     const [width, height] = this.window.getContentSize();
     const reserved = Math.min(this.reservedWidth, width);
     this.view.setBounds({
-      x: this.mirrored ? 0 : reserved,
+      x: this.mirrored() ? 0 : reserved,
       y: WIKI_BAR_HEIGHT,
       width: width - reserved,
       height: Math.max(0, height - WIKI_BAR_HEIGHT)
@@ -278,4 +279,10 @@ class WikiView {
   }
 }
 
-module.exports = { WikiView, WIKI_BAR_HEIGHT, SIDE_PANEL_WIDTH, WIKI_PARTITION, isWikiUrl, openExternally, errorPage };
+// Whether text in the language of `locale` (e.g. "he", "ar-EG") is written
+// right to left
+function isRightToLeft(locale) {
+  return /^(ar|fa|he|iw|ps|sd|ug|ur|yi|dv|ckb)(\b|[-_])/i.test(String(locale || ''));
+}
+
+module.exports = { isRightToLeft, WikiView, WIKI_BAR_HEIGHT, SIDE_PANEL_WIDTH, WIKI_PARTITION, isWikiUrl, openExternally, errorPage };

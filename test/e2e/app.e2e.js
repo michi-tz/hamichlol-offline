@@ -139,6 +139,32 @@ describe('Application window (dev mode)', function() {
   });
   const openedExternally = () => app.evaluate(() => global.openedExternally);
 
+  // The colours on the screen at points of the window's content area, given
+  // as fractions of its width and height ([[0.5, 0.5], ...]), as '#RRGGBB'.
+  // Read from the X display (ImageMagick's import), since a capture of the
+  // page leaves out the wiki view; null where that is not available.
+  async function screenColors(points) {
+    const { execFileSync } = require('child_process');
+    if (!process.env.DISPLAY) {
+      return null;
+    }
+    try {
+      execFileSync('import', ['-version'], { stdio: 'ignore' });
+    } catch (error) {
+      console.log('    (ImageMagick not installed: the screen is not checked)');
+      return null;
+    }
+    const area = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentBounds());
+    const file = path.join(dataDir, 'screen.png');
+    execFileSync('import', ['-window', 'root', file]);
+    return points.map(([fx, fy]) => {
+      const x = Math.round(area.x + area.width * fx);
+      const y = Math.round(area.y + area.height * fy);
+      const text = execFileSync('convert', [file, '-crop', `1x1+${x}+${y}`, '+repage', '-depth', '8', 'txt:-'], { encoding: 'utf8' });
+      return (/#([0-9A-F]{6})/i.exec(text) || [null, ''])[0].toUpperCase();
+    });
+  }
+
   const menuItem = id => app.evaluate(({ Menu }, itemId) => {
     const item = Menu.getApplicationMenu().getMenuItemById(itemId);
     return item ? { label: item.label, enabled: item.enabled } : null;
@@ -249,10 +275,20 @@ describe('Application window (dev mode)', function() {
       expect(await page.$$eval('.panel-list .item-header', lines => lines.map(line => line.textContent)))
         .to.deep.equal(['עורך הזכיר אותך', 'תודה']);
       expect(await page.evaluate(() => window.injected)).to.be.undefined;
-      // The wiki narrowed to make room for the panel, at the window's left
+      // The wiki narrowed to make room for the panel. The window is laid out
+      // right to left (the interface is in Hebrew), so x counts from its right
+      // edge: the view starts there, and the left stays free for the panel.
       const narrowed = await viewInfo();
-      expect(narrowed.bounds.x).to.equal(380);
+      expect(narrowed.bounds.x).to.equal(0);
       expect(narrowed.bounds.width).to.equal(before.bounds.width - 380);
+      // What is on the screen: the panel at the left, the wiki at the right
+      // (a mistake here once left the page's grey background at the right,
+      // and the panel under the wiki, which no check of numbers saw)
+      const colors = await screenColors([[0.95, 0.8], [0.05, 0.8]]);
+      if (colors) {
+        expect(colors[0], 'right of the window: the wiki, not the page behind it').to.not.equal('#F4F6FA');
+        expect(await page.isVisible('#panelCheckBtn')).to.be.true;
+      }
 
       await page.click('#messageTab');
       await page.waitForFunction(() => document.querySelector('.panel-list .item-header').textContent === 'הודעה בדף השיחה');
