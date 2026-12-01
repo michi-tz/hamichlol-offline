@@ -176,6 +176,42 @@ describe('Sync: notifications from the site', function() {
     expect(notifications.getStatus().items).to.deep.equal([]);
   });
 
+  it('should say so when the site refuses the account although it is still logged in', async function() {
+    site.notifications = [notification(1)];
+    await notifications.checkNow();
+    site.apiRefuses = true;
+    await notifications.checkNow();
+    expect(account.getStatus().loggedIn).to.be.true;
+    expect(notifications.getStatus().problem).to.include('האתר לא קיבל את ההתחברות');
+    // Renewed once, then given up on
+    expect(site.refreshCount).to.equal(1);
+  });
+
+  it('should log out when a refused token cannot be renewed', async function() {
+    account.logout();
+    site.noRefreshToken = true;
+    await login();
+    site.revoked = true;
+    await notifications.checkNow();
+    expect(account.getStatus()).to.include({ loggedIn: false });
+    expect(account.getStatus().problem).to.include('פגה או בוטלה');
+  });
+
+  it('should never show one user\'s notifications to the next', async function() {
+    site.notifications = [notification(1)];
+    await notifications.checkNow();
+    expect(notifications.getStatus().unread).to.equal(1);
+    account.logout();
+    site.username = 'משתמש אחר';
+    site.notifications = [];
+    await login();
+    // Before the new user's first check, as after it
+    expect(notifications.getStatus()).to.include({ unread: 0, lastCheck: null });
+    expect(notifications.getStatus().items).to.deep.equal([]);
+    await notifications.checkNow();
+    expect(notifications.getStatus().items).to.deep.equal([]);
+  });
+
   it('should check at once when started, then on schedule, never two checks at the same time', async function() {
     notifications.configure({ dataPath: () => tempDir, notify: () => {}, intervalMs: 100 });
     const checks = () => site.requests.filter(entry => entry.params.meta === 'notifications').length;

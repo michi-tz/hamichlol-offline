@@ -18,6 +18,10 @@ const MAIN = require.resolve('../src/main');
 const SERVER_MANAGER = require.resolve('../src/server-manager');
 // Modules that take what they need from "electron" when they are loaded
 const ELECTRON_USERS = [MAIN, require.resolve('../src/wiki-view'), require.resolve('../src/menu')];
+// Loaded by main.js; reloaded with it, so their listeners and their copy of
+// the server manager are those of the main.js under test
+const SYNC_MODULES = ['packages', 'background', 'state', 'export-reader', 'account', 'notifications', 'remote-api', 'site']
+  .map(name => require.resolve(`../src/sync/${name}`));
 
 // A stand-in for a page's webContents: records what is sent to it and the
 // handlers registered on it
@@ -298,7 +302,7 @@ describe('Electron main process', function() {
   // against a fake Electron.
   async function loadMain(options) {
     fake = createFakeElectron(tempDir, options);
-    for (const module of [...ELECTRON_USERS, SERVER_MANAGER]) {
+    for (const module of [...ELECTRON_USERS, ...SYNC_MODULES, SERVER_MANAGER]) {
       delete require.cache[module];
     }
     Module._load = function(request, ...rest) {

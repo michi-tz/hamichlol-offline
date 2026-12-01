@@ -37,6 +37,8 @@ let config = {
 };
 
 let items = [];
+// Whose notifications `items` are
+let itemsUser = null;
 let lastCheck = null;
 let problem = null;
 let timer = null;
@@ -116,14 +118,17 @@ function toItem(notification, localRead) {
 }
 
 function getStatus() {
-  const { loggedIn } = account.getStatus();
+  const { loggedIn, username } = account.getStatus();
+  // Never another user's list, nor what failed for them
+  const mine = loggedIn && itemsUser === username;
+  const shown = mine ? items : [];
   return {
     loggedIn,
-    items: loggedIn ? items : [],
-    unread: loggedIn ? items.filter(item => !item.read).length : 0,
-    lastCheck,
+    items: shown,
+    unread: shown.filter(item => !item.read).length,
+    lastCheck: mine ? lastCheck : null,
     checking: polling !== null,
-    problem: loggedIn ? problem : null
+    problem: mine ? problem : null
   };
 }
 
@@ -146,8 +151,15 @@ async function check() {
   const { loggedIn, username } = account.getStatus();
   if (!loggedIn) {
     items = [];
+    itemsUser = null;
     problem = null;
     return;
+  }
+  if (itemsUser !== username) {
+    items = [];
+    lastCheck = null;
+    problem = null;
+    itemsUser = username;
   }
   try {
     const answer = await account.apiGet({
@@ -172,13 +184,14 @@ async function check() {
     problem = null;
     failures = 0;
   } catch (error) {
-    if (error instanceof remote.AuthError) {
-      // account.js logs the user out when the site refused the account
+    if (error instanceof remote.AuthError && !account.getStatus().loggedIn) {
+      // The site refused the account, and account.js logged the user out
       problem = null;
-    } else {
-      problem = error.message;
-      failures += 1;
+      return;
     }
+    // Refused although still logged in (e.g. a blocked user), or unreachable
+    problem = error instanceof remote.AuthError ? `האתר לא קיבל את ההתחברות: ${error.message}` : error.message;
+    failures += 1;
   }
 }
 

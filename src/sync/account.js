@@ -332,11 +332,16 @@ async function accessToken({ forceRenew = false } = {}) {
 }
 
 // Call the action API as the user; a token the site refuses is renewed once
+// (A token refused without a refresh token to renew it logs the user out.)
 async function apiGet(params) {
   try {
     return await remote.apiGet(params, { accessToken: await accessToken() });
   } catch (error) {
-    if (!(error instanceof remote.AuthError) || !session || !session.refreshToken) {
+    if (!(error instanceof remote.AuthError) || !session) {
+      throw error;
+    }
+    if (!session.refreshToken) {
+      logout('ההתחברות לאתר פגה או בוטלה. יש להתחבר שוב');
       throw error;
     }
     return remote.apiGet(params, { accessToken: await accessToken({ forceRenew: true }) });

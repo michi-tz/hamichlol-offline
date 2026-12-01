@@ -17,6 +17,9 @@
 //   revoked    the tokens are refused (as after the user revoked the access)
 //   deny       the user does not approve the access
 //   expiresIn  the lifetime of access tokens, in seconds
+//   apiRefuses the action API refuses every token (as for a blocked user),
+//              while the token endpoint still renews them
+//   noRefreshToken  tokens are issued without a refresh token
 //   tokenEndpointStatus  the token endpoint answers this HTTP status with a
 //              JSON error that is not an OAuth refusal (e.g. 404, 500)
 // `requests` lists what was asked: { method, path, params, auth }.
@@ -35,6 +38,8 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
     deny: false,
     expiresIn: 3600,
     tokenEndpointStatus: null,
+    apiRefuses: false,
+    noRefreshToken: false,
     requests: [],
     notifications: [],
     codes: new Map(),
@@ -52,6 +57,9 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
     const accessToken = base64url(crypto.randomBytes(16));
     const refreshToken = base64url(crypto.randomBytes(16));
     site.accessTokens.add(accessToken);
+    if (site.noRefreshToken) {
+      return { token_type: 'Bearer', expires_in: site.expiresIn, access_token: accessToken };
+    }
     site.refreshTokens.add(refreshToken);
     return { token_type: 'Bearer', expires_in: site.expiresIn, access_token: accessToken, refresh_token: refreshToken };
   };
@@ -137,6 +145,10 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
     }
 
     if (url.pathname === '/w/api.php') {
+      if (bearer(req) && site.apiRefuses) {
+        json(res, 200, { errors: [{ code: 'mwoauth-invalid-authorization-blocked-user', text: 'The authorization headers in your request are for a user that is blocked here.' }] });
+        return;
+      }
       if (bearer(req) && !tokenOk(req)) {
         json(res, 200, { errors: [{ code: 'mwoauth-invalid-authorization', text: 'The authorization headers in your request are not valid: Invalid access token' }] });
         return;

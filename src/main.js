@@ -75,11 +75,13 @@ notifications.configure({
     if (!Notification || !Notification.isSupported()) {
       return;
     }
-    const shown = new Notification({ title, body });
-    shown.on('click', () => showNotificationsWindow());
-    shown.show();
+    // Kept, so its click handler is not collected while it is shown
+    lastToast = new Notification({ title, body });
+    lastToast.on('click', () => showNotificationsWindow());
+    lastToast.show();
   }
 });
+let lastToast = null;
 
 // The window that lists the notifications, while it is open
 let notificationsWindow = null;
@@ -143,9 +145,11 @@ function setupApp() {
     }
     // Stop servers left running by a previous run that crashed or was killed
     cleanupStaleProcesses().catch(error => console.error('Failed to clean up leftover servers:', error));
-    // Notifications of Windows name the app by this id (the installer sets the same)
+    // Windows shows notifications only of an app with an id: the installed
+    // app's (the installer sets the same), or the Electron program's when it
+    // runs from the sources (npm start), as Electron's documentation advises
     if (process.platform === 'win32' && app.setAppUserModelId) {
-      app.setAppUserModelId('com.hamichlol.offline');
+      app.setAppUserModelId(app.isPackaged ? 'com.hamichlol.offline' : process.execPath);
     }
     createWindow();
     syncState();
