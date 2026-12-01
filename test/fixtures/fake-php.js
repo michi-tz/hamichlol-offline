@@ -55,6 +55,7 @@ function runSyncScript(script, scriptArgs) {
   const finish = () => {
     const entry = {
       script,
+      pid: process.pid,
       args: scriptArgs,
       dbPort: process.env.HAMICHLOL_DB_PORT || null,
       input: chunks.length ? Buffer.concat(chunks).toString('utf8') : null

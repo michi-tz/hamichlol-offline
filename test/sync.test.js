@@ -415,6 +415,12 @@ describe('Sync: importing an export into the wiki', function() {
     await importExportFile(exportFile);
     expect(await waitFor(() => scripts().includes('refreshLinks'))).to.be.true;
     expect(background.getStatus().phase).to.equal('refreshLinks');
+    // Below the wiki's own server
+    const running = maintenanceLog().filter(entry => entry.script === 'refreshLinks');
+    expect(running.length).to.be.above(0);
+    for (const entry of running) {
+      expect(require('os').getPriority(entry.pid)).to.equal(require('os').constants.priority.PRIORITY_BELOW_NORMAL);
+    }
 
     await serverManager.stopServers();
     expect(background.isRunning()).to.be.false;

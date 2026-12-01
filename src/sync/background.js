@@ -83,11 +83,26 @@ function isRunning() {
   return current !== null;
 }
 
+// The background scripts run below normal priority, so that the PHP server
+// that shows the wiki (which parses a page when it is first viewed after an
+// import) is not slowed down by them
+function lowerPriority(child) {
+  try {
+    if (child.pid) {
+      os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+    }
+  } catch (error) {
+    console.error(`Could not lower the priority of a background script: ${error.message}`);
+  }
+}
+
 async function runScript(job, script, args) {
   if (job.stopping) {
     throw Object.assign(new Error('stopped'), { stopped: true });
   }
   const { child, done } = serverManager.startMaintenance(script, args, { label: `${script}.php` });
+  // Below the wiki's own server: reading the wiki comes first
+  lowerPriority(child);
   job.children.add(child);
   try {
     return await done;
