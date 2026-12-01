@@ -23,8 +23,9 @@ const DEFAULT_MYSQL_PORT = 3306;
 const DB_PORT_ENV = 'HAMICHLOL_DB_PORT';
 
 const SERVER_START_TIMEOUT_MS = 60000;
-// How long the list of PHP releases may take; without it, the pinned release is used
-const PHP_RELEASES_TIMEOUT_MS = 15000;
+// How long a list of PHP or MediaWiki releases may take; without it, the
+// pinned release is used
+const RELEASES_TIMEOUT_MS = 15000;
 const MYSQL_SHUTDOWN_TIMEOUT_MS = 15000;
 const MYSQL_CONNECT_TIMEOUT_MS = 5000;
 const PROCESS_KILL_TIMEOUT_MS = 5000;
@@ -226,11 +227,19 @@ function numericVersion(version) {
   return match ? match[0] : null;
 }
 
-// Whether `version` is older than the MediaWiki this app installs. False when
-// it is unknown: nothing is replaced or upgraded on a guess.
-function isOlderThanPinned(version) {
+// Whether `version` is of an older branch than the MediaWiki this app
+// installs. False when it is unknown: nothing is replaced or upgraded on a guess.
+function isOlderBranch(version) {
   const current = numericVersion(version);
-  return Boolean(current) && systemTools.compareVersions(current, DOWNLOADS.mediawiki.version) < 0;
+  return Boolean(current) && systemTools.compareVersions(current, `${MEDIAWIKI_BRANCH}.0`) < 0;
+}
+
+// The MediaWiki release a download gets, as far as is known without asking
+// the network: the newest of the branch seen on the release list (see
+// latestMediaWikiRelease), else the pinned one
+function mediaWikiDownloadVersion() {
+  const seen = knownMediaWikiRelease();
+  return seen ? seen.version : DOWNLOADS.mediawiki.version;
 }
 
 // Where MediaWiki's files come from: already in the data folder, a copy of an
@@ -243,7 +252,7 @@ function resolveMediaWiki() {
     // moved to a newer MediaWiki) are simply replaced; any release of the
     // pinned branch is fine, as for an installation found on the computer.
     // An installed wiki is kept, and upgraded on request (upgradeMediaWiki).
-    const olderBranch = isOlderThanPinned(version) && !numericVersion(version).startsWith(`${MEDIAWIKI_BRANCH}.`);
+    const olderBranch = isOlderBranch(version);
     if (fs.existsSync(localSettings) || !olderBranch) {
       return { source: 'installed', dir: mediaWikiPath, version };
     }
@@ -261,28 +270,29 @@ function resolveMediaWiki() {
     return {
       source: 'download',
       dir: null,
-      version: DOWNLOADS.mediawiki.version,
+      version: mediaWikiDownloadVersion(),
       problem: `${found.dir} (${found.version}): דורש PHP ${found.minPhp} ומעלה`
     };
   }
   return {
     source: 'download',
     dir: null,
-    version: DOWNLOADS.mediawiki.version,
+    version: mediaWikiDownloadVersion(),
     // Why an installation found on the computer is not used (e.g. another branch)
     problem: found ? `${found.dir} (${found.version || '?'}): ${found.reason}` : null
   };
 }
 
-// The upgrade an installed wiki can get: { from, to }, or null when it is up
-// to date, newer than this app's version (never downgraded) or of unknown version.
+// The upgrade an installed wiki can get: { from, to }, or null when it is of
+// this app's branch (any patch release of it), newer (never downgraded) or of
+// unknown version.
 function availableUpgrade() {
   const { mediaWikiPath, localSettings } = getPaths();
   if (!fs.existsSync(localSettings)) {
     return null;
   }
   const from = readMediaWikiVersion(mediaWikiPath);
-  return isOlderThanPinned(from) ? { from, to: DOWNLOADS.mediawiki.version } : null;
+  return isOlderBranch(from) ? { from, to: mediaWikiDownloadVersion() } : null;
 }
 
 function readMediaWikiVersion(dir) {
@@ -959,7 +969,7 @@ function getStatus() {
     versions: {
       php: DOWNLOADS.php.version,
       mariadb: DOWNLOADS.mariadb.version,
-      mediawiki: DOWNLOADS.mediawiki.version
+      mediawiki: mediaWikiDownloadVersion()
     }
   };
 }
@@ -1077,11 +1087,8 @@ async function downloadAndExtract(urls, targetDir, { stripRootFolder = false, pr
 // publishes: { version, url, sha256 }. Throws when the list cannot be read or
 // does not look as expected; everything taken from it is checked, since it
 // decides what is downloaded and the name of the folder it goes to.
-async function readPhpReleases() {
-  const { releases, build } = DOWNLOADS.php;
-  if (!releases) {
-    throw new Error('no release list');
-  }
+// The text at `url`, or a rejection after RELEASES_TIMEOUT_MS
+async function fetchReleaseList(url) {
   // Raced as well as aborted: not every fetch implementation honours the signal
   const controller = new AbortController();
   let timer;
@@ -1089,18 +1096,25 @@ async function readPhpReleases() {
     timer = setTimeout(() => {
       controller.abort();
       reject(new Error('timed out'));
-    }, PHP_RELEASES_TIMEOUT_MS);
+    }, RELEASES_TIMEOUT_MS);
   });
-  let list;
   try {
-    const response = await Promise.race([fetchImpl(releases, { redirect: 'follow', signal: controller.signal }), timeout]);
+    const response = await Promise.race([fetchImpl(url, { redirect: 'follow', signal: controller.signal }), timeout]);
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
-    list = JSON.parse(await Promise.race([response.text(), timeout]));
+    return await Promise.race([response.text(), timeout]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function readPhpReleases() {
+  const { releases, build } = DOWNLOADS.php;
+  if (!releases) {
+    throw new Error('no release list');
+  }
+  const list = JSON.parse(await fetchReleaseList(releases));
   const entry = list && list[PHP_BRANCH];
   const version = entry && entry.version;
   const zip = entry && entry[build] && entry[build].zip;
@@ -1123,6 +1137,88 @@ async function latestPhpRelease() {
     console.error(`Could not read the list of PHP releases: ${error.message}`);
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// The newest MediaWiki release of the branch (see versions.js)
+//
+// Read from the directory listing of releases.wikimedia.org: the newest
+// mediawiki-<branch>.<n>.zip (not the -core or .patch files, nor a release
+// candidate), never older than the pinned release. The version last seen is
+// kept in mediawiki-release.json, so the status (which is synchronous) can
+// name what a download will get.
+// ---------------------------------------------------------------------------
+
+const MEDIAWIKI_RELEASE_FILE = 'mediawiki-release.json';
+
+// The newest release of the branch in a directory listing, or null
+function newestMediaWikiInListing(html) {
+  const pattern = new RegExp(`href="mediawiki-(${MEDIAWIKI_BRANCH.replace('.', '\\.')}\\.\\d{1,3})\\.zip"`, 'g');
+  let newest = null;
+  for (const [, version] of html.matchAll(pattern)) {
+    if (!newest || systemTools.compareVersions(version, newest) > 0) {
+      newest = version;
+    }
+  }
+  return newest;
+}
+
+// The release last seen on the list ({ version, url }), if it is of this
+// branch and not older than the pinned one; else null
+function knownMediaWikiRelease() {
+  let seen;
+  try {
+    seen = JSON.parse(fs.readFileSync(path.join(dataPath, MEDIAWIKI_RELEASE_FILE), 'utf8'));
+  } catch (error) {
+    return null;
+  }
+  const version = seen && seen.version;
+  if (typeof version !== 'string' || !version.startsWith(`${MEDIAWIKI_BRANCH}.`) || !numericVersion(version) ||
+      systemTools.compareVersions(version, DOWNLOADS.mediawiki.version) < 0) {
+    return null;
+  }
+  return { version, url: mediaWikiZipUrl(version) };
+}
+
+function mediaWikiZipUrl(version) {
+  return new URL(`mediawiki-${version}.zip`, DOWNLOADS.mediawiki.releases).href;
+}
+
+// Ask the release list for the newest release of the branch: { version, url },
+// or null (logged) when the list cannot be read or offers nothing newer than
+// the pinned release. What it finds is kept for the status.
+async function latestMediaWikiRelease() {
+  const { releases } = DOWNLOADS.mediawiki;
+  if (!releases) {
+    return null;
+  }
+  let newest;
+  try {
+    newest = newestMediaWikiInListing(await fetchReleaseList(releases));
+  } catch (error) {
+    console.error(`Could not read the list of MediaWiki releases: ${error.message}`);
+    return null;
+  }
+  if (!newest || systemTools.compareVersions(newest, DOWNLOADS.mediawiki.version) < 0) {
+    return null;
+  }
+  try {
+    fs.mkdirSync(dataPath, { recursive: true });
+    fs.writeFileSync(path.join(dataPath, MEDIAWIKI_RELEASE_FILE), JSON.stringify({ version: newest, checkedAt: new Date().toISOString() }));
+  } catch (error) {
+    console.error(`Could not keep the newest MediaWiki release: ${error.message}`);
+  }
+  return { version: newest, url: mediaWikiZipUrl(newest) };
+}
+
+// Where to download MediaWiki from: the newest release of the branch first,
+// the pinned one if that fails. { version, urls }
+async function mediaWikiDownload() {
+  const latest = await latestMediaWikiRelease();
+  if (!latest || latest.version === DOWNLOADS.mediawiki.version) {
+    return { version: DOWNLOADS.mediawiki.version, urls: DOWNLOADS.mediawiki.urls };
+  }
+  return { version: latest.version, urls: [latest.url, ...DOWNLOADS.mediawiki.urls] };
 }
 
 function preparePhp(root, finalDir) {
@@ -1538,8 +1634,9 @@ async function downloadServers() {
       console.log(`Copying installed MediaWiki ${mediawiki.version} from ${mediawiki.dir}`);
       await copyMediaWiki(mediawiki.dir, mediaWikiPath);
     } else {
-      console.log(`Downloading MediaWiki ${DOWNLOADS.mediawiki.version}...`);
-      await downloadAndExtract(DOWNLOADS.mediawiki.urls, mediaWikiPath, { stripRootFolder: true });
+      const download = await mediaWikiDownload();
+      console.log(`Downloading MediaWiki ${download.version}...`);
+      await downloadAndExtract(download.urls, mediaWikiPath, { stripRootFolder: true });
     }
   }
 
@@ -2622,12 +2719,11 @@ async function restoreAfterFailedUpdate(journal, error, enter) {
   }
 }
 
-// Upgrade the installed wiki to the MediaWiki version of versions.js.
-// The servers must be stopped. Throws a Hebrew message when the upgrade is
-// refused or fails; the wiki is then left as it was.
+// Upgrade the installed wiki of an older branch to the newest release of the
+// branch of versions.js. The servers must be stopped. Throws a Hebrew message
+// when the upgrade is refused or fails; the wiki is then left as it was.
 async function upgradeMediaWiki() {
   const paths = getPaths();
-  const to = DOWNLOADS.mediawiki.version;
   if (!fs.existsSync(paths.localSettings)) {
     throw new Error('MediaWiki עדיין לא הותקן');
   }
@@ -2639,6 +2735,15 @@ async function upgradeMediaWiki() {
   // The tree that is carried over must hold the settings the database matches
   await recoverInterruptedSettingsUpdate();
   const from = readMediaWikiVersion(paths.mediaWikiPath);
+  // A wiki of this branch keeps its patch release (see versions.js)
+  if (numericVersion(from) && !isOlderBranch(from) && systemTools.compareVersions(numericVersion(from), DOWNLOADS.mediawiki.version) < 0) {
+    throw new Error(`MediaWiki ${from} כבר מהענף ${MEDIAWIKI_BRANCH}, ורק מעבר לענף חדש משדרג ויקי מותקן`);
+  }
+  // Asked only when there is an upgrade to make
+  const download = numericVersion(from) && isOlderBranch(from) && !isDevMode()
+    ? await mediaWikiDownload()
+    : { version: mediaWikiDownloadVersion(), urls: DOWNLOADS.mediawiki.urls };
+  let to = download.version;
   checkUpgradeVersions(from, to);
 
   if (isDevMode()) {
@@ -2665,8 +2770,10 @@ async function upgradeMediaWiki() {
     try {
       await enter('prepare');
       console.log(`Upgrading MediaWiki ${from} to ${to}: downloading...`);
-      await downloadAndExtract(DOWNLOADS.mediawiki.urls, paths.mediaWikiNew, { stripRootFolder: true });
+      await downloadAndExtract(download.urls, paths.mediaWikiNew, { stripRootFolder: true });
       checkNewMediaWiki(paths.mediaWikiNew, from, php, localSettingsSource);
+      // The pinned release, when the newest one could not be downloaded
+      to = readMediaWikiVersion(paths.mediaWikiNew);
       await carryOverWikiFiles(paths.mediaWikiPath, paths.mediaWikiNew);
       // The app's settings as they are for the new release; update.php then
       // also creates what the extensions enabled there need
@@ -2729,6 +2836,7 @@ module.exports = {
   downloadServers,
   installMediaWiki,
   upgradeMediaWiki,
+  checkMediaWikiRelease: latestMediaWikiRelease,
   recoverInterruptedUpgrade,
   recoverInterruptedSettingsUpdate,
   retrySettingsUpdate,
@@ -2751,6 +2859,8 @@ module.exports = {
     downloadPhp,
     readPhpReleases,
     latestPhpRelease,
+    newestMediaWikiInListing,
+    latestMediaWikiRelease,
     recoverFromFailedPhp,
     setPhpCheck,
     removeOlderPhp,

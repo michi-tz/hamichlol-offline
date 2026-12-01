@@ -122,8 +122,10 @@ const VALID_CONFIG = {
 
 // No test reaches the internet: the app's own downloads may only go to the
 // local test servers (127.0.0.1). Anything else fails at once, as offline;
-// and the list of PHP releases is only read where a test points it at one.
+// and the lists of PHP and MediaWiki releases are only read where a test points
+// them at one.
 require('../src/versions').DOWNLOADS.php.releases = null;
+require('../src/versions').DOWNLOADS.mediawiki.releases = null;
 // The PHP folders the tests download hold no real program: take them as running
 require('../src/server-manager')._internal.setPhpCheck(async () => true);
 require('../src/server-manager').setFetch((url, options) => {

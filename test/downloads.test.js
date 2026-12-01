@@ -44,6 +44,7 @@ describe('Downloads', function() {
   let restoreEnv;
   let savedUrls;
   let savedPhpReleases;
+  let savedMediaWikiReleases;
 
   before(async function() {
     server = http.createServer((request, response) => {
@@ -90,8 +91,10 @@ describe('Downloads', function() {
       savedUrls[name] = entry.urls;
     }
     savedPhpReleases = DOWNLOADS.php.releases;
-    // Most tests are about the pinned release; the list is tested on its own below
+    savedMediaWikiReleases = DOWNLOADS.mediawiki.releases;
+    // Most tests are about the pinned release; the lists are tested on their own below
     DOWNLOADS.php.releases = null;
+    DOWNLOADS.mediawiki.releases = null;
   });
 
   afterEach(async function() {
@@ -100,6 +103,7 @@ describe('Downloads', function() {
       DOWNLOADS[name].urls = urls;
     }
     DOWNLOADS.php.releases = savedPhpReleases;
+    DOWNLOADS.mediawiki.releases = savedMediaWikiReleases;
     restoreEnv();
     removeDir(tempDir);
   });
@@ -682,6 +686,82 @@ describe('Downloads', function() {
       } finally {
         DOWNLOADS.mariadb.version = savedVersion;
       }
+    });
+
+    // The newest release of the MediaWiki branch, from the listing of releases.wikimedia.org
+    describe('The newest MediaWiki release', function() {
+      const { MEDIAWIKI_BRANCH } = require('../src/versions');
+      const pinned = () => DOWNLOADS.mediawiki.version;
+      const newer = () => `${MEDIAWIKI_BRANCH}.99`;
+      const releaseZip = version => zipOf({
+        [`mediawiki-${version}/index.php`]: '<?php',
+        [`mediawiki-${version}/maintenance/install.php`]: '<?php',
+        [`mediawiki-${version}/includes/Defines.php`]: `<?php\ndefine( 'MW_VERSION', '${version}' );\n`
+      });
+
+      // A listing like the site's, with the files it holds besides the releases
+      function publish(versions) {
+        const names = versions.flatMap(version => [
+          `mediawiki-${version}.zip`, `mediawiki-${version}.zip.sig`, `mediawiki-${version}.tar.gz`,
+          `mediawiki-core-${version}.zip`, `mediawiki-${version}.patch.zip`
+        ]);
+        names.push(`mediawiki-${MEDIAWIKI_BRANCH}.100-rc.0.zip`, 'mediawiki-9.99.0.zip');
+        files['/mw/'] = Buffer.from(`<html><body><a href="/mediawiki/">Parent</a>${names.map(name => `<a href="${name}">${name}</a>`).join('\n')}</body></html>`);
+        for (const version of versions) {
+          files[`/mw/mediawiki-${version}.zip`] = releaseZip(version);
+        }
+        DOWNLOADS.mediawiki.releases = `${baseUrl}/mw/`;
+      }
+
+      it('should find the newest release of the branch, and nothing else, in the listing', function() {
+        const html = `<a href="mediawiki-${MEDIAWIKI_BRANCH}.3.zip"></a><a href="mediawiki-${MEDIAWIKI_BRANCH}.12.zip"></a>` +
+          `<a href="mediawiki-core-${MEDIAWIKI_BRANCH}.20.zip"></a><a href="mediawiki-${MEDIAWIKI_BRANCH}.30.patch.zip"></a>` +
+          `<a href="mediawiki-${MEDIAWIKI_BRANCH}.40-rc.0.zip"></a><a href="mediawiki-9.99.1.zip"></a>`;
+        expect(_internal.newestMediaWikiInListing(html)).to.equal(`${MEDIAWIKI_BRANCH}.12`);
+        expect(_internal.newestMediaWikiInListing('<html></html>')).to.be.null;
+      });
+
+      it('should download the newest release of the branch, and name it in the status', async function() {
+        publish([pinned(), newer()]);
+
+        await downloadAsWindows();
+
+        expect(requests).to.include('/mw/').and.to.include(`/mw/mediawiki-${newer()}.zip`);
+        expect(requests).to.not.include('/mediawiki.zip');
+        expect(getStatus().tools.mediawiki).to.include({ source: 'installed', version: newer() });
+        expect(getStatus().versions.mediawiki).to.equal(newer());
+      });
+
+      it('should fall back to the pinned release when the newest cannot be downloaded', async function() {
+        publish([newer()]);
+        delete files[`/mw/mediawiki-${newer()}.zip`];
+
+        await downloadAsWindows();
+
+        expect(requests).to.include(`/mw/mediawiki-${newer()}.zip`).and.to.include('/mediawiki.zip');
+        expect(getStatus().tools.mediawiki).to.include({ source: 'installed', version: '9.9.9' });
+      });
+
+      it('should download the pinned release when the list cannot be read, or offers nothing newer', async function() {
+        DOWNLOADS.mediawiki.releases = `${baseUrl}/mw/`;
+        await downloadAsWindows();
+        expect(requests).to.include('/mw/').and.to.include('/mediawiki.zip');
+        expect(getStatus().versions.mediawiki).to.equal(pinned());
+
+        expect(await _internal.latestMediaWikiRelease()).to.be.null;
+        publish(['1.0.1']);
+        expect(await _internal.latestMediaWikiRelease()).to.be.null;
+      });
+
+      it('should name the pinned release until the list was read', async function() {
+        expect(getStatus().versions.mediawiki).to.equal(pinned());
+        publish([newer()]);
+        expect(await _internal.latestMediaWikiRelease()).to.deep.equal({ version: newer(), url: `${baseUrl}/mw/mediawiki-${newer()}.zip` });
+        expect(getStatus().versions.mediawiki).to.equal(newer());
+        // A remembered release of another branch (the app moved on) is not used
+        fs.writeFileSync(path.join(tempDir, 'mediawiki-release.json'), JSON.stringify({ version: '1.0.5' }));
+        expect(getStatus().versions.mediawiki).to.equal(pinned());
+      });
     });
 
     // The newest release of the PHP branch, from the list windows.php.net publishes
