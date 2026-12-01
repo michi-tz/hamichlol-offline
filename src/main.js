@@ -1,4 +1,5 @@
-const { app, BrowserWindow, Menu, ipcMain, net, shell, dialog } = require('electron');
+const electron = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, net, shell, dialog } = electron;
 const fs = require('fs');
 const path = require('path');
 const serverManager = require('./server-manager');
@@ -6,6 +7,8 @@ const { APP_NAME, buildMenuTemplate } = require('./menu');
 const { WikiView } = require('./wiki-view');
 const syncPackages = require('./sync/packages');
 const syncBackground = require('./sync/background');
+const siteApi = require('./sync/remote-api');
+const account = require('./sync/account');
 
 // Starting and stopping are looked up on the module at each call rather than
 // bound here, so tests can make them fail (e.g. a stop that leaves the servers
@@ -51,6 +54,17 @@ setDataPath(process.env.HAMICHLOL_DATA_DIR || path.join(app.getPath('userData'),
 // proxy and the certificates configured on the computer, which matters behind
 // content filters and corporate proxies.
 setFetch((url, options) => net.fetch(url, options));
+siteApi.setFetch((url, options) => net.fetch(url, options));
+siteApi.setUserAgent(`HamichlolOffline/${app.getVersion()} (desktop app)`);
+
+// The account on the site. In dev mode the app reaches no site, unless it is
+// pointed at a test site (HAMICHLOL_SITE_URL).
+account.configure({
+  dataPath: () => getPaths().dataPath,
+  safeStorage: electron.safeStorage || null,
+  openExternal: url => shell.openExternal(url),
+  canReachSite: () => !isDevMode() || Boolean(process.env.HAMICHLOL_SITE_URL)
+});
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -156,6 +170,7 @@ function setupApp() {
     }
     event.preventDefault();
     isQuitting = true;
+    account.cancelLogin();
     try {
       await serverManager.stopServers();
     } catch (error) {
@@ -168,6 +183,8 @@ function setupApp() {
   serverManager.events.on('change', () => syncState());
   // The work an import leaves for the background starts, moves on or ends
   syncBackground.events.on('change', () => syncState());
+  // Logged in or out, or a login starts or ends
+  account.events.on('change', () => syncState());
 }
 
 function sendToPage(channel, message) {
@@ -186,7 +203,9 @@ function currentState() {
     progress: appState.progress,
     wikiShown: wikiView.isShown(),
     // The background work of imports: { phase, label, pending, lastError }
-    syncWork: syncBackground.getStatus()
+    syncWork: syncBackground.getStatus(),
+    // The account on the site (see account.getStatus)
+    account: account.getStatus()
   };
 }
 
@@ -346,6 +365,24 @@ const operations = {
   }, 'Failed to import pages')
 };
 
+// Log in to the site in the user's browser, and say how it went
+async function loginToSite() {
+  try {
+    const { username } = await account.login();
+    const kept = account.getStatus().persistent
+      ? ''
+      : '\nמערכת ההפעלה אינה מאפשרת לשמור את פרטי ההתחברות מוצפנים, ולכן יהיה צורך להתחבר שוב בהפעלה הבאה של האפליקציה.';
+    await showMessage({ type: 'info', title: 'מחובר לאתר', message: `מחובר לאתר המכלול בתור ${username}`, detail: kept.trim() || undefined, buttons: ['סגור'] });
+    return { success: true, username };
+  } catch (error) {
+    if (!error.cancelled && !isQuitting) {
+      console.error('Login to the site failed:', error.message);
+      await showMessage({ type: 'error', title: 'ההתחברות נכשלה', message: 'ההתחברות לאתר נכשלה', detail: error.message, buttons: ['סגור'] });
+    }
+    return { success: false, error: error.message, cancelled: Boolean(error.cancelled) };
+  }
+}
+
 function showMessage(options) {
   const shown = mainWindow && !mainWindow.isDestroyed()
     ? dialog.showMessageBox(mainWindow, options)
@@ -399,6 +436,9 @@ const menuActions = {
   upgrade: () => operations.upgrade(),
   retrySettings: () => operations.retrySettings(),
   importFile: () => chooseAndImportFile(),
+  login: () => loginToSite(),
+  cancelLogin: () => account.cancelLogin(),
+  logout: () => account.logout(),
   quit: () => app.quit(),
   wikiHome: () => wikiView.goHome(),
   wikiBack: () => wikiView.goBack(),
@@ -446,7 +486,8 @@ function updateMenu(status = getStatus()) {
       wikiShown: wikiView.isShown(),
       upgrade: status.upgrade,
       syncBlocked: status.syncBlocked,
-      devMode: status.devMode
+      devMode: status.devMode,
+      account: account.getStatus()
     },
     menuActions
   );

@@ -7,9 +7,11 @@
 
 const APP_NAME = 'המכלול אופליין';
 
-// `state`: { installed, running, busy, wikiShown, upgrade, syncBlocked, devMode }
-//   (upgrade: { from, to } or null; syncBlocked: getStatus().syncBlocked)
-// `actions`: start, stop, restart, upgrade, retrySettings, importFile, quit, wikiHome,
+// `state`: { installed, running, busy, wikiShown, upgrade, syncBlocked, devMode, account }
+//   (upgrade: { from, to } or null; syncBlocked: getStatus().syncBlocked;
+//   account: sync/account's getStatus())
+// `actions`: start, stop, restart, upgrade, retrySettings, importFile, login,
+//   cancelLogin, logout, quit, wikiHome,
 //   wikiBack, wikiForward, wikiReload, wikiOpenExternal, zoomIn, zoomOut,
 //   zoomReset, toggleDevTools, about, openDataFolder
 function buildMenuTemplate(state, actions, { platform = process.platform } = {}) {
@@ -91,6 +93,8 @@ function buildMenuTemplate(state, actions, { platform = process.platform } = {})
     id: 'sync',
     label: 'סנכרון',
     submenu: [
+      accountItem(state.account, actions),
+      { type: 'separator' },
       { id: 'importFile', label: 'ייבוא דפים מקובץ ייצוא של האתר...', enabled: canImport, click: () => actions.importFile() },
       { type: 'separator' },
       { id: 'syncSite', label: 'סנכרון עם אתר המכלול (בקרוב)', enabled: false },
@@ -139,6 +143,24 @@ function buildMenuTemplate(state, actions, { platform = process.platform } = {})
   });
 
   return template;
+}
+
+// Logging in to the site, cancelling a login in progress, or logging out
+function accountItem(account, actions) {
+  const status = account || { configured: false, available: false, loggedIn: false, loggingIn: false };
+  if (status.loggedIn) {
+    return { id: 'account', label: `התנתקות מהאתר (${status.username})`, click: () => actions.logout() };
+  }
+  if (status.loggingIn) {
+    return { id: 'account', label: 'ביטול ההתחברות לאתר (ממתין לדפדפן)', click: () => actions.cancelLogin() };
+  }
+  let label = 'התחברות לאתר המכלול...';
+  if (!status.configured) {
+    label = 'התחברות לאתר המכלול (היישום טרם נרשם באתר)';
+  } else if (!status.available) {
+    label = 'התחברות לאתר המכלול (לא במצב פיתוח)';
+  }
+  return { id: 'account', label, enabled: Boolean(status.available), click: () => actions.login() };
 }
 
 // Find a menu item (or submenu) of a template by its id, for tests and updates

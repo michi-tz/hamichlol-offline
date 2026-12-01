@@ -6,7 +6,7 @@ const { expect } = require('chai');
 const { buildMenuTemplate, findItem } = require('../src/menu');
 
 const ACTIONS = [
-  'start', 'stop', 'restart', 'upgrade', 'retrySettings', 'importFile', 'quit', 'wikiHome', 'wikiBack', 'wikiForward', 'wikiReload',
+  'start', 'stop', 'restart', 'upgrade', 'retrySettings', 'importFile', 'login', 'cancelLogin', 'logout', 'quit', 'wikiHome', 'wikiBack', 'wikiForward', 'wikiReload',
   'wikiOpenExternal', 'zoomIn', 'zoomOut', 'zoomReset', 'toggleDevTools', 'about', 'openDataFolder'
 ];
 
@@ -135,9 +135,31 @@ describe('Application menu', function() {
     expect(calls).to.deep.equal(['importFile']);
   });
 
-  it('should hold only disabled placeholders under "sync" besides the import', function() {
+  it('should offer to log in to the site, wait for the browser, and log out', function() {
+    const account = status => findItem(build({ ...STATES.stopped, account: status }), 'account');
+    const base = { configured: true, available: true, loggedIn: false, loggingIn: false, username: null };
+
+    expect(account(base)).to.include({ label: 'התחברות לאתר המכלול...', enabled: true });
+    // Not tied to the local servers
+    expect(findItem(build({ ...STATES.notInstalled, account: base }), 'account').enabled).to.be.true;
+    expect(account({ ...base, configured: false, available: false }).label).to.include('היישום טרם נרשם');
+    expect(account({ ...base, configured: false, available: false }).enabled).to.be.false;
+    expect(account({ ...base, available: false }).label).to.include('לא במצב פיתוח');
+    expect(account({ ...base, loggingIn: true }).label).to.include('ביטול ההתחברות');
+    expect(account({ ...base, loggedIn: true, username: 'מוטי בוט' }).label).to.equal('התנתקות מהאתר (מוטי בוט)');
+    // No account state (e.g. before it is known): nothing to click
+    expect(findItem(build(STATES.running), 'account').enabled).to.be.false;
+
+    for (const [status, action] of [[base, 'login'], [{ ...base, loggingIn: true }, 'cancelLogin'], [{ ...base, loggedIn: true, username: 'א' }, 'logout']]) {
+      const { actions, calls } = recordingActions();
+      findItem(buildMenuTemplate({ ...STATES.running, account: status }, actions, { platform: 'linux' }), 'account').click();
+      expect(calls).to.deep.equal([action]);
+    }
+  });
+
+  it('should hold only disabled placeholders under "sync" besides the account and the import', function() {
     const sync = findItem(build(STATES.running), 'sync');
-    const others = sync.submenu.filter(item => item.type !== 'separator' && item.id !== 'importFile');
+    const others = sync.submenu.filter(item => item.type !== 'separator' && !['importFile', 'account'].includes(item.id));
     expect(others.length).to.be.within(1, 3);
     for (const item of others) {
       expect(item.enabled).to.be.false;

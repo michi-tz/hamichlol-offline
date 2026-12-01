@@ -610,6 +610,12 @@ describe('Electron main process', function() {
       expect(fake.dialog.shown[0].detail).to.include('1.2.3');
     });
 
+    it('should offer no login to the site before the app is registered there', function() {
+      expect(item('account')).to.include({ enabled: false });
+      expect(item('account').label).to.include('היישום טרם נרשם');
+      expect(stateUpdates(fake.windows[0]).pop().account).to.include({ configured: false, loggedIn: false });
+    });
+
     it('should do nothing when choosing the export file to import is cancelled', async function() {
       const before = stateUpdates(fake.windows[0]).length;
       const result = await item('importFile').click();

@@ -1,0 +1,163 @@
+// A stand-in for the Hamichlol site, for the sync tests: the OAuth 2.0
+// endpoints of the OAuth extension (rest.php) and the action API (api.php),
+// on 127.0.0.1, in the test's own process.
+//
+//   GET  /w/rest.php/oauth2/authorize    what the browser opens: answers, as an
+//        approving user would, with a redirect to redirect_uri with a code
+//        (or with error=access_denied while `deny` is set)
+//   POST /w/rest.php/oauth2/access_token  authorization_code (checks the PKCE
+//        verifier, the client and the redirect_uri) and refresh_token grants.
+//        Every refresh revokes the refresh token used, as the site does.
+//   GET  /w/rest.php/oauth2/resource/profile  { username }
+//   GET  /w/api.php                      meta=notifications (the list in
+//        `notifications`); anything else answers an error
+//
+// Switches (properties of the returned object):
+//   blocked    every answer is Cloudflare's HTML challenge (403)
+//   revoked    the tokens are refused (as after the user revoked the access)
+//   deny       the user does not approve the access
+//   expiresIn  the lifetime of access tokens, in seconds
+// `requests` lists what was asked: { method, path, params, auth }.
+
+const crypto = require('crypto');
+const http = require('http');
+
+const base64url = buffer => buffer.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+async function startFakeSite({ clientId = 'test-client', username = 'מוטי בוט' } = {}) {
+  const site = {
+    clientId,
+    username,
+    blocked: false,
+    revoked: false,
+    deny: false,
+    expiresIn: 3600,
+    requests: [],
+    notifications: [],
+    codes: new Map(),
+    accessTokens: new Set(),
+    refreshTokens: new Set(),
+    refreshCount: 0
+  };
+
+  const json = (res, status, body) => {
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(body));
+  };
+
+  const issueTokens = () => {
+    const accessToken = base64url(crypto.randomBytes(16));
+    const refreshToken = base64url(crypto.randomBytes(16));
+    site.accessTokens.add(accessToken);
+    site.refreshTokens.add(refreshToken);
+    return { token_type: 'Bearer', expires_in: site.expiresIn, access_token: accessToken, refresh_token: refreshToken };
+  };
+
+  const bearer = req => (/^Bearer (.+)$/.exec(req.headers.authorization || '') || [])[1] || null;
+  const tokenOk = req => !site.revoked && site.accessTokens.has(bearer(req));
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    let body = '';
+    for await (const chunk of req) {
+      body += chunk;
+    }
+    const params = Object.fromEntries(req.method === 'POST' ? new URLSearchParams(body) : url.searchParams);
+    site.requests.push({ method: req.method, path: url.pathname, params, auth: bearer(req), userAgent: req.headers['user-agent'] });
+
+    if (site.blocked) {
+      res.writeHead(403, { 'Content-Type': 'text/html; charset=UTF-8', 'cf-mitigated': 'challenge' });
+      res.end('<!DOCTYPE html><html><title>Just a moment...</title></html>');
+      return;
+    }
+
+    if (url.pathname === '/w/rest.php/oauth2/authorize') {
+      if (params.client_id !== site.clientId || params.response_type !== 'code' || params.code_challenge_method !== 'S256' || !params.code_challenge) {
+        json(res, 400, { error: 'invalid_request' });
+        return;
+      }
+      const target = new URL(params.redirect_uri);
+      target.searchParams.set('state', params.state);
+      if (site.deny) {
+        target.searchParams.set('error', 'access_denied');
+      } else {
+        const code = base64url(crypto.randomBytes(16));
+        site.codes.set(code, { challenge: params.code_challenge, redirectUri: params.redirect_uri });
+        target.searchParams.set('code', code);
+      }
+      res.writeHead(302, { Location: target.href });
+      res.end();
+      return;
+    }
+
+    if (url.pathname === '/w/rest.php/oauth2/access_token' && req.method === 'POST') {
+      if (params.client_id !== site.clientId) {
+        json(res, 401, { error: 'invalid_client', message: 'Client authentication failed' });
+        return;
+      }
+      if (params.grant_type === 'authorization_code') {
+        const grant = site.codes.get(params.code);
+        site.codes.delete(params.code);
+        const challenge = base64url(crypto.createHash('sha256').update(params.code_verifier || '').digest());
+        if (!grant || grant.challenge !== challenge || grant.redirectUri !== params.redirect_uri) {
+          json(res, 400, { error: 'invalid_grant', message: 'The authorization code is invalid' });
+          return;
+        }
+        json(res, 200, issueTokens());
+        return;
+      }
+      if (params.grant_type === 'refresh_token') {
+        if (site.revoked || !site.refreshTokens.has(params.refresh_token)) {
+          json(res, 400, { error: 'invalid_grant', message: 'The refresh token is invalid.', hint: 'Token has been revoked' });
+          return;
+        }
+        site.refreshTokens.delete(params.refresh_token);
+        site.refreshCount += 1;
+        json(res, 200, issueTokens());
+        return;
+      }
+      json(res, 400, { error: 'unsupported_grant_type' });
+      return;
+    }
+
+    if (url.pathname === '/w/rest.php/oauth2/resource/profile') {
+      if (!tokenOk(req)) {
+        json(res, 401, { error: 'access_denied', message: 'The resource owner or authorization server denied the request.' });
+        return;
+      }
+      json(res, 200, { sub: 77, username: site.username, editcount: 5, confirmed_email: true, blocked: false, registered: '20200101000000', groups: ['*', 'user'], rights: [], grants: ['basic', 'echo-read-notifications'] });
+      return;
+    }
+
+    if (url.pathname === '/w/api.php') {
+      if (bearer(req) && !tokenOk(req)) {
+        json(res, 200, { errors: [{ code: 'mwoauth-invalid-authorization', text: 'The authorization headers in your request are not valid: Invalid access token' }] });
+        return;
+      }
+      if (params.meta === 'notifications') {
+        if (!bearer(req)) {
+          json(res, 200, { errors: [{ code: 'login-required', text: 'You must be logged in.' }] });
+          return;
+        }
+        const list = site.notifications.slice(0, Number(params.notlimit) || 25);
+        json(res, 200, { batchcomplete: true, query: { notifications: { list, count: String(list.filter(item => !item.read).length), rawcount: list.filter(item => !item.read).length } } });
+        return;
+      }
+      json(res, 200, { errors: [{ code: 'badvalue', text: 'Unrecognized value' }] });
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'text/html' });
+    res.end('<html>Not found</html>');
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  site.url = `http://127.0.0.1:${server.address().port}`;
+  site.close = () => new Promise(resolve => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  });
+  return site;
+}
+
+module.exports = { startFakeSite };
