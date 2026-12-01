@@ -209,6 +209,8 @@ function createFakeElectron(tempDir, { gotLock = true } = {}) {
   app.requestSingleInstanceLock = () => gotLock;
   app.getPath = name => path.join(tempDir, name);
   app.getVersion = () => '1.2.3';
+  // Chromium's interface language: Hebrew, as the app asks for
+  app.getLocale = () => 'he';
   app.isReady = () => true;
   app.whenReady = () => Promise.resolve();
   app.switches = {};
