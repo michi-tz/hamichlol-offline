@@ -549,15 +549,33 @@ describe('Downloads', function() {
       createDatabaseFolder();
     });
 
-    it('should name the app in every download, as Wikimedia\'s servers require', async function() {
+    it('should name the app in downloads from Wikimedia\'s servers only, as they require', async function() {
+      // The local test server stands in for every server; which one is told by the address
+      const realFetch = globalThis.fetch;
+      const seen = [];
       _internal.setUserAgent('HamichlolOffline/9.9 (desktop app)');
+      require('../src/server-manager').setFetch((url, options) => {
+        seen.push([new URL(url).hostname, (options.headers || {})['User-Agent'] || null]);
+        return Promise.resolve(new Response('', { status: 404 }));
+      });
       try {
-        await downloadAsWindows();
+        await _internal.downloadAndExtract(['https://releases.wikimedia.org/mediawiki/1.46/x.zip', 'https://windows.php.net/x.zip'], path.join(tempDir, 'x')).catch(() => {});
       } finally {
         _internal.setUserAgent(null);
+        require('../src/server-manager').setFetch((url, options) => realFetch(url, options));
       }
-      expect(userAgents).to.have.lengthOf(3);
-      expect(new Set(userAgents)).to.deep.equal(new Set(['HamichlolOffline/9.9 (desktop app)']));
+      expect(seen).to.deep.equal([['releases.wikimedia.org', 'HamichlolOffline/9.9 (desktop app)'], ['windows.php.net', null]]);
+    });
+
+    it('should not ask for the release after its server refused the list of releases', async function() {
+      limited.add('/mw/');
+      DOWNLOADS.mediawiki.releases = `${baseUrl}/mw/`;
+      DOWNLOADS.mediawiki.urls = [`${baseUrl}/mw/mediawiki-pinned.zip`];
+
+      const error = await downloadAsWindows().catch(e => e);
+
+      expect(error.message).to.include('מגביל כרגע הורדות');
+      expect(requests.filter(url => url.startsWith('/mw/'))).to.deep.equal(['/mw/']);
     });
 
     it('should say when a server limits the downloads, and not ask it again at once', async function() {

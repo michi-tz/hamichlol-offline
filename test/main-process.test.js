@@ -400,11 +400,13 @@ describe('Electron main process', function() {
       // Any failure here would come after the request was made; only the
       // route the request takes matters
       await serverManager._internal.downloadAndExtract(['https://example.invalid/a.zip'], target).catch(() => {});
+      await serverManager._internal.downloadAndExtract(['https://releases.wikimedia.org/b.zip'], target).catch(() => {});
 
-      expect(fake.netRequests).to.deep.equal([['https://example.invalid/a.zip', {
-        redirect: 'follow',
-        headers: { 'User-Agent': 'HamichlolOffline/1.2.3 (desktop app)' }
-      }]]);
+      expect(fake.netRequests).to.deep.equal([
+        ['https://example.invalid/a.zip', { redirect: 'follow' }],
+        // Wikimedia's servers are told which program asks (see server-manager's downloadOptions)
+        ['https://releases.wikimedia.org/b.zip', { redirect: 'follow', headers: { 'User-Agent': 'HamichlolOffline/1.2.3 (desktop app)' } }]
+      ]);
     });
 
     it('should only push messages the page listens to, and no status texts', async function() {

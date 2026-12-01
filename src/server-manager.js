@@ -119,17 +119,29 @@ function setFetch(implementation) {
   fetchImpl = implementation;
 }
 
-// Sent with every download. Wikimedia's servers (MediaWiki's releases) refuse
-// requests that look automated without naming the program that sends them
-// (their User-Agent policy: a name, a version and a way to reach its authors).
+// Sent with downloads from Wikimedia's servers (MediaWiki's releases), which
+// refused a request that looked automated (HTTP 429) when it carried the
+// browser's User-Agent: their User-Agent policy asks a program to name itself
+// (a name and a version, and a way to reach its authors). Other servers get
+// the browser's, which they accepted.
 let downloadUserAgent = null;
+const NAMED_DOWNLOAD_HOSTS = /(^|\.)wikimedia\.org$/;
 
 function setUserAgent(value) {
   downloadUserAgent = value;
 }
 
-function downloadOptions(options = {}) {
-  return downloadUserAgent ? { ...options, headers: { ...(options.headers || {}), 'User-Agent': downloadUserAgent } } : options;
+function downloadOptions(url, options = {}) {
+  let host = '';
+  try {
+    host = new URL(url).hostname;
+  } catch (error) {
+    // Not a URL: sent as it is
+  }
+  if (!downloadUserAgent || !NAMED_DOWNLOAD_HOSTS.test(host)) {
+    return options;
+  }
+  return { ...options, headers: { ...(options.headers || {}), 'User-Agent': downloadUserAgent } };
 }
 
 // A server that refuses because of too many requests (HTTP 429). Trying its
@@ -1013,7 +1025,7 @@ function getStatus() {
 // Windows, a scanner can keep a freshly written archive with thousands of
 // entries (MediaWiki) locked for minutes, without reporting anything.
 async function downloadFile(url) {
-  const response = await fetchImpl(url, downloadOptions({ redirect: 'follow' }));
+  const response = await fetchImpl(url, downloadOptions(url, { redirect: 'follow' }));
   if (response.status === 429) {
     throw new RateLimitedError(url, response.headers && response.headers.get('retry-after'));
   }
@@ -1146,7 +1158,10 @@ async function fetchReleaseList(url) {
     }, RELEASES_TIMEOUT_MS);
   });
   try {
-    const response = await Promise.race([fetchImpl(url, downloadOptions({ redirect: 'follow', signal: controller.signal })), timeout]);
+    const response = await Promise.race([fetchImpl(url, downloadOptions(url, { redirect: 'follow', signal: controller.signal })), timeout]);
+    if (response.status === 429) {
+      throw new RateLimitedError(url, response.headers && response.headers.get('retry-after'));
+    }
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
@@ -1237,7 +1252,9 @@ function mediaWikiZipUrl(version) {
 // Ask the release list for the newest release of the branch: { version, url },
 // or null (logged) when the list cannot be read or offers nothing newer than
 // the pinned release. What it finds is kept for the status.
-async function latestMediaWikiRelease() {
+// `rateLimitedThrows`: a server that limits the requests (429) is an error,
+// not a list that cannot be read (for a download, which would ask it next)
+async function latestMediaWikiRelease({ rateLimitedThrows = false } = {}) {
   const { releases } = DOWNLOADS.mediawiki;
   // Dev mode downloads nothing real
   if (!releases || isDevMode()) {
@@ -1248,6 +1265,10 @@ async function latestMediaWikiRelease() {
     newest = newestMediaWikiInListing(await fetchReleaseList(releases));
   } catch (error) {
     console.error(`Could not read the list of MediaWiki releases: ${error.message}`);
+    if (error instanceof RateLimitedError && rateLimitedThrows) {
+      // The releases are on the same server: not asked for them at once
+      throw error;
+    }
     return null;
   }
   if (!newest || systemTools.compareVersions(newest, DOWNLOADS.mediawiki.version) < 0) {
@@ -1265,7 +1286,7 @@ async function latestMediaWikiRelease() {
 // Where to download MediaWiki from: the newest release of the branch first,
 // the pinned one if that fails. { version, urls }
 async function mediaWikiDownload() {
-  const latest = await latestMediaWikiRelease();
+  const latest = await latestMediaWikiRelease({ rateLimitedThrows: true });
   if (!latest || latest.version === DOWNLOADS.mediawiki.version) {
     return { version: DOWNLOADS.mediawiki.version, urls: DOWNLOADS.mediawiki.urls };
   }
