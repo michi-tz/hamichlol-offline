@@ -165,13 +165,14 @@ function accountItem(account, actions) {
   return { id: 'account', label, enabled: Boolean(status.available), click: () => actions.login() };
 }
 
-// The notifications of the account on the site, with the number of unread ones
+// The alerts and messages of the account on the site, with the number of
+// unread ones: opens (or closes) their side panel
 function notificationsItem(notifications, actions) {
   const loggedIn = Boolean(notifications && notifications.loggedIn);
   const unread = loggedIn ? notifications.unread : 0;
   return {
     id: 'notifications',
-    label: unread ? `הודעות מהאתר (${unread} שלא נקראו)` : 'הודעות מהאתר',
+    label: unread ? `התראות והודעות מהאתר (${unread} שלא נקראו)` : 'התראות והודעות מהאתר',
     enabled: loggedIn,
     click: () => actions.showNotifications()
   };

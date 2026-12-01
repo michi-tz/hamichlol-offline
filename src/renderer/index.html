@@ -29,6 +29,7 @@
       --shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 8px 24px rgba(15, 23, 42, 0.06);
       /* Must match WIKI_BAR_HEIGHT in src/wiki-view.js: the wiki is placed right below the bar */
       --bar-height: 48px;
+      --panel-width: 380px;
     }
 
     * { box-sizing: border-box; }
@@ -541,6 +542,73 @@
       margin: 0 4px;
     }
 
+    /* ---------- Side panel: alerts and messages from the site ---------- */
+
+    .side-panel {
+      position: fixed;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      /* Must match SIDE_PANEL_WIDTH in src/wiki-view.js: the wiki narrows by as much */
+      width: var(--panel-width);
+      display: flex;
+      flex-direction: column;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      z-index: 20;
+      font-size: 14px;
+    }
+    body.wiki-mode .side-panel { top: var(--bar-height); }
+    .side-panel[hidden] { display: none; }
+    .panel-header { display: flex; align-items: center; gap: 8px; padding: 10px 12px 0; }
+    .panel-header h2 { flex: 1; margin: 0; font-size: 16px; }
+    .panel-tabs { display: flex; gap: 4px; padding: 8px 12px 0; border-bottom: 1px solid var(--border); }
+    .panel-tab {
+      padding: 6px 12px;
+      border: none;
+      border-bottom: 2px solid transparent;
+      background: none;
+      color: var(--text-muted);
+      cursor: pointer;
+      font-weight: 600;
+    }
+    .panel-tab[aria-selected="true"] { color: var(--primary); border-bottom-color: var(--primary); }
+    .panel-actions { display: flex; gap: 6px; padding: 8px 12px; }
+    .panel-actions button, .panel-close {
+      padding: 4px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .panel-actions button:disabled { opacity: 0.5; cursor: default; }
+    .panel-status { padding: 0 12px 6px; font-size: 12px; color: var(--text-muted); }
+    .panel-problem { margin: 0 12px 8px; padding: 6px 8px; border-radius: 6px; background: var(--warning-soft); color: var(--warning); font-size: 13px; }
+    .panel-problem[hidden] { display: none; }
+    .panel-list { list-style: none; margin: 0; padding: 0 8px 8px; overflow-y: auto; flex: 1; }
+    .panel-list li { margin-bottom: 6px; }
+    .panel-list li.empty { padding: 24px; text-align: center; color: var(--text-muted); }
+    .panel-list button {
+      display: block;
+      width: 100%;
+      padding: 9px 11px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--text);
+      text-align: start;
+      cursor: pointer;
+      font: inherit;
+    }
+    .panel-list button.unread { background: var(--primary-soft); border-color: #c7d6f8; }
+    .panel-list .item-header { font-weight: 600; }
+    .panel-list .unread .item-header::before { content: '● '; color: var(--primary); }
+    .panel-list .item-body { margin-top: 2px; }
+    .panel-list .item-meta { margin-top: 4px; font-size: 12px; color: var(--text-muted); }
+
     .notifications-btn { position: relative; }
     .notifications-btn[hidden] { display: none; }
     .notifications-count {
@@ -706,6 +774,24 @@
 
   <!-- Shown above the wiki while the servers run; the wiki itself is a separate,
        sandboxed view placed below this bar by the main process -->
+  <aside class="side-panel" id="notificationsPanel" aria-labelledby="panelTitle" hidden>
+    <div class="panel-header">
+      <h2 id="panelTitle">מאתר המכלול</h2>
+      <button type="button" class="panel-close" id="panelCloseBtn" aria-label="סגירה" title="סגירה (Esc)">✕</button>
+    </div>
+    <div class="panel-tabs" role="tablist">
+      <button type="button" class="panel-tab" role="tab" id="alertTab" data-section="alert" aria-controls="panelList">התראות</button>
+      <button type="button" class="panel-tab" role="tab" id="messageTab" data-section="message" aria-controls="panelList">הודעות</button>
+    </div>
+    <div class="panel-actions">
+      <button type="button" id="panelCheckBtn">בדוק עכשיו</button>
+      <button type="button" id="panelMarkAllBtn">סמן הכול כנקרא</button>
+    </div>
+    <div class="panel-problem" id="panelProblem" role="alert" hidden></div>
+    <div class="panel-status" id="panelStatus" role="status"></div>
+    <ul class="panel-list" id="panelList" role="tabpanel"></ul>
+  </aside>
+
   <header class="wiki-bar" id="wikiBar">
     <div class="bar-brand">
       <svg viewBox="0 0 52 52" aria-hidden="true"><use href="#logo"></use></svg>
@@ -730,9 +816,13 @@
       <svg class="bar-status-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5"/><path d="M12 16.5v.01"/></svg>
       <span class="bar-status-text" id="serversIndicatorText"><span class="bar-status-label">השרתים פועלים</span><bdi class="bar-status-detail" dir="auto"></bdi></span>
     </div>
-    <button type="button" class="icon-btn notifications-btn" id="notificationsBtn" title="הודעות מאתר המכלול" aria-label="הודעות מאתר המכלול" hidden>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg>
-      <span class="notifications-count" id="notificationsCount" hidden></span>
+    <button type="button" class="icon-btn notifications-btn" id="alertsBtn" data-section="alert" hidden>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg>
+      <span class="notifications-count" hidden></span>
+    </button>
+    <button type="button" class="icon-btn notifications-btn" id="messagesBtn" data-section="message" hidden>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13l2.5-7h11L20 13v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"/><path d="M4 13h4.5l1 2h5l1-2H20"/></svg>
+      <span class="notifications-count" hidden></span>
     </button>
     <button type="button" class="icon-btn" id="wikiExternalBtn" title="פתח בדפדפן חיצוני" aria-label="פתח בדפדפן חיצוני">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
@@ -1129,7 +1219,7 @@
       setLoading(retrySettingsBtn, busy === 'retrySettings');
 
       showServersIndicator();
-      showNotificationsButton(state.notifications);
+      showNotificationsButtons(state.notifications);
 
       if (busy) {
         setStatus(busyText(busy), 'busy');
@@ -1147,21 +1237,131 @@
       return state;
     }
 
-    // The notifications of the user's account on the site: a bell with the
-    // number of unread ones, while the user is logged in
-    const notificationsBtn = document.getElementById('notificationsBtn');
-    const notificationsCount = document.getElementById('notificationsCount');
-    function showNotificationsButton(status) {
+    // The alerts and messages of the user's account on the site, as on the
+    // site: an icon for each kind in the bar, with the number of unread ones,
+    // and a side panel with a tab for each. Everything in it comes from the
+    // site and is set as text only.
+    const SECTION_NAMES = { alert: 'התראות', message: 'הודעות' };
+    const sectionButtons = { alert: document.getElementById('alertsBtn'), message: document.getElementById('messagesBtn') };
+    const panelEl = document.getElementById('notificationsPanel');
+    const panelTabs = { alert: document.getElementById('alertTab'), message: document.getElementById('messageTab') };
+    const panelList = document.getElementById('panelList');
+    const panelStatus = document.getElementById('panelStatus');
+    const panelProblem = document.getElementById('panelProblem');
+    const panelCheckBtn = document.getElementById('panelCheckBtn');
+    const panelMarkAllBtn = document.getElementById('panelMarkAllBtn');
+    let panelTab = 'alert';
+    let notificationList = null;
+
+    function showNotificationsButtons(status) {
       const loggedIn = Boolean(status && status.loggedIn);
-      notificationsBtn.hidden = !loggedIn;
-      const unread = loggedIn ? status.unread : 0;
-      notificationsCount.hidden = unread === 0;
-      notificationsCount.textContent = unread > 99 ? '99+' : String(unread);
-      const label = unread ? `הודעות מאתר המכלול: ${unread} שלא נקראו` : 'הודעות מאתר המכלול';
-      notificationsBtn.title = status && status.problem ? `${label}\n${status.problem}` : label;
-      notificationsBtn.setAttribute('aria-label', label);
+      for (const [section, button] of Object.entries(sectionButtons)) {
+        button.hidden = !loggedIn;
+        const unread = loggedIn && status.unreadBySection ? status.unreadBySection[section] : 0;
+        const count = button.querySelector('.notifications-count');
+        count.hidden = unread === 0;
+        count.textContent = unread > 99 ? '99+' : String(unread);
+        const label = unread ? `${SECTION_NAMES[section]} מאתר המכלול: ${unread} שלא נקראו` : `${SECTION_NAMES[section]} מאתר המכלול`;
+        button.title = status && status.problem ? `${label}\n${status.problem}` : label;
+        button.setAttribute('aria-label', label);
+      }
+      const panel = status && status.panel;
+      const wasOpen = !panelEl.hidden;
+      panelEl.hidden = !(panel && panel.open);
+      if (panel && panel.open) {
+        panelTab = panel.tab;
+        if (!wasOpen) {
+          ipcRenderer.invoke('notifications-state').then(list => {
+            notificationList = list;
+            renderPanel();
+          });
+          panelTabs[panelTab].focus();
+        }
+      }
+      renderPanel();
     }
-    notificationsBtn.addEventListener('click', () => ipcRenderer.invoke('show-notifications'));
+
+    const formatTime = iso => {
+      const date = iso ? new Date(iso) : null;
+      return date && !Number.isNaN(date.getTime()) ? date.toLocaleString('he-IL', { dateStyle: 'short', timeStyle: 'short' }) : '';
+    };
+
+    function renderPanel() {
+      if (panelEl.hidden) {
+        return;
+      }
+      const list = notificationList || { loggedIn: false, items: [], unreadBySection: { alert: 0, message: 0 } };
+      for (const [section, tab] of Object.entries(panelTabs)) {
+        const unread = list.unreadBySection ? list.unreadBySection[section] : 0;
+        tab.textContent = unread ? `${SECTION_NAMES[section]} (${unread})` : SECTION_NAMES[section];
+        tab.setAttribute('aria-selected', String(section === panelTab));
+      }
+      panelProblem.hidden = !list.problem;
+      panelProblem.textContent = list.problem ? `הבדיקה האחרונה נכשלה: ${list.problem}` : '';
+      const items = (list.items || []).filter(item => item.section === panelTab);
+      const unread = items.filter(item => !item.read).length;
+      if (!list.loggedIn) {
+        panelStatus.textContent = 'לא מחובר לאתר. אפשר להתחבר מתפריט "סנכרון".';
+      } else if (list.checking) {
+        panelStatus.textContent = 'בודק...';
+      } else {
+        const summary = unread ? `${unread} שלא נקראו` : 'הכול נקרא';
+        panelStatus.textContent = list.lastCheck ? `${summary}. נבדק לאחרונה: ${formatTime(list.lastCheck)}` : summary;
+      }
+      panelCheckBtn.disabled = !list.loggedIn || list.checking;
+      panelMarkAllBtn.disabled = !list.loggedIn || unread === 0;
+      panelList.textContent = '';
+      if (list.loggedIn && items.length === 0 && list.lastCheck) {
+        const empty = document.createElement('li');
+        empty.className = 'empty';
+        empty.textContent = panelTab === 'message' ? 'אין הודעות' : 'אין התראות';
+        panelList.append(empty);
+      }
+      for (const item of items) {
+        const entry = document.createElement('li');
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = item.read ? 'read' : 'unread';
+        button.title = 'פתיחה בדפדפן';
+        for (const [className, text] of [['item-header', item.header], ['item-body', item.body], ['item-meta', formatTime(item.timestamp)]]) {
+          if (text) {
+            const line = document.createElement('div');
+            line.className = className;
+            line.textContent = text;
+            button.append(line);
+          }
+        }
+        button.addEventListener('click', () => ipcRenderer.invoke('notifications-open', item.id));
+        entry.append(button);
+        panelList.append(entry);
+      }
+    }
+
+    for (const [section, button] of Object.entries(sectionButtons)) {
+      button.addEventListener('click', () => {
+        // The icon of the kind shown closes the panel, as on the site
+        if (!panelEl.hidden && panelTab === section) {
+          ipcRenderer.invoke('hide-notifications');
+        } else {
+          ipcRenderer.invoke('show-notifications', section);
+        }
+      });
+    }
+    for (const [section, tab] of Object.entries(panelTabs)) {
+      tab.addEventListener('click', () => ipcRenderer.invoke('show-notifications', section));
+    }
+    document.getElementById('panelCloseBtn').addEventListener('click', () => ipcRenderer.invoke('hide-notifications'));
+    panelCheckBtn.addEventListener('click', () => ipcRenderer.invoke('notifications-check'));
+    panelMarkAllBtn.addEventListener('click', () => ipcRenderer.invoke('notifications-mark-all-read', panelTab));
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !panelEl.hidden) {
+        ipcRenderer.invoke('hide-notifications');
+      }
+    });
+    ipcRenderer.on('notifications-changed', (event, list) => {
+      notificationList = list;
+      renderPanel();
+    });
 
     // Ask the main process for the current state and draw it
     async function refreshView(newState) {

@@ -207,17 +207,25 @@ describe('Application window (dev mode)', function() {
       expect(await menuItem('account')).to.include({ label: 'התחברות לאתר המכלול...' });
     });
 
-    it('should list the notifications in a window of their own, as text, and open them in the browser', async function() {
-      site.notifications = [{
-        id: 7,
+    it('should show alerts and messages in a side panel, with the wiki beside it, and open them in the browser', async function() {
+      const notice = (id, section, header) => ({
+        id,
+        section,
         timestamp: { utciso8601: '2026-12-01T10:00:00Z' },
         agent: { name: 'עורך' },
-        '*': {
-          header: '<img src=x onerror="window.injected=1"><strong>עורך</strong> הזכיר אותך',
-          body: 'בדף השיחה',
-          links: { primary: { url: `${site.url}/w/index.php?title=Talk:X` } }
-        }
-      }];
+        '*': { header, body: 'פרטים', links: { primary: { url: `${site.url}/w/index.php?title=Talk:${id}` } } }
+      });
+      site.notifications = [
+        notice(7, 'alert', '<img src=x onerror="window.injected=1"><strong>עורך</strong> הזכיר אותך'),
+        notice(8, 'alert', 'תודה'),
+        notice(9, 'message', 'הודעה בדף השיחה')
+      ];
+      // The wiki runs, so the panel has to share the window with it
+      await download();
+      await install();
+      await page.click('#startServersBtn');
+      const before = await wikiView();
+
       await app.evaluate(({ shell, dialog }) => {
         global.openedExternally = [];
         dialog.showMessageBox = async () => ({ response: 0 });
@@ -230,26 +238,36 @@ describe('Application window (dev mode)', function() {
         };
       });
       await clickMenuItem('account');
-      for (let i = 0; i < 100 && (await menuItem('notifications')).label !== 'הודעות מהאתר (1 שלא נקראו)'; i++) {
-        await page.waitForTimeout(100);
-      }
-      expect(await menuItem('notifications')).to.include({ label: 'הודעות מהאתר (1 שלא נקראו)', enabled: true });
-      // The bell of the wiki bar shows the number as well
-      await page.waitForFunction(() => !document.getElementById('notificationsBtn').hidden);
-      expect(await page.textContent('#notificationsCount')).to.equal('1');
+      await page.waitForFunction(() => document.querySelector('#alertsBtn .notifications-count').textContent === '2');
+      expect(await page.textContent('#messagesBtn .notifications-count')).to.equal('1');
+      expect((await menuItem('notifications')).label).to.equal('התראות והודעות מהאתר (3 שלא נקראו)');
 
-      const opening = app.waitForEvent('window');
-      await clickMenuItem('notifications');
-      const list = await opening;
-      await list.waitForSelector('li button');
-      expect(await list.textContent('li .header')).to.equal('עורך הזכיר אותך');
-      expect(await list.evaluate(() => window.injected)).to.be.undefined;
+      await page.click('#alertsBtn');
+      await page.waitForSelector('#notificationsPanel:not([hidden]) .panel-list button');
+      expect(await page.textContent('#alertTab')).to.equal('התראות (2)');
+      expect(await page.textContent('#messageTab')).to.equal('הודעות (1)');
+      expect(await page.$$eval('.panel-list .item-header', lines => lines.map(line => line.textContent)))
+        .to.deep.equal(['עורך הזכיר אותך', 'תודה']);
+      expect(await page.evaluate(() => window.injected)).to.be.undefined;
+      // The wiki narrowed to make room for the panel, at the window's left
+      const narrowed = await viewInfo();
+      expect(narrowed.bounds.x).to.equal(380);
+      expect(narrowed.bounds.width).to.equal(before.bounds.width - 380);
 
-      await list.click('li button');
-      expect(await openedExternally()).to.deep.equal([`${site.url}/w/index.php?title=Talk:X`]);
-      await list.waitForSelector('li button.read');
-      expect((await menuItem('notifications')).label).to.equal('הודעות מהאתר');
-      await page.waitForFunction(() => document.getElementById('notificationsCount').hidden);
+      await page.click('#messageTab');
+      await page.waitForFunction(() => document.querySelector('.panel-list .item-header').textContent === 'הודעה בדף השיחה');
+      await page.click('.panel-list button');
+      expect(await openedExternally()).to.deep.equal([`${site.url}/w/index.php?title=Talk:9`]);
+      await page.waitForFunction(() => document.getElementById('messageTab').textContent === 'הודעות');
+      await page.waitForFunction(() => document.querySelector('#messagesBtn .notifications-count').hidden);
+
+      await page.click('#alertTab');
+      await page.click('#panelMarkAllBtn');
+      await page.waitForFunction(() => document.querySelector('#alertsBtn .notifications-count').hidden);
+
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('#notificationsPanel', { state: 'hidden' });
+      expect((await viewInfo()).bounds).to.deep.equal(before.bounds);
     });
   });
 

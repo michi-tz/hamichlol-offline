@@ -11,6 +11,10 @@ const { WebContentsView, shell } = require('electron');
 
 // Height of the bar the app page shows above the wiki (see #wikiBar in index.html)
 const WIKI_BAR_HEIGHT = 48;
+// Width of the side panel of the app page (the notifications) while it is
+// open, at the window's left (see --panel-width in index.html): the wiki
+// narrows to make room for it
+const SIDE_PANEL_WIDTH = 380;
 
 // Wiki cookies (logins) are kept apart from the app page and survive restarts
 const WIKI_PARTITION = 'persist:wiki';
@@ -83,6 +87,14 @@ class WikiView {
     this.port = null;
     this.onChange = onChange;
     this.layout = this.layout.bind(this);
+    // Room kept at the window's left for the app page's side panel
+    this.reservedWidth = 0;
+  }
+
+  // Keep `width` pixels at the left free for the app page (0: none)
+  setReservedWidth(width) {
+    this.reservedWidth = width;
+    this.layout();
   }
 
   isShown() {
@@ -187,13 +199,15 @@ class WikiView {
     this.onChange();
   }
 
-  // The whole content area of the window below the bar
+  // The whole content area of the window below the bar, but the room kept
+  // for the side panel
   layout() {
     if (!this.view || !this.window || this.window.isDestroyed()) {
       return;
     }
     const [width, height] = this.window.getContentSize();
-    this.view.setBounds({ x: 0, y: WIKI_BAR_HEIGHT, width, height: Math.max(0, height - WIKI_BAR_HEIGHT) });
+    const reserved = Math.min(this.reservedWidth, width);
+    this.view.setBounds({ x: reserved, y: WIKI_BAR_HEIGHT, width: width - reserved, height: Math.max(0, height - WIKI_BAR_HEIGHT) });
   }
 
   // Navigation for the menu and the bar
@@ -251,4 +265,4 @@ class WikiView {
   }
 }
 
-module.exports = { WikiView, WIKI_BAR_HEIGHT, WIKI_PARTITION, isWikiUrl, openExternally, errorPage };
+module.exports = { WikiView, WIKI_BAR_HEIGHT, SIDE_PANEL_WIDTH, WIKI_PARTITION, isWikiUrl, openExternally, errorPage };

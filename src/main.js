@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const serverManager = require('./server-manager');
 const { APP_NAME, buildMenuTemplate } = require('./menu');
-const { WikiView } = require('./wiki-view');
+const { WikiView, SIDE_PANEL_WIDTH } = require('./wiki-view');
 const syncPackages = require('./sync/packages');
 const syncBackground = require('./sync/background');
 const siteApi = require('./sync/remote-api');
@@ -29,6 +29,8 @@ let isQuitting = false;
 // failure of the last one: { action, message }. `progress` is what the
 // operation in progress is doing now, for those that say (the import).
 const appState = { busy: null, error: null, progress: null };
+// The side panel of the notifications: { open, tab } (tab: 'alert' or 'message')
+const panel = { open: false, tab: 'alert' };
 // Whether the servers were running at the last update, to notice a crash
 let serversWereRunning = false;
 
@@ -82,14 +84,20 @@ notifications.configure({
     }
     // Kept, so its click handler is not collected while it is shown
     lastToast = new Notification({ title, body });
-    lastToast.on('click', () => showNotificationsWindow());
+    lastToast.on('click', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) {
+          mainWindow.restore();
+        }
+        mainWindow.focus();
+      }
+      openNotifications();
+    });
     lastToast.show();
   }
 });
 let lastToast = null;
 
-// The window that lists the notifications, while it is open
-let notificationsWindow = null;
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -417,46 +425,44 @@ function followAccount() {
   }
 }
 
+// The counts for the menu and the bar; the lists go to the panel alone
+// (sendNotifications), not with every state update
 function notificationSummary() {
-  const { loggedIn, unread, lastCheck, checking, problem } = notifications.getStatus();
-  return { loggedIn, unread, lastCheck, checking, problem };
+  const { loggedIn, unread, unreadBySection, lastCheck, checking, problem } = notifications.getStatus();
+  return { loggedIn, unread, unreadBySection, lastCheck, checking, problem, panel: { ...panel } };
 }
 
 function sendNotifications() {
-  if (notificationsWindow && !notificationsWindow.isDestroyed()) {
-    notificationsWindow.webContents.send('notifications-changed', notifications.getStatus());
+  if (panel.open) {
+    sendToPage('notifications-changed', notifications.getStatus());
   }
 }
 
-function showNotificationsWindow() {
-  if (notificationsWindow && !notificationsWindow.isDestroyed()) {
-    if (notificationsWindow.isMinimized()) {
-      notificationsWindow.restore();
-    }
-    notificationsWindow.focus();
+// Open the side panel of the main window at `tab` (by default the kind with
+// unread notifications, alerts first), or close it. The wiki narrows to make
+// room for it, and the keyboard goes to the panel and back to the wiki.
+function openNotifications(tab = null) {
+  const { unreadBySection } = notifications.getStatus();
+  panel.tab = tab || (unreadBySection.alert === 0 && unreadBySection.message > 0 ? 'message' : panel.open ? panel.tab : 'alert');
+  panel.open = true;
+  wikiView.setReservedWidth(SIDE_PANEL_WIDTH);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.focus();
+  }
+  syncState();
+  sendNotifications();
+}
+
+function closeNotifications() {
+  if (!panel.open) {
     return;
   }
-  const window = new BrowserWindow({
-    width: 460,
-    height: 600,
-    minWidth: 320,
-    minHeight: 300,
-    title: 'הודעות מאתר המכלול',
-    backgroundColor: WINDOW_BACKGROUND,
-    autoHideMenuBar: true,
-    webPreferences: { nodeIntegration: true, contextIsolation: false }
-  });
-  notificationsWindow = window;
-  window.on('page-title-updated', event => event.preventDefault());
-  // Links never open inside it: notifications open in the system browser
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  window.webContents.on('will-navigate', event => event.preventDefault());
-  window.loadFile(path.join(__dirname, 'renderer', 'notifications.html'));
-  window.on('closed', () => {
-    if (notificationsWindow === window) {
-      notificationsWindow = null;
-    }
-  });
+  panel.open = false;
+  wikiView.setReservedWidth(0);
+  if (wikiView.isShown()) {
+    wikiView.focus();
+  }
+  syncState();
 }
 
 // Log in to the site in the user's browser, and say how it went
@@ -533,7 +539,7 @@ const menuActions = {
   login: () => loginToSite(),
   cancelLogin: () => account.cancelLogin(),
   logout: () => account.logout(),
-  showNotifications: () => showNotificationsWindow(),
+  showNotifications: () => (panel.open ? closeNotifications() : openNotifications()),
   quit: () => app.quit(),
   wikiHome: () => wikiView.goHome(),
   wikiBack: () => wikiView.goBack(),
@@ -601,11 +607,12 @@ if (app.requestSingleInstanceLock()) {
 // IPC handlers for communication with renderer process
 ipcMain.handle('get-status', () => currentState());
 
-// The notifications window, and the bell in the wiki bar
-ipcMain.handle('show-notifications', () => showNotificationsWindow());
+// The side panel of the notifications, and the icons of the wiki bar
+ipcMain.handle('show-notifications', (event, tab) => openNotifications(tab === 'message' ? 'message' : 'alert'));
+ipcMain.handle('hide-notifications', () => closeNotifications());
 ipcMain.handle('notifications-state', () => notifications.getStatus());
 ipcMain.handle('notifications-check', () => notifications.checkNow().then(() => notifications.getStatus()));
-ipcMain.handle('notifications-mark-all-read', () => notifications.markAllRead());
+ipcMain.handle('notifications-mark-all-read', (event, section) => notifications.markAllRead(section === 'message' || section === 'alert' ? section : null));
 // Open a notification in the system browser (only pages of the site; see
 // notifications.toItem) and mark it read
 ipcMain.handle('notifications-open', async (event, id) => {

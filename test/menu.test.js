@@ -160,10 +160,10 @@ describe('Application menu', function() {
 
   it('should offer the notifications while logged in, with the number of unread ones', function() {
     const item = notifications => findItem(build({ ...STATES.stopped, notifications }), 'notifications');
-    expect(item(undefined)).to.include({ label: 'הודעות מהאתר', enabled: false });
+    expect(item(undefined)).to.include({ label: 'התראות והודעות מהאתר', enabled: false });
     expect(item({ loggedIn: false, unread: 0 })).to.include({ enabled: false });
-    expect(item({ loggedIn: true, unread: 0 })).to.include({ label: 'הודעות מהאתר', enabled: true });
-    expect(item({ loggedIn: true, unread: 3 })).to.include({ label: 'הודעות מהאתר (3 שלא נקראו)', enabled: true });
+    expect(item({ loggedIn: true, unread: 0 })).to.include({ label: 'התראות והודעות מהאתר', enabled: true });
+    expect(item({ loggedIn: true, unread: 3 })).to.include({ label: 'התראות והודעות מהאתר (3 שלא נקראו)', enabled: true });
     const { actions, calls } = recordingActions();
     findItem(buildMenuTemplate({ ...STATES.running, notifications: { loggedIn: true, unread: 1 } }, actions, { platform: 'linux' }), 'notifications').click();
     expect(calls).to.deep.equal(['showNotifications']);
