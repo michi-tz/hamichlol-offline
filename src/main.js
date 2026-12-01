@@ -365,6 +365,10 @@ async function chooseAndImportFile() {
     return { success: false, canceled: true };
   }
   const result = await operations.importFile(filePaths[0]);
+  // Closing the app stops an import in progress; no message about it then
+  if (isQuitting) {
+    return result;
+  }
   if (result.success) {
     const { pages, added, updated } = result.imported;
     await showMessage({
