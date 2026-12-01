@@ -392,7 +392,7 @@ describe('Electron main process', function() {
       expect(serverManager.getPaths().dataPath).to.equal(path.join(tempDir, 'custom'));
     });
 
-    it('should download through Electron\'s network stack', async function() {
+    it('should download through Electron\'s network stack, naming the app', async function() {
       await loadMain();
       const target = path.join(tempDir, 'file.bin');
       fs.mkdirSync(tempDir, { recursive: true });
@@ -401,7 +401,10 @@ describe('Electron main process', function() {
       // route the request takes matters
       await serverManager._internal.downloadAndExtract(['https://example.invalid/a.zip'], target).catch(() => {});
 
-      expect(fake.netRequests).to.deep.equal([['https://example.invalid/a.zip', { redirect: 'follow' }]]);
+      expect(fake.netRequests).to.deep.equal([['https://example.invalid/a.zip', {
+        redirect: 'follow',
+        headers: { 'User-Agent': 'HamichlolOffline/1.2.3 (desktop app)' }
+      }]]);
     });
 
     it('should only push messages the page listens to, and no status texts', async function() {
