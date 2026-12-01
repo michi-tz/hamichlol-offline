@@ -405,7 +405,7 @@ describe('Electron main process', function() {
       expect(fake.netRequests).to.deep.equal([
         ['https://example.invalid/a.zip', { redirect: 'follow' }],
         // Wikimedia's servers are told which program asks (see server-manager's downloadOptions)
-        ['https://releases.wikimedia.org/b.zip', { redirect: 'follow', headers: { 'User-Agent': 'HamichlolOffline/1.2.3 (desktop app)' } }]
+        ['https://releases.wikimedia.org/b.zip', { redirect: 'follow', headers: { 'User-Agent': 'HamichlolOffline/1.2.3 (https://github.com/michi-tz/hamichlol-offline)' } }]
       ]);
     });
 

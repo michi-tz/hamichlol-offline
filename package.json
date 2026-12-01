@@ -17,6 +17,7 @@
     "postinstall": "electron-builder install-app-deps"
   },
   "author": "",
+  "homepage": "https://github.com/michi-tz/hamichlol-offline",
   "license": "ISC",
   "devDependencies": {
     "c8": "^12.0.0",

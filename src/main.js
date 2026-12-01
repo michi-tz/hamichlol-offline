@@ -55,11 +55,12 @@ setDataPath(process.env.HAMICHLOL_DATA_DIR || path.join(app.getPath('userData'),
 // proxy and the certificates configured on the computer, which matters behind
 // content filters and corporate proxies.
 setFetch((url, options) => net.fetch(url, options));
-// Named in every download, as Wikimedia's servers require (see server-manager)
-serverManager.setUserAgent(`HamichlolOffline/${app.getVersion()} (desktop app)`);
+// Named in downloads from Wikimedia's servers, with a way to reach the
+// project, as their User-Agent policy asks (see server-manager). The owner
+// chose the public repository as the contact (December 2026).
+const PROJECT_URL = 'https://github.com/michi-tz/hamichlol-offline';
+serverManager.setUserAgent(`HamichlolOffline/${app.getVersion()} (${PROJECT_URL})`);
 siteApi.setFetch((url, options) => net.fetch(url, options));
-// Named in every download, as Wikimedia's servers require (see server-manager)
-serverManager.setUserAgent(`HamichlolOffline/${app.getVersion()} (desktop app)`);
 siteApi.setUserAgent(`HamichlolOffline/${app.getVersion()} (desktop app)`);
 
 // The account on the site. In dev mode the app reaches no site, unless it is
