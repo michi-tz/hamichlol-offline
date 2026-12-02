@@ -85,7 +85,7 @@ describe('Sync: notifications from the site', function() {
 
     const request = site.requests.find(entry => entry.params.meta === 'notifications');
     expect(request.auth).to.be.a('string');
-    expect(request.params).to.include({ notformat: 'model', notprop: 'list|count', format: 'json', notgroupbysection: '1', notsections: 'alert|message', notalertunreadfirst: '1', notmessageunreadfirst: '1' });
+    expect(request.params).to.include({ notformat: 'model', notprop: 'list|count', format: 'json', notgroupbysection: '1', notsections: 'alert|message', notalertunreadfirst: '1', notmessageunreadfirst: '1', notlimit: '25' });
     const status = notifications.getStatus();
     expect(status).to.include({ loggedIn: true, unread: 1, problem: null, checking: false });
     expect(status.items).to.have.lengthOf(2);
@@ -153,15 +153,31 @@ describe('Sync: notifications from the site', function() {
     ];
     await notifications.checkNow();
     const status = notifications.getStatus();
-    expect(status.items.filter(item => item.section === 'alert')).to.have.lengthOf(25);
+    expect(status.items.filter(item => item.section === 'alert')).to.have.lengthOf(30);
     expect(status.items.filter(item => item.section === 'message').map(item => item.id)).to.deep.equal(['1', '2']);
-    expect(status.unreadBySection).to.deep.equal({ alert: 25, message: 1 });
-    expect(status.unread).to.equal(26);
+    expect(status.unreadBySection).to.deep.equal({ alert: 30, message: 1 });
+    expect(status.unread).to.equal(31);
 
     notifications.markAllRead('message');
-    expect(notifications.getStatus().unreadBySection).to.deep.equal({ alert: 25, message: 0 });
+    expect(notifications.getStatus().unreadBySection).to.deep.equal({ alert: 30, message: 0 });
     notifications.markAllRead('alert');
     expect(notifications.getStatus().unread).to.equal(0);
+  });
+
+  it('should go on to the next page while it holds unread ones, and only then', async function() {
+    // 60 unread alerts, then 40 read ones; 3 unread messages
+    site.notifications = [
+      ...Array.from({ length: 60 }, (unused, index) => notification(1000 + index)),
+      ...Array.from({ length: 40 }, (unused, index) => notification(2000 + index, { read: true })),
+      ...Array.from({ length: 3 }, (unused, index) => notification(3000 + index, { section: 'message' }))
+    ];
+    await notifications.checkNow();
+    expect(notifications.getStatus().unreadBySection).to.deep.equal({ alert: 60, message: 3 });
+    const requests = site.requests.filter(entry => entry.params.meta === 'notifications');
+    // 25, 50, then 75 (ending with read ones): no fourth page; messages once
+    expect(requests).to.have.lengthOf(3);
+    expect(requests.map(entry => entry.params.notsections)).to.deep.equal(['alert|message', 'alert', 'alert']);
+    expect(requests[1].params.notalertcontinue).to.equal('25');
   });
 
   it('should count each kind in Hebrew', function() {

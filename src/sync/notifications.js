@@ -27,8 +27,11 @@ const { decodeEntities } = require('./export-reader');
 const STATE_FILE = 'notifications.json';
 const POLL_INTERVAL_MS = 15 * 60 * 1000;
 const RETRY_FIRST_MS = 60 * 1000;
-// Of each kind
+// Of each kind, per request; and the requests per check: while a kind's last
+// page holds only unread ones (they come first), its next page is fetched,
+// so that unread ones beyond the first page are counted and shown
 const FETCH_LIMIT = 25;
+const MAX_PAGES = 8;
 const SECTIONS = ['alert', 'message'];
 // Ids remembered as read or seen, per user
 const MAX_REMEMBERED = 1000;
@@ -170,6 +173,47 @@ function announce(fresh, firstCheck) {
   }
 }
 
+// The notifications of each kind, unread ones first: { alert: [...], message: [...] }
+async function fetchLists() {
+  const lists = Object.fromEntries(SECTIONS.map(section => [section, []]));
+  // The sections to fetch, with where each goes on: null for its first page
+  let next = Object.fromEntries(SECTIONS.map(section => [section, null]));
+  for (let page = 0; page < MAX_PAGES && Object.keys(next).length > 0; page++) {
+    const sections = Object.keys(next);
+    const params = {
+      action: 'query',
+      meta: 'notifications',
+      notprop: 'list|count',
+      notformat: 'model',
+      notsections: sections.join('|'),
+      notgroupbysection: '1',
+      notlimit: String(FETCH_LIMIT)
+    };
+    for (const section of sections) {
+      // Unread ones first in each kind, so that the counts cover them even
+      // when more than a page of them were read
+      params[`not${section}unreadfirst`] = '1';
+      if (next[section]) {
+        params[`not${section}continue`] = next[section];
+      }
+    }
+    const answer = await account.apiGet(params);
+    const grouped = (answer.query && answer.query.notifications) || {};
+    const following = {};
+    for (const section of sections) {
+      const result = grouped[section] || {};
+      const list = result.list || [];
+      lists[section].push(...list);
+      // On only while this page ended with an unread one: the rest are read
+      if (result.continue && list.length > 0 && !list[list.length - 1].read) {
+        following[section] = result.continue;
+      }
+    }
+    next = following;
+  }
+  return lists;
+}
+
 async function check() {
   const { loggedIn, username } = account.getStatus();
   if (!loggedIn) {
@@ -185,19 +229,7 @@ async function check() {
     itemsUser = username;
   }
   try {
-    const answer = await account.apiGet({
-      action: 'query',
-      meta: 'notifications',
-      notprop: 'list|count',
-      notformat: 'model',
-      notsections: SECTIONS.join('|'),
-      notgroupbysection: '1',
-      // Unread ones first in each kind, so that the counts cover them even
-      // when more than FETCH_LIMIT were read
-      notalertunreadfirst: '1',
-      notmessageunreadfirst: '1',
-      notlimit: String(FETCH_LIMIT)
-    });
+    const lists = await fetchLists();
     // Logged out, or in as someone else, while the answer was on its way:
     // nothing of it is shown or announced
     const now = account.getStatus();
@@ -205,9 +237,7 @@ async function check() {
       return;
     }
     const state = userState(username);
-    const grouped = (answer.query && answer.query.notifications) || {};
-    items = SECTIONS.flatMap(section => ((grouped[section] && grouped[section].list) || [])
-      .map(notification => toItem(notification, state.read, section)))
+    items = SECTIONS.flatMap(section => lists[section].map(notification => toItem(notification, state.read, section)))
       .sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)));
     const fresh = items.filter(item => !item.read && !state.seen.has(item.id));
     announce(fresh, !state.known);

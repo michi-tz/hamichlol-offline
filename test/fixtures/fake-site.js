@@ -172,8 +172,14 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
           // As Echo answers: a list per section, each up to the limit
           const sections = {};
           for (const section of (params.notsections || 'alert|message').split('|')) {
-            const list = site.notifications.filter(item => (item.section || 'alert') === section).slice(0, limit);
-            sections[section] = { list, continue: null, ...counted(list) };
+            let all = site.notifications.filter(item => (item.section || 'alert') === section);
+            if (params[`not${section}unreadfirst`]) {
+              all = [...all.filter(item => !item.read), ...all.filter(item => item.read)];
+            }
+            // Continued from an offset, as Echo continues from a position
+            const from = Number(params[`not${section}continue`]) || 0;
+            const list = all.slice(from, from + limit);
+            sections[section] = { list, continue: from + limit < all.length ? String(from + limit) : null, ...counted(list) };
           }
           const all = Object.values(sections).flatMap(section => section.list);
           json(res, 200, { batchcomplete: true, query: { notifications: { ...sections, ...counted(all) } } });
