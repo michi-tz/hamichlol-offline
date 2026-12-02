@@ -94,7 +94,11 @@ notifications.configure({
     // Kept, so its click handler is not collected while it is shown
     lastToast = new Notification({ title, body });
     lastToast.on('click', () => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
+      // On macOS the app goes on (and checks) after its last window closed:
+      // a window is opened again for the panel
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        createWindow();
+      } else {
         if (mainWindow.isMinimized()) {
           mainWindow.restore();
         }

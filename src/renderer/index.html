@@ -986,7 +986,7 @@
         // The wiki can be read meanwhile; its lists are still incomplete
         kind = 'busy';
         label = 'מעדכן ברקע:';
-        detail = state.syncWork.phase === 'refreshLinks' ? 'קישורים וקטגוריות' : 'אינדקס החיפוש';
+        detail = { recentChanges: 'שינויים אחרונים', refreshLinks: 'קישורים וקטגוריות', siteStats: 'מוני הדפים', searchIndex: 'אינדקס החיפוש' }[state.syncWork.phase] || '';
         title = `${state.syncWork.label}. אפשר לקרוא בוויקי בינתיים, אבל רשימות הקטגוריות, "דפים המקושרים לכאן" והחיפוש עדיין חלקיים`;
       } else if (state.syncWork && state.syncWork.pending && state.syncWork.lastError) {
         kind = 'warning';

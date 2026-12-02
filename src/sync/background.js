@@ -1,11 +1,15 @@
 // The work an import leaves for the background (see packages.js): pages are
 // imported without updating their links (importDump.php --no-updates), so the
-// user can read them at once; afterwards, while the wiki runs:
+// user can read them at once; afterwards, while the wiki runs, in this order:
 //
+//   recentChanges  rebuildrecentchanges.php lists the imported revisions in
+//                  the recent changes.
 //   refreshLinks   refreshLinks.php fills the link tables (categories, "what
 //                  links here", templates used) of every page whose links are
 //                  older than its last change (--touched-only), in a few
 //                  processes side by side, each over a range of page ids.
+//   siteStats      initSiteStats.php counts the pages again; after the links,
+//                  since a page counts as an article by its links.
 //   searchIndex    rebuildtextindex.php rebuilds the search index.
 //
 // Until refreshLinks ends, pages show (each is parsed when first viewed), but
@@ -33,9 +37,14 @@ const syncState = require('./state');
 const MAX_REFRESH_PROCESSES = 4;
 
 const PHASE_LABELS = {
+  recentChanges: 'בניית השינויים האחרונים (rebuildrecentchanges.php)',
   refreshLinks: 'עדכון הקישורים והקטגוריות (refreshLinks.php)',
+  siteStats: 'עדכון מוני הדפים (initSiteStats.php)',
   searchIndex: 'בניית אינדקס החיפוש (rebuildtextindex.php)'
 };
+
+// Everything an import leaves to do, as recorded in `pending`
+const ALL_PHASES = ['recentChanges', 'refreshLinks', 'siteStats', 'searchIndex'];
 
 // Emits 'change' when the work starts, moves to its next phase or ends
 const events = new EventEmitter();
@@ -143,7 +152,9 @@ async function refreshLinks(job) {
 }
 
 const PHASES = [
+  ['recentChanges', job => runScript(job, 'rebuildrecentchanges', [])],
   ['refreshLinks', refreshLinks],
+  ['siteStats', job => runScript(job, 'initSiteStats', ['--update'])],
   ['searchIndex', job => runScript(job, 'rebuildtextindex', [])]
 ];
 
@@ -232,4 +243,4 @@ serverManager.afterStop(() => {
   serversStopping = false;
 });
 
-module.exports = { events, start, stop, getStatus, isRunning, PHASE_LABELS, _internal: { pageRanges, refreshProcessCount } };
+module.exports = { events, start, stop, getStatus, isRunning, PHASE_LABELS, ALL_PHASES, _internal: { pageRanges, refreshProcessCount } };

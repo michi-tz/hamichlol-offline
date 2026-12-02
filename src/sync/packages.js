@@ -106,11 +106,15 @@ async function importExportFile(file, { onProgress = () => {} } = {}) {
 
   // Not side by side with the background work of an earlier import, which
   // goes on (with these pages too) once the import is done. Recorded before
-  // the import starts, so pages imported by an import that is cut off get
-  // their links too.
+  // the import starts, so pages imported by an import that is cut off are
+  // seen to too, at the next start if need be: everything that follows the
+  // import (recent changes, links, page counts, search) is background work.
   await background.stop();
   syncState.updateState(dataPath, state => {
-    state.pending = { refreshLinks: true, searchIndex: true, since: (state.pending && state.pending.since) || new Date().toISOString() };
+    state.pending = {
+      ...Object.fromEntries(background.ALL_PHASES.map(phase => [phase, true])),
+      since: (state.pending && state.pending.since) || new Date().toISOString()
+    };
   });
 
   onProgress(`מייבא ${pages.length.toLocaleString('he-IL')} דפים...`);
@@ -119,10 +123,6 @@ async function importExportFile(file, { onProgress = () => {} } = {}) {
     input: openForImport(file)
   });
   const recorded = syncState.recordPages(dataPath, pages);
-
-  onProgress('מעדכן את מוני הדפים ואת השינויים האחרונים...');
-  await serverManager.runMaintenance('initSiteStats', ['--update'], { label: 'עדכון מוני הדפים (initSiteStats.php)' });
-  await serverManager.runMaintenance('rebuildrecentchanges', [], { label: 'בניית השינויים האחרונים (rebuildrecentchanges.php)' });
 
   // Pages that use a template the import changed are not marked as changed
   // (--no-updates): every cached page is thrown away

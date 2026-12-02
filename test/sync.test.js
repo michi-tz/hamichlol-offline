@@ -326,8 +326,8 @@ describe('Sync: importing an export into the wiki', function() {
     // Read from its standard input, not by the file's name
     expect(importRun.input).to.equal(fs.readFileSync(exportFile, 'utf8'));
     expect(importRun.dbPort).to.equal(String(serverManager.getStatus().mysqlPort));
-    expect(rest.slice(0, 2).map(entry => [entry.script, entry.args]))
-      .to.deep.equal([['initSiteStats', ['--update']], ['rebuildrecentchanges', []]]);
+    // Everything else is left to the background, recorded before the import
+    // (see below), so that none of it is lost when the app closes
     expect(syncState.readPages(tempDir)['תבנית:מידע & עוד']).to.deep.equal({ rev: 200, timestamp: '2026-11-02T10:00:00Z' });
     expect(state().imports).to.have.lengthOf(1);
     expect(state().imports[0]).to.include({ file: 'ייצוא.xml', generator: 'MediaWiki 1.46.4', pages: 4 });
@@ -343,8 +343,13 @@ describe('Sync: importing an export into the wiki', function() {
     // The ranges cover all page ids, 1 to MAX(page_id)
     expect(refreshRuns.map(args => [Number(args[3]), Number(args[2])]).sort((a, b) => a[0] - b[0]))
       .to.deep.equal(background._internal.pageRanges(10, background._internal.refreshProcessCount()));
-    expect(scripts()).to.include.members(['sql', 'rebuildtextindex']);
-    expect(scripts().indexOf('rebuildtextindex')).to.be.above(scripts().lastIndexOf('refreshLinks'));
+    // In order: recent changes, links, page counts (by the links), search
+    const order = scripts().filter(name => name !== 'sql' && name !== 'importDump');
+    const firstOf = name => order.indexOf(name);
+    expect(firstOf('rebuildrecentchanges')).to.equal(0);
+    expect(firstOf('initSiteStats')).to.be.above(order.lastIndexOf('refreshLinks'));
+    expect(firstOf('rebuildtextindex')).to.be.above(firstOf('initSiteStats'));
+    expect(maintenanceLog().find(entry => entry.script === 'initSiteStats').args).to.deep.equal(['--update']);
     expect(state().pending).to.be.null;
     // The temporary query file is gone
     expect(fs.existsSync(path.join(tempDir, 'sync-max-page-id.sql'))).to.be.false;
@@ -383,7 +388,7 @@ describe('Sync: importing an export into the wiki', function() {
     expect(error.message).to.include('Fake importDump error: something broke');
     expect(syncState.readPages(tempDir)).to.deep.equal({});
     // Pages it did import still get their links later
-    expect(state().pending).to.include({ refreshLinks: true, searchIndex: true });
+    expect(state().pending).to.include({ recentChanges: true, refreshLinks: true, siteStats: true, searchIndex: true });
   });
 
   it('should hold back background work that failed until the servers start again', async function() {
@@ -392,7 +397,7 @@ describe('Sync: importing an export into the wiki', function() {
     await importExportFile(exportFile);
     expect(await settle()).to.be.true;
 
-    expect(state().pending).to.include({ refreshLinks: false, searchIndex: true });
+    expect(state().pending).to.include({ recentChanges: false, refreshLinks: false, siteStats: false, searchIndex: true });
     expect(state().lastBackgroundError).to.include({ phase: 'searchIndex' });
     expect(state().lastBackgroundError.message).to.include('something broke');
     const runs = scripts().filter(name => name === 'rebuildtextindex').length;
@@ -448,6 +453,24 @@ describe('Sync: importing an export into the wiki', function() {
     // The pages it may have imported still get their links at the next start
     expect(state().pending).to.include({ refreshLinks: true });
     expect(syncState.readPages(tempDir)).to.deep.equal({});
+  });
+
+  it('should still count the pages and list the recent changes after the app closed right after the import', async function() {
+    await serverManager.startServers();
+    process.env.FAKE_PHP_HANG_SCRIPT = 'rebuildrecentchanges';
+    await importExportFile(exportFile);
+    expect(await waitFor(() => scripts().includes('rebuildrecentchanges'))).to.be.true;
+    // As closing the app does
+    await serverManager.stopServers();
+    expect(state().pending).to.include({ recentChanges: true, siteStats: true });
+
+    delete process.env.FAKE_PHP_HANG_SCRIPT;
+    await serverManager.startServers();
+    background.start();
+    expect(await settle()).to.be.true;
+    expect(scripts().filter(name => name === 'rebuildrecentchanges')).to.have.lengthOf(2);
+    expect(scripts()).to.include('initSiteStats');
+    expect(state().pending).to.be.null;
   });
 
   it('should do nothing in the background for a wiki without pages', async function() {
