@@ -233,6 +233,19 @@ describe('Application window (dev mode)', function() {
       expect(await menuItem('account')).to.include({ label: 'התחברות לאתר המכלול...' });
     });
 
+    it('should push the setup screen aside as well, rather than cover it', async function() {
+      await page.evaluate(() => require('electron').ipcRenderer.invoke('show-notifications', 'alert'));
+      await page.waitForSelector('#notificationsPanel', { state: 'visible' });
+      const { panel, setup } = await page.evaluate(() => ({
+        panel: document.getElementById('notificationsPanel').getBoundingClientRect().toJSON(),
+        setup: document.querySelector('.setup').getBoundingClientRect().toJSON()
+      }));
+      expect(setup.left).to.be.at.least(panel.right);
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('#notificationsPanel', { state: 'hidden' });
+      expect(await page.evaluate(() => document.querySelector('.setup').getBoundingClientRect().left)).to.equal(0);
+    });
+
     it('should show alerts and messages in a side panel, with the wiki beside it, and open them in the browser', async function() {
       const notice = (id, section, header) => ({
         id,
