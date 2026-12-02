@@ -143,20 +143,33 @@ describe('Application window (dev mode)', function() {
   // as fractions of its width and height ([[0.5, 0.5], ...]), as '#RRGGBB'.
   // Read from the X display (ImageMagick's import), since a capture of the
   // page leaves out the wiki view; null where that is not available.
+  // Where the screen cannot be read: a failure when the run requires it (CI),
+  // else a note and no check
+  function cannotReadScreen(reason) {
+    if (/^(1|true|yes|on)$/i.test(process.env.HAMICHLOL_SYSTEM_TESTS_REQUIRED || '')) {
+      throw new Error(`The screen must be checked (HAMICHLOL_SYSTEM_TESTS_REQUIRED), but ${reason}`);
+    }
+    console.log(`    (the screen is not checked: ${reason})`);
+    return null;
+  }
+
   async function screenColors(points) {
     const { execFileSync } = require('child_process');
     if (!process.env.DISPLAY) {
-      return null;
+      return cannotReadScreen('there is no display');
     }
     try {
       execFileSync('import', ['-version'], { stdio: 'ignore' });
     } catch (error) {
-      console.log('    (ImageMagick not installed: the screen is not checked)');
-      return null;
+      return cannotReadScreen('ImageMagick is not installed');
     }
     const area = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentBounds());
     const file = path.join(dataDir, 'screen.png');
     execFileSync('import', ['-window', 'root', file]);
+    const [screenWidth, screenHeight] = execFileSync('identify', ['-format', '%w %h', file], { encoding: 'utf8' }).trim().split(' ').map(Number);
+    if (area.x < 0 || area.y < 0 || area.x + area.width > screenWidth || area.y + area.height > screenHeight) {
+      return cannotReadScreen(`the window (${area.width}x${area.height}) does not fit the screen (${screenWidth}x${screenHeight}); run with xvfb-run -s "-screen 0 1600x1000x24"`);
+    }
     return points.map(([fx, fy]) => {
       const x = Math.round(area.x + area.width * fx);
       const y = Math.round(area.y + area.height * fy);
@@ -231,6 +244,30 @@ describe('Application window (dev mode)', function() {
 
       await clickMenuItem('account');
       expect(await menuItem('account')).to.include({ label: 'התחברות לאתר המכלול...' });
+    });
+
+    it('should keep the panel beside whatever is shown when the servers start and stop', async function() {
+      await download();
+      await install();
+      await page.evaluate(() => require('electron').ipcRenderer.invoke('show-notifications', 'alert'));
+      await page.waitForSelector('#notificationsPanel', { state: 'visible' });
+
+      await page.click('#startServersBtn');
+      const shown = await wikiView();
+      expect(shown.bounds.x).to.equal(0);
+      expect(shown.bounds.width).to.equal(shown.contentSize[0] - 380);
+      expect(await page.isVisible('#notificationsPanel')).to.be.true;
+      const colors = await screenColors([[0.95, 0.8]]);
+      if (colors) {
+        expect(colors[0], 'right of the window: the wiki, not the page behind it').to.not.equal('#F4F6FA');
+      }
+
+      await page.click('#stopServersBtn');
+      await page.waitForFunction(() => !document.body.classList.contains('wiki-mode'));
+      expect(await viewInfo()).to.be.null;
+      expect(await page.isVisible('#notificationsPanel')).to.be.true;
+      const setupLeft = await page.evaluate(() => document.querySelector('.setup').getBoundingClientRect().left);
+      expect(setupLeft).to.equal(380);
     });
 
     it('should push the setup screen aside as well, rather than cover it', async function() {
