@@ -6,7 +6,7 @@ const { expect } = require('chai');
 const { buildMenuTemplate, findItem } = require('../src/menu');
 
 const ACTIONS = [
-  'start', 'stop', 'restart', 'upgrade', 'retrySettings', 'quit', 'wikiHome', 'wikiBack', 'wikiForward', 'wikiReload',
+  'start', 'stop', 'restart', 'upgrade', 'retrySettings', 'importFile', 'login', 'cancelLogin', 'logout', 'showNotifications', 'quit', 'wikiHome', 'wikiBack', 'wikiForward', 'wikiReload',
   'wikiOpenExternal', 'zoomIn', 'zoomOut', 'zoomReset', 'toggleDevTools', 'about', 'openDataFolder'
 ];
 
@@ -121,10 +121,59 @@ describe('Application menu', function() {
     }
   });
 
-  it('should only hold disabled placeholders under "sync"', function() {
+  it('should offer importing an export file only while the wiki runs and nothing else is done', function() {
+    const enabled = state => findItem(build(state), 'importFile').enabled;
+    expect(enabled(STATES.running)).to.be.true;
+    expect(enabled(STATES.stopped)).to.be.false;
+    expect(enabled(STATES.notInstalled)).to.be.false;
+    expect(enabled(STATES.busy)).to.be.false;
+    expect(enabled({ ...STATES.running, devMode: true })).to.be.false;
+    expect(enabled({ ...STATES.running, syncBlocked: { reason: 'settings-update-failed' } })).to.be.false;
+
+    const { actions, calls } = recordingActions();
+    findItem(buildMenuTemplate(STATES.running, actions, { platform: 'linux' }), 'importFile').click();
+    expect(calls).to.deep.equal(['importFile']);
+  });
+
+  it('should offer to log in to the site, wait for the browser, and log out', function() {
+    const account = status => findItem(build({ ...STATES.stopped, account: status }), 'account');
+    const base = { configured: true, available: true, loggedIn: false, loggingIn: false, username: null };
+
+    expect(account(base)).to.include({ label: 'התחברות לאתר המכלול...', enabled: true });
+    // Not tied to the local servers
+    expect(findItem(build({ ...STATES.notInstalled, account: base }), 'account').enabled).to.be.true;
+    expect(account({ ...base, configured: false, available: false }).label).to.include('היישום טרם נרשם');
+    expect(account({ ...base, configured: false, available: false }).enabled).to.be.false;
+    expect(account({ ...base, available: false }).label).to.include('לא במצב פיתוח');
+    expect(account({ ...base, loggingIn: true }).label).to.include('ביטול ההתחברות');
+    expect(account({ ...base, problem: 'פגה' })).to.include({ label: 'התחברות מחדש לאתר המכלול (ההתחברות פגה)...', enabled: true });
+    expect(account({ ...base, loggedIn: true, username: 'מוטי בוט' }).label).to.equal('התנתקות מהאתר (מוטי בוט)');
+    // No account state (e.g. before it is known): nothing to click
+    expect(findItem(build(STATES.running), 'account').enabled).to.be.false;
+
+    for (const [status, action] of [[base, 'login'], [{ ...base, loggingIn: true }, 'cancelLogin'], [{ ...base, loggedIn: true, username: 'א' }, 'logout']]) {
+      const { actions, calls } = recordingActions();
+      findItem(buildMenuTemplate({ ...STATES.running, account: status }, actions, { platform: 'linux' }), 'account').click();
+      expect(calls).to.deep.equal([action]);
+    }
+  });
+
+  it('should offer the notifications while logged in, with the number of unread ones', function() {
+    const item = notifications => findItem(build({ ...STATES.stopped, notifications }), 'notifications');
+    expect(item(undefined)).to.include({ label: 'התראות והודעות מהאתר', enabled: false });
+    expect(item({ loggedIn: false, unread: 0 })).to.include({ enabled: false });
+    expect(item({ loggedIn: true, unread: 0 })).to.include({ label: 'התראות והודעות מהאתר', enabled: true });
+    expect(item({ loggedIn: true, unread: 3 })).to.include({ label: 'התראות והודעות מהאתר (3 שלא נקראו)', enabled: true });
+    const { actions, calls } = recordingActions();
+    findItem(buildMenuTemplate({ ...STATES.running, notifications: { loggedIn: true, unread: 1 } }, actions, { platform: 'linux' }), 'notifications').click();
+    expect(calls).to.deep.equal(['showNotifications']);
+  });
+
+  it('should hold only disabled placeholders under "sync" besides the account, notifications and the import', function() {
     const sync = findItem(build(STATES.running), 'sync');
-    expect(sync.submenu.length).to.be.within(1, 3);
-    for (const item of sync.submenu) {
+    const others = sync.submenu.filter(item => item.type !== 'separator' && !['importFile', 'account', 'notifications'].includes(item.id));
+    expect(others.length).to.be.within(1, 3);
+    for (const item of others) {
       expect(item.enabled).to.be.false;
       expect(item.click).to.be.undefined;
       expect(item.label).to.include('בקרוב');

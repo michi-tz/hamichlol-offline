@@ -111,7 +111,7 @@ jobs:
             # php8.3-common, which php-cli depends on; json and openssl are built in
             if sudo apt-get update $APT_OPTIONS &&
                sudo apt-get install -y --no-install-recommends $APT_OPTIONS \
-                 php-cli php-mysql php-intl php-mbstring php-xml mariadb-server xvfb; then
+                 php-cli php-mysql php-intl php-mbstring php-xml mariadb-server xvfb imagemagick; then
               break
             fi
             if [ "$attempt" = 3 ]; then
@@ -132,10 +132,13 @@ jobs:
       - run: npm ci
       - name: Flow against the installed software
         run: npm run test:system
+      # A screen large enough for the window, in full colour: the window tests
+      # read the screen itself (ImageMagick's import) to see where the wiki is
       - name: Application window
-        run: xvfb-run -a npm run test:e2e
+        run: xvfb-run -a -s "-screen 0 1600x1000x24" npm run test:e2e
         env:
           HAMICHLOL_E2E_NO_SANDBOX: '1'
+          HAMICHLOL_SYSTEM_TESTS_REQUIRED: '1'
 
   windows-system:
     name: Real software (Windows)

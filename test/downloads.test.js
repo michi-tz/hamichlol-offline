@@ -41,13 +41,22 @@ describe('Downloads', function() {
   let requests;    // URL paths requested, in order
   let redirects;   // URL path -> path it redirects to
   let truncated;   // URL paths whose download is cut off half-way
+  let limited;     // URL paths answered with 429 Too Many Requests
+  let userAgents;  // the User-Agent of each request, in order
   let restoreEnv;
   let savedUrls;
   let savedPhpReleases;
+  let savedMediaWikiReleases;
 
   before(async function() {
     server = http.createServer((request, response) => {
       requests.push(request.url);
+      userAgents.push(request.headers['user-agent']);
+      if (limited.has(request.url)) {
+        response.writeHead(429, { 'Retry-After': '600', 'Content-Type': 'text/plain' });
+        response.end('We suspect this request is automated');
+        return;
+      }
       if (redirects[request.url]) {
         response.writeHead(302, { Location: redirects[request.url] });
         response.end();
@@ -85,13 +94,17 @@ describe('Downloads', function() {
     requests = [];
     redirects = {};
     truncated = new Set();
+    limited = new Set();
+    userAgents = [];
     savedUrls = {};
     for (const [name, entry] of Object.entries(DOWNLOADS)) {
       savedUrls[name] = entry.urls;
     }
     savedPhpReleases = DOWNLOADS.php.releases;
-    // Most tests are about the pinned release; the list is tested on its own below
+    savedMediaWikiReleases = DOWNLOADS.mediawiki.releases;
+    // Most tests are about the pinned release; the lists are tested on their own below
     DOWNLOADS.php.releases = null;
+    DOWNLOADS.mediawiki.releases = null;
   });
 
   afterEach(async function() {
@@ -100,6 +113,7 @@ describe('Downloads', function() {
       DOWNLOADS[name].urls = urls;
     }
     DOWNLOADS.php.releases = savedPhpReleases;
+    DOWNLOADS.mediawiki.releases = savedMediaWikiReleases;
     restoreEnv();
     removeDir(tempDir);
   });
@@ -535,6 +549,46 @@ describe('Downloads', function() {
       createDatabaseFolder();
     });
 
+    it('should name the app in downloads from Wikimedia\'s servers only, as they require', async function() {
+      // The local test server stands in for every server; which one is told by the address
+      const realFetch = globalThis.fetch;
+      const seen = [];
+      _internal.setUserAgent('HamichlolOffline/9.9 (desktop app)');
+      require('../src/server-manager').setFetch((url, options) => {
+        seen.push([new URL(url).hostname, (options.headers || {})['User-Agent'] || null]);
+        return Promise.resolve(new Response('', { status: 404 }));
+      });
+      try {
+        await _internal.downloadAndExtract(['https://releases.wikimedia.org/mediawiki/1.46/x.zip', 'https://windows.php.net/x.zip'], path.join(tempDir, 'x')).catch(() => {});
+      } finally {
+        _internal.setUserAgent(null);
+        require('../src/server-manager').setFetch((url, options) => realFetch(url, options));
+      }
+      expect(seen).to.deep.equal([['releases.wikimedia.org', 'HamichlolOffline/9.9 (desktop app)'], ['windows.php.net', null]]);
+    });
+
+    it('should not ask for the release after its server refused the list of releases', async function() {
+      limited.add('/mw/');
+      DOWNLOADS.mediawiki.releases = `${baseUrl}/mw/`;
+      DOWNLOADS.mediawiki.urls = [`${baseUrl}/mw/mediawiki-pinned.zip`];
+
+      const error = await downloadAsWindows().catch(e => e);
+
+      expect(error.message).to.include('מגביל כרגע הורדות');
+      expect(requests.filter(url => url.startsWith('/mw/'))).to.deep.equal(['/mw/']);
+    });
+
+    it('should say when a server limits the downloads, and not ask it again at once', async function() {
+      limited.add('/mediawiki.zip');
+      DOWNLOADS.mediawiki.urls = [`${baseUrl}/mediawiki.zip`, `${baseUrl}/mediawiki-copy.zip`];
+      files['/mediawiki-copy.zip'] = files['/mediawiki.zip'];
+
+      const error = await downloadAsWindows().catch(e => e);
+
+      expect(error.message).to.include('מגביל כרגע הורדות').and.to.include('HTTP 429').and.to.include('10 דקות');
+      expect(requests.filter(url => url.startsWith('/mediawiki'))).to.deep.equal(['/mediawiki.zip']);
+    });
+
     it('should download and set up all three components', async function() {
       expect(getStatus()).to.include({ downloaded: false, installed: false });
 
@@ -684,6 +738,82 @@ describe('Downloads', function() {
       }
     });
 
+    // The newest release of the MediaWiki branch, from the listing of releases.wikimedia.org
+    describe('The newest MediaWiki release', function() {
+      const { MEDIAWIKI_BRANCH } = require('../src/versions');
+      const pinned = () => DOWNLOADS.mediawiki.version;
+      const newer = () => `${MEDIAWIKI_BRANCH}.99`;
+      const releaseZip = version => zipOf({
+        [`mediawiki-${version}/index.php`]: '<?php',
+        [`mediawiki-${version}/maintenance/install.php`]: '<?php',
+        [`mediawiki-${version}/includes/Defines.php`]: `<?php\ndefine( 'MW_VERSION', '${version}' );\n`
+      });
+
+      // A listing like the site's, with the files it holds besides the releases
+      function publish(versions) {
+        const names = versions.flatMap(version => [
+          `mediawiki-${version}.zip`, `mediawiki-${version}.zip.sig`, `mediawiki-${version}.tar.gz`,
+          `mediawiki-core-${version}.zip`, `mediawiki-${version}.patch.zip`
+        ]);
+        names.push(`mediawiki-${MEDIAWIKI_BRANCH}.100-rc.0.zip`, 'mediawiki-9.99.0.zip');
+        files['/mw/'] = Buffer.from(`<html><body><a href="/mediawiki/">Parent</a>${names.map(name => `<a href="${name}">${name}</a>`).join('\n')}</body></html>`);
+        for (const version of versions) {
+          files[`/mw/mediawiki-${version}.zip`] = releaseZip(version);
+        }
+        DOWNLOADS.mediawiki.releases = `${baseUrl}/mw/`;
+      }
+
+      it('should find the newest release of the branch, and nothing else, in the listing', function() {
+        const html = `<a href="mediawiki-${MEDIAWIKI_BRANCH}.3.zip"></a><a href="mediawiki-${MEDIAWIKI_BRANCH}.12.zip"></a>` +
+          `<a href="mediawiki-core-${MEDIAWIKI_BRANCH}.20.zip"></a><a href="mediawiki-${MEDIAWIKI_BRANCH}.30.patch.zip"></a>` +
+          `<a href="mediawiki-${MEDIAWIKI_BRANCH}.40-rc.0.zip"></a><a href="mediawiki-9.99.1.zip"></a>`;
+        expect(_internal.newestMediaWikiInListing(html)).to.equal(`${MEDIAWIKI_BRANCH}.12`);
+        expect(_internal.newestMediaWikiInListing('<html></html>')).to.be.null;
+      });
+
+      it('should download the newest release of the branch, and name it in the status', async function() {
+        publish([pinned(), newer()]);
+
+        await downloadAsWindows();
+
+        expect(requests).to.include('/mw/').and.to.include(`/mw/mediawiki-${newer()}.zip`);
+        expect(requests).to.not.include('/mediawiki.zip');
+        expect(getStatus().tools.mediawiki).to.include({ source: 'installed', version: newer() });
+        expect(getStatus().versions.mediawiki).to.equal(newer());
+      });
+
+      it('should fall back to the pinned release when the newest cannot be downloaded', async function() {
+        publish([newer()]);
+        delete files[`/mw/mediawiki-${newer()}.zip`];
+
+        await downloadAsWindows();
+
+        expect(requests).to.include(`/mw/mediawiki-${newer()}.zip`).and.to.include('/mediawiki.zip');
+        expect(getStatus().tools.mediawiki).to.include({ source: 'installed', version: '9.9.9' });
+      });
+
+      it('should download the pinned release when the list cannot be read, or offers nothing newer', async function() {
+        DOWNLOADS.mediawiki.releases = `${baseUrl}/mw/`;
+        await downloadAsWindows();
+        expect(requests).to.include('/mw/').and.to.include('/mediawiki.zip');
+        expect(getStatus().versions.mediawiki).to.equal(pinned());
+
+        expect(await _internal.latestMediaWikiRelease()).to.be.null;
+        publish(['1.0.1']);
+        expect(await _internal.latestMediaWikiRelease()).to.be.null;
+      });
+
+      it('should name the pinned release until the list was read', async function() {
+        expect(getStatus().versions.mediawiki).to.equal(pinned());
+        publish([newer()]);
+        expect(await _internal.latestMediaWikiRelease()).to.deep.equal({ version: newer(), url: `${baseUrl}/mw/mediawiki-${newer()}.zip` });
+        expect(getStatus().versions.mediawiki).to.equal(newer());
+        // A remembered release of another branch (the app moved on) is not used
+        fs.writeFileSync(path.join(tempDir, 'mediawiki-release.json'), JSON.stringify({ version: '1.0.5' }));
+        expect(getStatus().versions.mediawiki).to.equal(pinned());
+      });
+    });
+
     // The newest release of the PHP branch, from the list windows.php.net publishes
     describe('The newest PHP release', function() {
       const pinned = () => DOWNLOADS.php.version;
@@ -726,6 +856,18 @@ describe('Downloads', function() {
         expect(fs.readdirSync(getPaths().serverPath)).to.not.include(`php-${newer()}`);
         expect(path.basename(getPaths().phpDir)).to.equal(`php-${pinned()}`);
         expect(getStatus().downloaded).to.be.true;
+      });
+
+      it('should not ask for the pinned release after the server limited the list', async function() {
+        DOWNLOADS.php.releases = `${baseUrl}/releases.json`;
+        limited.add('/releases.json');
+        // The pinned release on the same server as the list
+        DOWNLOADS.php.urls = [`${baseUrl}/php.zip`];
+
+        const error = await downloadAsWindows().catch(e => e);
+
+        expect(error.message).to.include('מגביל כרגע הורדות');
+        expect(requests).to.not.include('/php.zip');
       });
 
       it('should fall back to the pinned release when the list cannot be read', async function() {

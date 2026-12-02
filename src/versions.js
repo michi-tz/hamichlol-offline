@@ -17,12 +17,23 @@
 //   the list gives. PHP_VERSION is the oldest release the app downloads, and
 //   what it downloads when the list cannot be read; a release already
 //   downloaded keeps running until a newer one replaces it.
-// - MediaWiki follows the version the Hamichlol site runs (1.46.2 in November
+// - MediaWiki follows the branch the Hamichlol site runs (1.46 since November
 //   2026), so pages, templates and modules behave as they do on the site. 1.46
-//   is not an LTS release: when the site upgrades, bump MEDIAWIKI_VERSION too.
-//   Wikis installed with an older version are upgraded in place (server-manager's
-//   upgradeMediaWiki, which runs update.php); a MediaWiki already installed on
-//   the computer is used only if it is of this branch.
+//   is not an LTS release: when the site moves to a new branch, bump
+//   MEDIAWIKI_VERSION too.
+//   As for PHP, only the branch is fixed, not the patch release: a new wiki
+//   gets the newest release of the branch listed on releases.wikimedia.org
+//   (mediawiki.releases), and MEDIAWIKI_VERSION is the oldest release the app
+//   downloads, and what it downloads when the list cannot be read. There is no
+//   checksum to verify it against (the site publishes only GPG signatures); it
+//   comes from Wikimedia's own site over HTTPS.
+//   An installed wiki keeps its patch release: the owner decided (December
+//   2026) that a wiki is upgraded only to a new branch (MediaWiki's mailing
+//   list says patch releases of a branch need no update.php). Security fixes
+//   within the branch therefore do not reach an installed wiki. Wikis of an older branch are upgraded in
+//   place, on request (server-manager's upgradeMediaWiki, which runs
+//   update.php), to the newest release of this branch. A MediaWiki already
+//   installed on the computer is used only if it is of this branch.
 //   MediaWiki 1.46 requires PHP 8.3.0 or later (includes/PHPVersionCheck.php and
 //   composer.json of the 1.46.2 release), which PHP_VERSION meets.
 // - MariaDB 11.8 is an LTS release.
@@ -61,6 +72,8 @@ const DOWNLOADS = {
   },
   mediawiki: {
     version: MEDIAWIKI_VERSION,
+    // The releases of the branch: a directory listing of mediawiki-<version>.zip files
+    releases: `https://releases.wikimedia.org/mediawiki/${MEDIAWIKI_BRANCH}/`,
     urls: [
       `https://releases.wikimedia.org/mediawiki/${MEDIAWIKI_BRANCH}/mediawiki-${MEDIAWIKI_VERSION}.zip`
     ]

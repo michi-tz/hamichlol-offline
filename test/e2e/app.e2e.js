@@ -18,6 +18,7 @@ const path = require('path');
 const { _electron: electron } = require('playwright-core');
 
 const { makeTempDir, removeDir } = require('../helpers');
+const { startFakeSite } = require('../fixtures/fake-site');
 
 const APP_DIR = path.join(__dirname, '..', '..');
 // The main process's own copy, reached from app.evaluate()
@@ -37,14 +38,14 @@ describe('Application window (dev mode)', function() {
   let page;
   let pageErrors;
 
-  async function launch() {
+  async function launch(extraEnv = {}) {
     app = await electron.launch({
       executablePath: require('electron'),
       // Its own profile: nothing is written to the profile of a real
       // installation, and the single-instance lock cannot clash with an app
       // that is already open. Kept for the whole test, so restarts share it.
       args: [...(NO_SANDBOX ? ['--no-sandbox'] : []), `--user-data-dir=${profileDir}`, APP_DIR],
-      env: { ...process.env, DEV_MODE: 'true', HAMICHLOL_DATA_DIR: dataDir }
+      env: { ...process.env, DEV_MODE: 'true', HAMICHLOL_DATA_DIR: dataDir, ...extraEnv }
     });
     page = await app.firstWindow();
     pageErrors = [];
@@ -88,8 +89,10 @@ describe('Application window (dev mode)', function() {
   // The wiki view as the main process sees it, or null when there is none
   const viewInfo = () => app.evaluate(async ({ BrowserWindow, WebContentsView }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    // The window's own page is not among the children of its content view
-    const views = window.contentView.children.filter(child => child instanceof WebContentsView);
+    // The window's own page is not among the children of its content view, and
+    // the panel of alerts and messages (a page of the app) is not the wiki
+    const views = window.contentView.children.filter(child => child instanceof WebContentsView &&
+      !child.webContents.getURL().startsWith('file:'));
     if (views.length > 1) {
       throw new Error(`${views.length} wiki views in the window`);
     }
@@ -113,8 +116,38 @@ describe('Application window (dev mode)', function() {
   // Run `code` in the wiki page, as if the user did it (clicks count as user
   // actions, so the history of the page behaves as it does for real clicks)
   const inWiki = code => app.evaluate(({ BrowserWindow, WebContentsView }, source) =>
-    BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView)
+    BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
+      !child.webContents.getURL().startsWith('file:'))
       .webContents.executeJavaScript(source, true), code);
+
+  // The panel of alerts and messages: its view's bounds, and whether it is
+  // the topmost view of the window; null while it is closed
+  const panelInfo = () => app.evaluate(({ BrowserWindow, WebContentsView }) => {
+    const children = BrowserWindow.getAllWindows()[0].contentView.children.filter(child => child instanceof WebContentsView);
+    const index = children.findIndex(child => child.webContents.getURL().endsWith('/panel.html'));
+    return index === -1 ? null : { bounds: children[index].getBounds(), topmost: index === children.length - 1 };
+  });
+
+  // Run `code` in the panel's page through the main process (Playwright does
+  // not always attach to a view's page that was opened again)
+  const inPanel = code => app.evaluate(({ BrowserWindow, WebContentsView }, source) =>
+    BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
+      child.webContents.getURL().endsWith('/panel.html')).webContents.executeJavaScript(source, true), code);
+
+  // The panel's page, to read and click in it
+  async function panelPage() {
+    for (let i = 0; i < 100; i++) {
+      // Among all the pages of the app: Playwright does not list a view's page
+      // among its windows every time
+      const found = app.context().pages().find(candidate => !candidate.isClosed() && candidate.url().endsWith('/panel.html'));
+      if (found) {
+        await found.waitForLoadState('domcontentloaded');
+        return found;
+      }
+      await page.waitForTimeout(50);
+    }
+    throw new Error('The panel did not open');
+  }
 
   // Wait until the wiki is shown and its page has loaded
   async function wikiView(predicate = info => info.url.startsWith('http://127.0.0.1:')) {
@@ -138,6 +171,74 @@ describe('Application window (dev mode)', function() {
   });
   const openedExternally = () => app.evaluate(() => global.openedExternally);
 
+  // The colours on the screen at points of the window's content area, given
+  // as fractions of its width and height ([[0.5, 0.5], ...]), as '#RRGGBB'.
+  // Read from the X display (ImageMagick's import), since a capture of the
+  // page leaves out the wiki view; null where that is not available.
+  // Where the screen cannot be read: a failure when the run requires it (CI),
+  // else a note and no check
+  function cannotReadScreen(reason) {
+    if (/^(1|true|yes|on)$/i.test(process.env.HAMICHLOL_SYSTEM_TESTS_REQUIRED || '')) {
+      throw new Error(`The screen must be checked (HAMICHLOL_SYSTEM_TESTS_REQUIRED), but ${reason}`);
+    }
+    console.log(`    (the screen is not checked: ${reason})`);
+    return null;
+  }
+
+  async function screenColors(points) {
+    const { execFileSync } = require('child_process');
+    if (!process.env.DISPLAY) {
+      return cannotReadScreen('there is no display');
+    }
+    try {
+      execFileSync('import', ['-version'], { stdio: 'ignore' });
+    } catch (error) {
+      return cannotReadScreen('ImageMagick is not installed');
+    }
+    const area = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentBounds());
+    const file = path.join(dataDir, 'screen.png');
+    execFileSync('import', ['-window', 'root', file]);
+    const [screenWidth, screenHeight] = execFileSync('identify', ['-format', '%w %h', file], { encoding: 'utf8' }).trim().split(' ').map(Number);
+    if (area.x < 0 || area.y < 0 || area.x + area.width > screenWidth || area.y + area.height > screenHeight) {
+      return cannotReadScreen(`the window (${area.width}x${area.height}) does not fit the screen (${screenWidth}x${screenHeight}); run with xvfb-run -s "-screen 0 1600x1000x24"`);
+    }
+    return points.map(([fx, fy]) => {
+      const x = Math.round(area.x + area.width * fx);
+      const y = Math.round(area.y + area.height * fy);
+      const text = execFileSync('convert', [file, '-crop', `1x1+${x}+${y}`, '+repage', '-depth', '8', 'txt:-'], { encoding: 'utf8' });
+      return (/#([0-9A-F]{6})/i.exec(text) || [null, ''])[0].toUpperCase();
+    });
+  }
+
+  // A small picture of each region of the window's content area, given as
+  // fractions [left, top, width, height]: its pixels scaled down to 24 x 24,
+  // as text, to tell whether the region changed; null where the screen cannot
+  // be read (see screenColors)
+  async function screenRegions(regions) {
+    const { execFileSync } = require('child_process');
+    if (!(await screenColors([[0.5, 0.5]]))) {
+      return null;
+    }
+    const area = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentBounds());
+    const file = path.join(dataDir, 'screen.png');
+    return regions.map(([fx, fy, fw, fh]) => {
+      const geometry = `${Math.round(area.width * fw)}x${Math.round(area.height * fh)}+${Math.round(area.x + area.width * fx)}+${Math.round(area.y + area.height * fy)}`;
+      const text = execFileSync('convert', [file, '-crop', geometry, '+repage', '-resize', '24x24!', '-depth', '8', 'txt:-'], { encoding: 'utf8' });
+      return text.split('\n').slice(1).map(line => (/#[0-9A-F]{6}/i.exec(line) || [''])[0]);
+    });
+  }
+  // How many of the small picture's pixels differ by more than a little
+  function changedPixels(before, after) {
+    const value = hex => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16));
+    return before.filter((pixel, index) => {
+      if (!pixel || !after[index]) {
+        return false;
+      }
+      const [a, b] = [value(pixel), value(after[index])];
+      return a.some((channel, at) => Math.abs(channel - b[at]) > 8);
+    }).length;
+  }
+
   const menuItem = id => app.evaluate(({ Menu }, itemId) => {
     const item = Menu.getApplicationMenu().getMenuItemById(itemId);
     return item ? { label: item.label, enabled: item.enabled } : null;
@@ -157,6 +258,195 @@ describe('Application window (dev mode)', function() {
     removeDir(dataDir);
     removeDir(profileDir);
     expect(pageErrors, 'errors thrown in the page').to.deep.equal([]);
+  });
+
+  describe('The account on the site', function() {
+    let site;
+
+    beforeEach(async function() {
+      site = await startFakeSite();
+      // Pointed at the fake site, the app reaches it also in dev mode
+      await close();
+      await launch({ HAMICHLOL_SITE_URL: site.url, HAMICHLOL_OAUTH_CLIENT_ID: site.clientId });
+    });
+
+    afterEach(async function() {
+      await site.close();
+    });
+
+    it('should log in through the browser, over the app\'s own network stack, and log out', async function() {
+      expect(await menuItem('account')).to.include({ label: 'התחברות לאתר המכלול...', enabled: true });
+      // The "browser" approves and comes back to the app; message boxes are recorded
+      await app.evaluate(({ shell, dialog }) => {
+        global.messages = [];
+        dialog.showMessageBox = async (...args) => {
+          global.messages.push(args[args.length - 1]);
+          return { response: 0 };
+        };
+        shell.openExternal = async url => {
+          await fetch(url, { redirect: 'follow' });
+        };
+      });
+
+      await clickMenuItem('account');
+      for (let i = 0; i < 100 && (await menuItem('account')).label !== 'התנתקות מהאתר (מוטי בוט)'; i++) {
+        await page.waitForTimeout(100);
+      }
+      expect(await menuItem('account')).to.include({ label: 'התנתקות מהאתר (מוטי בוט)' });
+      const messages = await app.evaluate(() => global.messages);
+      expect(messages[0]).to.include({ title: 'מחובר לאתר' });
+
+      // The token exchange and the profile went out through the app, with its own name
+      const fromApp = site.requests.filter(request => !request.path.endsWith('/oauth2/authorize'));
+      expect(fromApp.map(request => request.path)).to.include('/w/rest.php/oauth2/access_token').and.to.include('/w/rest.php/oauth2/resource/profile');
+      for (const request of fromApp) {
+        expect(request.userAgent).to.match(/^HamichlolOffline\/[\d.]+ \(desktop app\)$/);
+      }
+
+      await clickMenuItem('account');
+      expect(await menuItem('account')).to.include({ label: 'התחברות לאתר המכלול...' });
+    });
+
+    it('should lay the panel over whatever is shown, without moving it, also when the servers start and stop', async function() {
+      await download();
+      await install();
+      const setupBefore = await page.evaluate(() => document.querySelector('.setup').getBoundingClientRect().left);
+      await page.evaluate(() => require('electron').ipcRenderer.invoke('show-notifications', 'alert'));
+      await panelPage();
+      // Over the setup screen, which stays where it was
+      expect(await panelInfo()).to.include({ topmost: true });
+      expect((await panelInfo()).bounds.y).to.equal(0);
+      expect(await page.evaluate(() => document.querySelector('.setup').getBoundingClientRect().left)).to.equal(setupBefore);
+
+      await page.evaluate(() => require('electron').ipcRenderer.invoke('hide-notifications'));
+      await page.click('#startServersBtn');
+      const shown = await wikiView();
+      // The left and right strips of the window, before the panel opens over the wiki
+      const strips = [[0.02, 0.2, 0.25, 0.6], [0.73, 0.2, 0.25, 0.6]];
+      const before = await screenRegions(strips);
+      await page.evaluate(() => require('electron').ipcRenderer.invoke('show-notifications', 'alert'));
+      await panelPage();
+      // The wiki fills the window; the panel lies over it, below the bar
+      expect(shown.bounds).to.deep.equal({ x: 0, y: 48, width: shown.contentSize[0], height: shown.contentSize[1] - 48 });
+      for (let i = 0; i < 50 && !(await panelInfo()).topmost; i++) {
+        await page.waitForTimeout(50);
+      }
+      const over = await panelInfo();
+      expect(over).to.include({ topmost: true });
+      expect(over.bounds.y).to.equal(48);
+      expect(over.bounds.width).to.equal(380);
+      // On the screen: the left of the window changed (the panel is there,
+      // over the wiki), its right did not (the wiki, as it was)
+      const after = await screenRegions(strips);
+      if (before && after) {
+        expect(changedPixels(before[0], after[0]), 'pixels changed at the left').to.be.above(5);
+        expect(changedPixels(before[1], after[1]), 'pixels changed at the right').to.equal(0);
+      }
+      // On opening, the keyboard is in the panel, but no tab is marked as focused
+      expect(await inPanel("document.activeElement.id")).to.equal('notificationsPanel');
+      // The keyboard stays in the panel when the state is updated
+      await page.evaluate(() => require('electron').ipcRenderer.invoke('notifications-check'));
+      await page.waitForTimeout(200);
+      expect(await app.evaluate(({ BrowserWindow, WebContentsView }) =>
+        BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
+          child.webContents.getURL().endsWith('/panel.html')).webContents.isFocused())).to.be.true;
+
+      await page.click('#stopServersBtn');
+      await page.waitForFunction(() => !document.body.classList.contains('wiki-mode'));
+      expect(await viewInfo()).to.be.null;
+      expect((await panelInfo()).bounds.y).to.equal(0);
+    });
+
+    it('should show alerts and messages in the panel, and open them in the browser', async function() {
+      const notice = (id, section, header) => ({
+        id,
+        section,
+        timestamp: { utciso8601: '2026-12-01T10:00:00Z' },
+        agent: { name: 'עורך' },
+        '*': { header, body: 'פרטים', links: { primary: { url: `${site.url}/w/index.php?title=Talk:${id}` } } }
+      });
+      site.notifications = [
+        notice(7, 'alert', '<img src=x onerror="window.injected=1"><strong>עורך</strong> הזכיר אותך'),
+        notice(8, 'alert', 'תודה'),
+        notice(9, 'message', 'הודעה בדף השיחה')
+      ];
+      await download();
+      await install();
+      await page.click('#startServersBtn');
+      await wikiView();
+
+      await app.evaluate(({ shell, dialog }) => {
+        global.openedExternally = [];
+        dialog.showMessageBox = async () => ({ response: 0 });
+        shell.openExternal = async url => {
+          if (url.includes('/oauth2/authorize')) {
+            await fetch(url, { redirect: 'follow' });
+          } else {
+            global.openedExternally.push(url);
+          }
+        };
+      });
+      await clickMenuItem('account');
+      await page.waitForFunction(() => document.querySelector('#alertsBtn .notifications-count').textContent === '2');
+      expect(await page.textContent('#messagesBtn .notifications-count')).to.equal('1');
+      expect((await menuItem('notifications')).label).to.equal('התראות והודעות מהאתר (3 שלא נקראו)');
+
+      await page.click('#alertsBtn');
+      const list = await panelPage();
+      await list.waitForSelector('.panel-list button');
+      expect(await list.textContent('#alertTab')).to.equal('התראות (2)');
+      expect(await list.textContent('#messageTab')).to.equal('הודעות (1)');
+      expect(await list.$$eval('.panel-list .item-header', lines => lines.map(line => line.textContent)))
+        .to.deep.equal(['עורך הזכיר אותך', 'תודה']);
+      expect(await list.evaluate(() => window.injected)).to.be.undefined;
+
+      await list.click('#messageTab');
+      await list.waitForFunction(() => document.querySelector('.panel-list .item-header').textContent === 'הודעה בדף השיחה');
+      await list.click('.panel-list button');
+      expect(await openedExternally()).to.deep.equal([`${site.url}/w/index.php?title=Talk:9`]);
+      await list.waitForFunction(() => document.getElementById('messageTab').textContent === 'הודעות');
+      await page.waitForFunction(() => document.querySelector('#messagesBtn .notifications-count').hidden);
+
+      await list.click('#alertTab');
+      await list.click('#panelMarkAllBtn');
+      await page.waitForFunction(() => document.querySelector('#alertsBtn .notifications-count').hidden);
+
+      // Escape closes it (and its page with it)
+      await list.keyboard.press('Escape').catch(() => {});
+      for (let i = 0; i < 50 && await panelInfo(); i++) {
+        await page.waitForTimeout(50);
+      }
+      expect(await panelInfo()).to.be.null;
+
+      // A long list stays where it was scrolled when the state changes
+      site.notifications = Array.from({ length: 25 }, (unused, index) => notice(100 + index, 'alert', `התראה ${index}`));
+      await page.click('#alertsBtn');
+      const until = async condition => {
+        for (let i = 0; i < 100; i++) {
+          if (await inPanel(condition).catch(() => false)) {
+            return true;
+          }
+          await page.waitForTimeout(50);
+        }
+        return false;
+      };
+      expect(await until("document.readyState === 'complete' && Boolean(document.getElementById('panelCheckBtn'))")).to.be.true;
+      await inPanel("document.getElementById('panelCheckBtn').click()");
+      expect(await until("document.querySelectorAll('.panel-list button').length === 25")).to.be.true;
+      const scrolled = await inPanel("(() => { const list = document.getElementById('panelList'); list.scrollTop = list.scrollHeight; return list.scrollTop; })()");
+      expect(scrolled).to.be.above(0);
+      await inPanel("document.getElementById('panelCheckBtn').click()");
+      expect(await until("!document.getElementById('panelCheckBtn').disabled")).to.be.true;
+      expect(await inPanel("document.getElementById('panelList').scrollTop")).to.equal(scrolled);
+
+      // Logging out closes it too
+      expect(await panelInfo()).to.not.be.null;
+      await clickMenuItem('account');
+      for (let i = 0; i < 50 && await panelInfo(); i++) {
+        await page.waitForTimeout(50);
+      }
+      expect(await panelInfo()).to.be.null;
+    });
   });
 
   describe('First run', function() {
@@ -181,6 +471,7 @@ describe('Application window (dev mode)', function() {
       expect(labels).to.include.members(['שרתים', 'ויקי', 'סנכרון', 'תצוגה', 'עריכה', 'עזרה']);
       expect(await menuItem('start')).to.include({ enabled: false });
       expect(await menuItem('syncSite')).to.include({ enabled: false });
+      expect(await menuItem('importFile')).to.include({ enabled: false });
     });
 
     it('should be a right-to-left Hebrew page', async function() {

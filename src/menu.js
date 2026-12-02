@@ -7,9 +7,11 @@
 
 const APP_NAME = 'המכלול אופליין';
 
-// `state`: { installed, running, busy, wikiShown, upgrade, syncBlocked }
-//   (upgrade: { from, to } or null; syncBlocked: getStatus().syncBlocked)
-// `actions`: start, stop, restart, upgrade, retrySettings, quit, wikiHome,
+// `state`: { installed, running, busy, wikiShown, upgrade, syncBlocked, devMode, account, notifications }
+//   (upgrade: { from, to } or null; syncBlocked: getStatus().syncBlocked;
+//   account: sync/account's getStatus(); notifications: { loggedIn, unread })
+// `actions`: start, stop, restart, upgrade, retrySettings, importFile, login,
+//   cancelLogin, logout, showNotifications, quit, wikiHome,
 //   wikiBack, wikiForward, wikiReload, wikiOpenExternal, zoomIn, zoomOut,
 //   zoomReset, toggleDevTools, about, openDataFolder
 function buildMenuTemplate(state, actions, { platform = process.platform } = {}) {
@@ -83,11 +85,19 @@ function buildMenuTemplate(state, actions, { platform = process.platform } = {})
     ]
   });
 
-  // Room for synchronising with the Hamichlol website, which is still to come
+  // Synchronising with the Hamichlol website; most of it is still to come.
+  // Importing needs the running wiki, and is refused while sync is blocked
+  // and in dev mode (which has no real wiki to import into).
+  const canImport = Boolean(state.running) && !busy && !state.syncBlocked && !state.devMode;
   template.push({
     id: 'sync',
     label: 'סנכרון',
     submenu: [
+      accountItem(state.account, actions),
+      notificationsItem(state.notifications, actions),
+      { type: 'separator' },
+      { id: 'importFile', label: 'ייבוא דפים מקובץ ייצוא של האתר...', enabled: canImport, click: () => actions.importFile() },
+      { type: 'separator' },
       { id: 'syncSite', label: 'סנכרון עם אתר המכלול (בקרוב)', enabled: false },
       { id: 'syncSettings', label: 'הגדרות סנכרון (בקרוב)', enabled: false }
     ]
@@ -134,6 +144,38 @@ function buildMenuTemplate(state, actions, { platform = process.platform } = {})
   });
 
   return template;
+}
+
+// Logging in to the site, cancelling a login in progress, or logging out
+function accountItem(account, actions) {
+  const status = account || { configured: false, available: false, loggedIn: false, loggingIn: false };
+  if (status.loggedIn) {
+    return { id: 'account', label: `התנתקות מהאתר (${status.username})`, click: () => actions.logout() };
+  }
+  if (status.loggingIn) {
+    return { id: 'account', label: 'ביטול ההתחברות לאתר (ממתין לדפדפן)', click: () => actions.cancelLogin() };
+  }
+  // Logged out by the site (the access expired or was revoked): said here
+  let label = status.problem ? 'התחברות מחדש לאתר המכלול (ההתחברות פגה)...' : 'התחברות לאתר המכלול...';
+  if (!status.configured) {
+    label = 'התחברות לאתר המכלול (היישום טרם נרשם באתר)';
+  } else if (!status.available) {
+    label = 'התחברות לאתר המכלול (לא במצב פיתוח)';
+  }
+  return { id: 'account', label, enabled: Boolean(status.available), click: () => actions.login() };
+}
+
+// The alerts and messages of the account on the site, with the number of
+// unread ones: opens (or closes) their side panel
+function notificationsItem(notifications, actions) {
+  const loggedIn = Boolean(notifications && notifications.loggedIn);
+  const unread = loggedIn ? notifications.unread : 0;
+  return {
+    id: 'notifications',
+    label: unread ? `התראות והודעות מהאתר (${unread} שלא נקראו)` : 'התראות והודעות מהאתר',
+    enabled: loggedIn,
+    click: () => actions.showNotifications()
+  };
 }
 
 // Find a menu item (or submenu) of a template by its id, for tests and updates

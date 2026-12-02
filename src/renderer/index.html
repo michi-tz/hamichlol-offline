@@ -541,6 +541,25 @@
       margin: 0 4px;
     }
 
+    .notifications-btn { position: relative; }
+    .notifications-btn[hidden] { display: none; }
+    .notifications-count {
+      position: absolute;
+      top: 1px;
+      inset-inline-start: 1px;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 8px;
+      background: var(--danger);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 16px;
+      text-align: center;
+    }
+    .notifications-count[hidden] { display: none; }
+
     .icon-btn {
       width: 34px;
       height: 34px;
@@ -711,6 +730,14 @@
       <svg class="bar-status-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5"/><path d="M12 16.5v.01"/></svg>
       <span class="bar-status-text" id="serversIndicatorText"><span class="bar-status-label">השרתים פועלים</span><bdi class="bar-status-detail" dir="auto"></bdi></span>
     </div>
+    <button type="button" class="icon-btn notifications-btn" id="alertsBtn" data-section="alert" hidden>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg>
+      <span class="notifications-count" hidden></span>
+    </button>
+    <button type="button" class="icon-btn notifications-btn" id="messagesBtn" data-section="message" hidden>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13l2.5-7h11L20 13v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"/><path d="M4 13h4.5l1 2h5l1-2H20"/></svg>
+      <span class="notifications-count" hidden></span>
+    </button>
     <button type="button" class="icon-btn" id="wikiExternalBtn" title="פתח בדפדפן חיצוני" aria-label="פתח בדפדפן חיצוני">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
     </button>
@@ -893,6 +920,7 @@
       upgrade: 'שגיאה בשדרוג MediaWiki',
       retrySettings: 'שגיאה בעדכון הגדרות הוויקי',
       settings: 'שגיאה בעדכון הגדרות הוויקי',
+      import: 'שגיאה בייבוא הדפים',
       crash: 'שגיאה'
     };
 
@@ -903,7 +931,8 @@
       stop: 'מכבה שרתים...',
       restart: 'מפעיל מחדש את השרתים...',
       upgrade: 'משדרג את MediaWiki...',
-      retrySettings: 'מעדכן את הגדרות הוויקי...'
+      retrySettings: 'מעדכן את הגדרות הוויקי...',
+      import: 'מייבא דפים...'
     };
 
     // Short forms for the wiki bar; the full text is in its tooltip
@@ -913,7 +942,8 @@
       restart: 'ההפעלה מחדש נכשלה',
       upgrade: 'השדרוג נכשל',
       retrySettings: 'עדכון ההגדרות נכשל',
-      settings: 'עדכון ההגדרות נכשל'
+      settings: 'עדכון ההגדרות נכשל',
+      import: 'הייבוא נכשל'
     };
 
     // The wiki runs, but synchronisation with the site must wait
@@ -924,7 +954,8 @@
     const syncBlockedTitle = blocked =>
       blocked.details ? `${blocked.message}\n\nפרטי השגיאה:\n${blocked.details}` : blocked.message;
 
-    const busyText = busy => BUSY_MESSAGES[busy] || 'עובד...';
+    // What the operation in progress does now (state.progress), when it says
+    const busyText = busy => (state && state.progress) || BUSY_MESSAGES[busy] || 'עובד...';
     const errorText = error => `${ERROR_PREFIXES[error.action] || 'שגיאה'}: ${error.message}`;
 
     // The pill in the wiki bar. While the wiki is shown it covers the status
@@ -951,6 +982,17 @@
         label = 'הסנכרון חסום:';
         detail = SYNC_BLOCKED_DETAILS[syncBlocked.reason] || syncBlocked.message;
         title = syncBlockedTitle(syncBlocked);
+      } else if (state.syncWork && state.syncWork.phase) {
+        // The wiki can be read meanwhile; its lists are still incomplete
+        kind = 'busy';
+        label = 'מעדכן ברקע:';
+        detail = { dependents: 'דפים שמשתמשים בתבניות', recentChanges: 'שינויים אחרונים', refreshLinks: 'קישורים וקטגוריות', siteStats: 'מוני הדפים', searchIndex: 'אינדקס החיפוש' }[state.syncWork.phase] || '';
+        title = `${state.syncWork.label}. אפשר לקרוא בוויקי בינתיים, אבל רשימות הקטגוריות, "דפים המקושרים לכאן" והחיפוש עדיין חלקיים`;
+      } else if (state.syncWork && state.syncWork.pending && state.syncWork.lastError) {
+        kind = 'warning';
+        label = 'העדכון ברקע נכשל:';
+        detail = 'קישורים וחיפוש חלקיים';
+        title = `${state.syncWork.lastError.message}\n\nהעדכון ינוסה שוב בהפעלה הבאה של השרתים, או אחרי ייבוא נוסף.`;
       }
       serversIndicator.className = `bar-status ${kind}`;
       serversIndicator.title = title;
@@ -1091,6 +1133,7 @@
       setLoading(retrySettingsBtn, busy === 'retrySettings');
 
       showServersIndicator();
+      showNotificationsButtons(state.notifications);
 
       if (busy) {
         setStatus(busyText(busy), 'busy');
@@ -1106,6 +1149,40 @@
         setStatus('המערכת מותקנת. אפשר להפעיל את השרתים');
       }
       return state;
+    }
+
+    // The alerts and messages of the user's account on the site, as on the
+    // site: an icon for each kind in the bar, with the number of unread ones.
+    // They open the panel (panel.html), which the main process lays over the
+    // window; the icon of the kind it shows closes it.
+    const SECTION_NAMES = { alert: 'התראות', message: 'הודעות' };
+    const sectionButtons = { alert: document.getElementById('alertsBtn'), message: document.getElementById('messagesBtn') };
+    let panelState = { open: false, tab: 'alert' };
+
+    function showNotificationsButtons(status) {
+      const loggedIn = Boolean(status && status.loggedIn);
+      panelState = (status && status.panel) || { open: false, tab: 'alert' };
+      for (const [section, button] of Object.entries(sectionButtons)) {
+        button.hidden = !loggedIn;
+        const unread = loggedIn && status.unreadBySection ? status.unreadBySection[section] : 0;
+        const count = button.querySelector('.notifications-count');
+        count.hidden = unread === 0;
+        count.textContent = unread > 99 ? '99+' : String(unread);
+        const label = unread ? `${SECTION_NAMES[section]} מאתר המכלול: ${unread} שלא נקראו` : `${SECTION_NAMES[section]} מאתר המכלול`;
+        button.title = status && status.problem ? `${label}\n${status.problem}` : label;
+        button.setAttribute('aria-label', label);
+        button.setAttribute('aria-pressed', String(panelState.open && panelState.tab === section));
+      }
+    }
+
+    for (const [section, button] of Object.entries(sectionButtons)) {
+      button.addEventListener('click', () => {
+        if (panelState.open && panelState.tab === section) {
+          ipcRenderer.invoke('hide-notifications');
+        } else {
+          ipcRenderer.invoke('show-notifications', section);
+        }
+      });
     }
 
     // Ask the main process for the current state and draw it

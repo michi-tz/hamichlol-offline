@@ -23,8 +23,9 @@ const DEFAULT_MYSQL_PORT = 3306;
 const DB_PORT_ENV = 'HAMICHLOL_DB_PORT';
 
 const SERVER_START_TIMEOUT_MS = 60000;
-// How long the list of PHP releases may take; without it, the pinned release is used
-const PHP_RELEASES_TIMEOUT_MS = 15000;
+// How long a list of PHP or MediaWiki releases may take; without it, the
+// pinned release is used
+const RELEASES_TIMEOUT_MS = 15000;
 const MYSQL_SHUTDOWN_TIMEOUT_MS = 15000;
 const MYSQL_CONNECT_TIMEOUT_MS = 5000;
 const PROCESS_KILL_TIMEOUT_MS = 5000;
@@ -116,6 +117,48 @@ let fetchImpl = (url, options) => fetch(url, options);
 
 function setFetch(implementation) {
   fetchImpl = implementation;
+}
+
+// Sent with downloads from Wikimedia's servers (MediaWiki's releases), which
+// refused a request that looked automated (HTTP 429) when it carried the
+// browser's User-Agent: their User-Agent policy asks a program to name itself
+// (a name and a version, and a way to reach its authors). Other servers get
+// the browser's, which they accepted.
+let downloadUserAgent = null;
+const NAMED_DOWNLOAD_HOSTS = /(^|\.)wikimedia\.org$/;
+
+function setUserAgent(value) {
+  downloadUserAgent = value;
+}
+
+function downloadOptions(url, options = {}) {
+  let host = '';
+  try {
+    host = new URL(url).hostname;
+  } catch (error) {
+    // Not a URL: sent as it is
+  }
+  if (!downloadUserAgent || !NAMED_DOWNLOAD_HOSTS.test(host)) {
+    return options;
+  }
+  return { ...options, headers: { ...(options.headers || {}), 'User-Agent': downloadUserAgent } };
+}
+
+// A server that refuses because of too many requests (HTTP 429). Trying its
+// other addresses at once would only make it worse.
+class RateLimitedError extends Error {
+  constructor(url, retryAfter) {
+    const host = (() => {
+      try {
+        return new URL(url).host;
+      } catch (error) {
+        return url;
+      }
+    })();
+    const wait = Number(retryAfter) > 0 ? ` (בעוד ${Math.ceil(Number(retryAfter) / 60)} דקות לפחות)` : '';
+    super(`השרת ${host} מגביל כרגע הורדות מהמחשב הזה (HTTP 429). אפשר לנסות שוב מאוחר יותר${wait}`);
+    this.host = host;
+  }
 }
 
 // Downloaded PHP releases that can be used: complete folders (php.exe and the
@@ -226,11 +269,19 @@ function numericVersion(version) {
   return match ? match[0] : null;
 }
 
-// Whether `version` is older than the MediaWiki this app installs. False when
-// it is unknown: nothing is replaced or upgraded on a guess.
-function isOlderThanPinned(version) {
+// Whether `version` is of an older branch than the MediaWiki this app
+// installs. False when it is unknown: nothing is replaced or upgraded on a guess.
+function isOlderBranch(version) {
   const current = numericVersion(version);
-  return Boolean(current) && systemTools.compareVersions(current, DOWNLOADS.mediawiki.version) < 0;
+  return Boolean(current) && systemTools.compareVersions(current, `${MEDIAWIKI_BRANCH}.0`) < 0;
+}
+
+// The MediaWiki release a download gets, as far as is known without asking
+// the network: the newest of the branch seen on the release list (see
+// latestMediaWikiRelease), else the pinned one
+function mediaWikiDownloadVersion() {
+  const seen = knownMediaWikiRelease();
+  return seen ? seen.version : DOWNLOADS.mediawiki.version;
 }
 
 // Where MediaWiki's files come from: already in the data folder, a copy of an
@@ -243,7 +294,7 @@ function resolveMediaWiki() {
     // moved to a newer MediaWiki) are simply replaced; any release of the
     // pinned branch is fine, as for an installation found on the computer.
     // An installed wiki is kept, and upgraded on request (upgradeMediaWiki).
-    const olderBranch = isOlderThanPinned(version) && !numericVersion(version).startsWith(`${MEDIAWIKI_BRANCH}.`);
+    const olderBranch = isOlderBranch(version);
     if (fs.existsSync(localSettings) || !olderBranch) {
       return { source: 'installed', dir: mediaWikiPath, version };
     }
@@ -261,28 +312,29 @@ function resolveMediaWiki() {
     return {
       source: 'download',
       dir: null,
-      version: DOWNLOADS.mediawiki.version,
+      version: mediaWikiDownloadVersion(),
       problem: `${found.dir} (${found.version}): דורש PHP ${found.minPhp} ומעלה`
     };
   }
   return {
     source: 'download',
     dir: null,
-    version: DOWNLOADS.mediawiki.version,
+    version: mediaWikiDownloadVersion(),
     // Why an installation found on the computer is not used (e.g. another branch)
     problem: found ? `${found.dir} (${found.version || '?'}): ${found.reason}` : null
   };
 }
 
-// The upgrade an installed wiki can get: { from, to }, or null when it is up
-// to date, newer than this app's version (never downgraded) or of unknown version.
+// The upgrade an installed wiki can get: { from, to }, or null when it is of
+// this app's branch (any patch release of it), newer (never downgraded) or of
+// unknown version.
 function availableUpgrade() {
   const { mediaWikiPath, localSettings } = getPaths();
   if (!fs.existsSync(localSettings)) {
     return null;
   }
   const from = readMediaWikiVersion(mediaWikiPath);
-  return isOlderThanPinned(from) ? { from, to: DOWNLOADS.mediawiki.version } : null;
+  return isOlderBranch(from) ? { from, to: mediaWikiDownloadVersion() } : null;
 }
 
 function readMediaWikiVersion(dir) {
@@ -518,9 +570,26 @@ function phpProcessMarker() {
   return getPaths().mediaWikiPath;
 }
 
+// What tells a maintenance script of this app's wiki: the runner it was started with
+function maintenanceProcessMarker() {
+  return path.join(getPaths().mediaWikiPath, 'maintenance', 'run.php');
+}
+
 function writeRunState() {
   const { runStateFile } = getPaths();
   const state = { ...unresolvedRunState };
+  // Maintenance scripts (imports, the background work after them): a crash
+  // can leave them running too, writing to a database that is stopped under
+  // them at the next start
+  const scripts = [...maintenanceChildren]
+    .filter(child => child.pid && child.exitCode === null && child.signalCode === null)
+    .map(child => ({ pid: child.pid, exe: child.spawnfile, marker: maintenanceProcessMarker() }));
+  if (scripts.length > 0 || state.maintenance) {
+    state.maintenance = [...(state.maintenance || []), ...scripts];
+    if (state.maintenance.length === 0) {
+      delete state.maintenance;
+    }
+  }
   if (mysqlProcess) {
     state.mysql = { pid: mysqlProcess.pid, port: mysqlPort, exe: mysqlProcess.spawnfile, marker: dbProcessMarker() };
   }
@@ -680,6 +749,14 @@ async function stopLeftover(label, entry, gracefulStop) {
 async function cleanupStaleProcesses() {
   const state = readRunState();
   const unresolved = {};
+
+  // Maintenance scripts first, while their database still runs
+  const ownScripts = new Set([...maintenanceChildren].map(child => child.pid));
+  for (const script of Array.isArray(state.maintenance) ? state.maintenance : []) {
+    if (!ownScripts.has(script.pid) && !(await stopLeftover('maintenance script', script))) {
+      unresolved.maintenance = [...(unresolved.maintenance || []), script];
+    }
+  }
 
   const stalePhp = state.php;
   if (stalePhp && !(phpProcess && phpProcess.pid === stalePhp.pid) &&
@@ -959,7 +1036,7 @@ function getStatus() {
     versions: {
       php: DOWNLOADS.php.version,
       mariadb: DOWNLOADS.mariadb.version,
-      mediawiki: DOWNLOADS.mediawiki.version
+      mediawiki: mediaWikiDownloadVersion()
     }
   };
 }
@@ -973,7 +1050,10 @@ function getStatus() {
 // Windows, a scanner can keep a freshly written archive with thousands of
 // entries (MediaWiki) locked for minutes, without reporting anything.
 async function downloadFile(url) {
-  const response = await fetchImpl(url, { redirect: 'follow' });
+  const response = await fetchImpl(url, downloadOptions(url, { redirect: 'follow' }));
+  if (response.status === 429) {
+    throw new RateLimitedError(url, response.headers && response.headers.get('retry-after'));
+  }
   if (!response.ok || !response.body) {
     throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
   }
@@ -982,12 +1062,26 @@ async function downloadFile(url) {
 
 async function downloadFirstAvailable(urls) {
   let lastError = null;
+  const limited = new Set();
   for (const url of urls) {
+    let host;
+    try {
+      host = new URL(url).host;
+    } catch (error) {
+      host = url;
+    }
+    // Not again from a server that just asked to be left alone
+    if (limited.has(host)) {
+      continue;
+    }
     try {
       console.log(`Downloading ${url}`);
       return await downloadFile(url);
     } catch (error) {
       console.error(`Download failed from ${url}: ${error.message}`);
+      if (error instanceof RateLimitedError) {
+        limited.add(error.host);
+      }
       lastError = error;
     }
   }
@@ -1077,11 +1171,8 @@ async function downloadAndExtract(urls, targetDir, { stripRootFolder = false, pr
 // publishes: { version, url, sha256 }. Throws when the list cannot be read or
 // does not look as expected; everything taken from it is checked, since it
 // decides what is downloaded and the name of the folder it goes to.
-async function readPhpReleases() {
-  const { releases, build } = DOWNLOADS.php;
-  if (!releases) {
-    throw new Error('no release list');
-  }
+// The text at `url`, or a rejection after RELEASES_TIMEOUT_MS
+async function fetchReleaseList(url) {
   // Raced as well as aborted: not every fetch implementation honours the signal
   const controller = new AbortController();
   let timer;
@@ -1089,18 +1180,28 @@ async function readPhpReleases() {
     timer = setTimeout(() => {
       controller.abort();
       reject(new Error('timed out'));
-    }, PHP_RELEASES_TIMEOUT_MS);
+    }, RELEASES_TIMEOUT_MS);
   });
-  let list;
   try {
-    const response = await Promise.race([fetchImpl(releases, { redirect: 'follow', signal: controller.signal }), timeout]);
+    const response = await Promise.race([fetchImpl(url, downloadOptions(url, { redirect: 'follow', signal: controller.signal })), timeout]);
+    if (response.status === 429) {
+      throw new RateLimitedError(url, response.headers && response.headers.get('retry-after'));
+    }
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
-    list = JSON.parse(await Promise.race([response.text(), timeout]));
+    return await Promise.race([response.text(), timeout]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function readPhpReleases() {
+  const { releases, build } = DOWNLOADS.php;
+  if (!releases) {
+    throw new Error('no release list');
+  }
+  const list = JSON.parse(await fetchReleaseList(releases));
   const entry = list && list[PHP_BRANCH];
   const version = entry && entry.version;
   const zip = entry && entry[build] && entry[build].zip;
@@ -1115,14 +1216,111 @@ async function readPhpReleases() {
 
 // readPhpReleases(), or null (logged) when the list cannot be used or offers
 // nothing newer than the pinned release
+// A server that limits the requests (429) is an error, not a list that cannot
+// be read: the pinned release is on the same server, and is not asked for at once
 async function latestPhpRelease() {
   try {
     const latest = await readPhpReleases();
     return systemTools.compareVersions(latest.version, DOWNLOADS.php.version) >= 0 ? latest : null;
   } catch (error) {
     console.error(`Could not read the list of PHP releases: ${error.message}`);
+    if (error instanceof RateLimitedError) {
+      throw error;
+    }
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// The newest MediaWiki release of the branch (see versions.js)
+//
+// Read from the directory listing of releases.wikimedia.org: the newest
+// mediawiki-<branch>.<n>.zip (not the -core or .patch files, nor a release
+// candidate), never older than the pinned release. The version last seen is
+// kept in mediawiki-release.json, so the status (which is synchronous) can
+// name what a download will get.
+// ---------------------------------------------------------------------------
+
+const MEDIAWIKI_RELEASE_FILE = 'mediawiki-release.json';
+
+// The newest release of the branch in a directory listing, or null
+function newestMediaWikiInListing(html) {
+  const pattern = new RegExp(`href="mediawiki-(${MEDIAWIKI_BRANCH.replace('.', '\\.')}\\.\\d{1,3})\\.zip"`, 'g');
+  let newest = null;
+  for (const [, version] of html.matchAll(pattern)) {
+    if (!newest || systemTools.compareVersions(version, newest) > 0) {
+      newest = version;
+    }
+  }
+  return newest;
+}
+
+// The release last seen on the list ({ version, url }), if it is of this
+// branch and not older than the pinned one; else null
+function knownMediaWikiRelease() {
+  if (!DOWNLOADS.mediawiki.releases) {
+    return null;
+  }
+  let seen;
+  try {
+    seen = JSON.parse(fs.readFileSync(path.join(dataPath, MEDIAWIKI_RELEASE_FILE), 'utf8'));
+  } catch (error) {
+    return null;
+  }
+  const version = seen && seen.version;
+  if (typeof version !== 'string' || !version.startsWith(`${MEDIAWIKI_BRANCH}.`) || !numericVersion(version) ||
+      systemTools.compareVersions(version, DOWNLOADS.mediawiki.version) < 0) {
+    return null;
+  }
+  return { version, url: mediaWikiZipUrl(version) };
+}
+
+function mediaWikiZipUrl(version) {
+  return new URL(`mediawiki-${version}.zip`, DOWNLOADS.mediawiki.releases).href;
+}
+
+// Ask the release list for the newest release of the branch: { version, url },
+// or null (logged) when the list cannot be read or offers nothing newer than
+// the pinned release. What it finds is kept for the status.
+// `rateLimitedThrows`: a server that limits the requests (429) is an error,
+// not a list that cannot be read (for a download, which would ask it next)
+async function latestMediaWikiRelease({ rateLimitedThrows = false } = {}) {
+  const { releases } = DOWNLOADS.mediawiki;
+  // Dev mode downloads nothing real
+  if (!releases || isDevMode()) {
+    return null;
+  }
+  let newest;
+  try {
+    newest = newestMediaWikiInListing(await fetchReleaseList(releases));
+  } catch (error) {
+    console.error(`Could not read the list of MediaWiki releases: ${error.message}`);
+    if (error instanceof RateLimitedError && rateLimitedThrows) {
+      // The releases are on the same server: not asked for them at once
+      throw error;
+    }
+    return null;
+  }
+  if (!newest || systemTools.compareVersions(newest, DOWNLOADS.mediawiki.version) < 0) {
+    return null;
+  }
+  try {
+    fs.mkdirSync(dataPath, { recursive: true });
+    fs.writeFileSync(path.join(dataPath, MEDIAWIKI_RELEASE_FILE), JSON.stringify({ version: newest, checkedAt: new Date().toISOString() }));
+  } catch (error) {
+    console.error(`Could not keep the newest MediaWiki release: ${error.message}`);
+  }
+  return { version: newest, url: mediaWikiZipUrl(newest) };
+}
+
+// Where to download MediaWiki from: the newest release of the branch first,
+// the pinned one if that fails. { version, urls }
+async function mediaWikiDownload() {
+  const latest = await latestMediaWikiRelease({ rateLimitedThrows: true });
+  if (!latest || latest.version === DOWNLOADS.mediawiki.version) {
+    return { version: DOWNLOADS.mediawiki.version, urls: DOWNLOADS.mediawiki.urls };
+  }
+  return { version: latest.version, urls: [latest.url, ...DOWNLOADS.mediawiki.urls] };
 }
 
 function preparePhp(root, finalDir) {
@@ -1155,6 +1353,9 @@ async function downloadPhp() {
       }
       return getPaths().phpVersion;
     } catch (error) {
+      if (error instanceof RateLimitedError) {
+        throw error;
+      }
       console.error(`PHP ${latest.version} could not be downloaded (${error.message}); downloading PHP ${DOWNLOADS.php.version}`);
     }
   }
@@ -1538,8 +1739,9 @@ async function downloadServers() {
       console.log(`Copying installed MediaWiki ${mediawiki.version} from ${mediawiki.dir}`);
       await copyMediaWiki(mediawiki.dir, mediaWikiPath);
     } else {
-      console.log(`Downloading MediaWiki ${DOWNLOADS.mediawiki.version}...`);
-      await downloadAndExtract(DOWNLOADS.mediawiki.urls, mediaWikiPath, { stripRootFolder: true });
+      const download = await mediaWikiDownload();
+      console.log(`Downloading MediaWiki ${download.version}...`);
+      await downloadAndExtract(download.urls, mediaWikiPath, { stripRootFolder: true });
     }
   }
 
@@ -1867,6 +2069,23 @@ async function stopMysql() {
 
 // Stop all servers
 async function stopServers() {
+  // Maintenance scripts first, while their database still runs: those the
+  // hooks stop, then any other (an import in progress)
+  for (const hook of [...beforeStopHooks]) {
+    try {
+      await hook();
+    } catch (error) {
+      console.error(`Failed to stop a maintenance script: ${error.message}`);
+    }
+  }
+  for (const child of [...maintenanceChildren]) {
+    try {
+      await terminate(child);
+    } catch (error) {
+      console.error(`Failed to stop a maintenance script: ${error.message}`);
+    }
+  }
+
   if (devServer) {
     const server = devServer;
     devServer = null;
@@ -1897,8 +2116,124 @@ async function stopServers() {
     if (wasRunning) {
       writeRunState();
     }
+    for (const hook of [...afterStopHooks]) {
+      try {
+        hook();
+      } catch (error) {
+        console.error(`An after-stop hook failed: ${error.message}`);
+      }
+    }
   }
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Maintenance scripts for synchronisation with the site
+//
+// The sync features run MediaWiki's maintenance scripts (importDump,
+// refreshLinks, ...) on the wiki while its servers run. Some run for hours in
+// the background. stopServers() stops every one of them before it stops the
+// servers (and calls the beforeStop hooks before that, so the background work
+// knows it was stopped and does not start again), so none is left writing to
+// a database that is going away.
+// ---------------------------------------------------------------------------
+
+// The maintenance scripts running now
+const maintenanceChildren = new Set();
+
+// Kept from the output of a maintenance script, for its error message: the end
+// of the output tells why it failed
+const MAINTENANCE_OUTPUT_TAIL = 64 * 1024;
+
+// Functions stopServers() awaits before it stops anything, and calls once it
+// has stopped them (whether it succeeded or not)
+const beforeStopHooks = new Set();
+const afterStopHooks = new Set();
+
+function beforeStop(hook) {
+  beforeStopHooks.add(hook);
+  return () => beforeStopHooks.delete(hook);
+}
+
+function afterStop(hook) {
+  afterStopHooks.add(hook);
+  return () => afterStopHooks.delete(hook);
+}
+
+// The last lines of a script's output, without the backtrace of an exception,
+// which would push out the message itself
+function outputTail(output, lines = 6) {
+  return output.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+    .filter(line => !/^(#\d+ |Backtrace:$)/.test(line)).slice(-lines).join('\n');
+}
+
+// Start the maintenance script `script` (a name run.php knows, e.g.
+// 'importDump') with `args` on the wiki. The database server must run.
+// Returns { child, done }: `done` resolves with the script's output, or
+// rejects with a message that names `label` (Hebrew) and ends with the end of
+// its output. `onOutput` receives each piece of output as it comes; `input`, a
+// readable stream, is piped to the script's standard input.
+function startMaintenance(script, args, { label = script, onOutput, input } = {}) {
+  if (!mysqlProcess && !isDevMode()) {
+    throw new Error('שרת מסד הנתונים אינו פועל');
+  }
+  const { mediaWikiPath } = getPaths();
+  const php = requirePhp();
+  const runner = path.join(mediaWikiPath, 'maintenance', 'run.php');
+  const child = spawn(php.exe, phpArgs(php, [runner, script, ...args]), {
+    cwd: mediaWikiPath,
+    windowsHide: true,
+    // LocalSettings.php takes the database port from here
+    env: { ...process.env, [DB_PORT_ENV]: String(mysqlPort) },
+    stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe']
+  });
+  if (input) {
+    input.on('error', error => {
+      console.error(`Could not read the input of ${script}: ${error.message}`);
+      child.kill();
+    });
+    // The script may stop reading (it failed, or was stopped)
+    child.stdin.on('error', () => {});
+    child.once('close', () => input.destroy());
+    input.pipe(child.stdin);
+  }
+  maintenanceChildren.add(child);
+  writeRunState();
+  child.once('close', () => {
+    maintenanceChildren.delete(child);
+    writeRunState();
+  });
+  let output = '';
+  const collect = chunk => {
+    const text = chunk.toString();
+    output = (output + text).slice(-MAINTENANCE_OUTPUT_TAIL);
+    if (onOutput) {
+      onOutput(text);
+    }
+  };
+  child.stdout.on('data', collect);
+  child.stderr.on('data', collect);
+  const done = new Promise((resolve, reject) => {
+    child.once('error', error => {
+      reject(new Error(`${label} נכשל.\n${error.code === 'ENOENT' ? 'PHP לא נמצא' : error.message}`));
+    });
+    child.once('close', (code, signal) => {
+      if (code === 0) {
+        resolve(output);
+        return;
+      }
+      const error = new Error(`${label} נכשל.\n${outputTail(output) || (signal ? `נעצר (${signal})` : `קוד יציאה ${code}`)}`);
+      error.signal = signal;
+      error.output = output;
+      reject(error);
+    });
+  });
+  return { child, done };
+}
+
+// Run a maintenance script to its end (see startMaintenance)
+function runMaintenance(script, args, options) {
+  return startMaintenance(script, args, options).done;
 }
 
 // ---------------------------------------------------------------------------
@@ -2493,12 +2828,11 @@ async function restoreAfterFailedUpdate(journal, error, enter) {
   }
 }
 
-// Upgrade the installed wiki to the MediaWiki version of versions.js.
-// The servers must be stopped. Throws a Hebrew message when the upgrade is
-// refused or fails; the wiki is then left as it was.
+// Upgrade the installed wiki of an older branch to the newest release of the
+// branch of versions.js. The servers must be stopped. Throws a Hebrew message
+// when the upgrade is refused or fails; the wiki is then left as it was.
 async function upgradeMediaWiki() {
   const paths = getPaths();
-  const to = DOWNLOADS.mediawiki.version;
   if (!fs.existsSync(paths.localSettings)) {
     throw new Error('MediaWiki עדיין לא הותקן');
   }
@@ -2510,6 +2844,21 @@ async function upgradeMediaWiki() {
   // The tree that is carried over must hold the settings the database matches
   await recoverInterruptedSettingsUpdate();
   const from = readMediaWikiVersion(paths.mediaWikiPath);
+  // A wiki of this branch keeps its patch release (see versions.js); refused
+  // before anything is asked of the network or written to the journal
+  if (numericVersion(from) && numericVersion(from).startsWith(`${MEDIAWIKI_BRANCH}.`)) {
+    // Up to date, or newer than any release known: said as such
+    const newest = mediaWikiDownloadVersion();
+    if (systemTools.compareVersions(numericVersion(from), newest) >= 0) {
+      checkUpgradeVersions(from, newest);
+    }
+    throw new Error(`MediaWiki ${from} כבר מהענף ${MEDIAWIKI_BRANCH}, ורק מעבר לענף חדש משדרג ויקי מותקן`);
+  }
+  // Asked only when there is an upgrade to make
+  const download = numericVersion(from) && isOlderBranch(from) && !isDevMode()
+    ? await mediaWikiDownload()
+    : { version: mediaWikiDownloadVersion(), urls: DOWNLOADS.mediawiki.urls };
+  let to = download.version;
   checkUpgradeVersions(from, to);
 
   if (isDevMode()) {
@@ -2536,8 +2885,10 @@ async function upgradeMediaWiki() {
     try {
       await enter('prepare');
       console.log(`Upgrading MediaWiki ${from} to ${to}: downloading...`);
-      await downloadAndExtract(DOWNLOADS.mediawiki.urls, paths.mediaWikiNew, { stripRootFolder: true });
+      await downloadAndExtract(download.urls, paths.mediaWikiNew, { stripRootFolder: true });
       checkNewMediaWiki(paths.mediaWikiNew, from, php, localSettingsSource);
+      // The pinned release, when the newest one could not be downloaded
+      to = readMediaWikiVersion(paths.mediaWikiNew);
       await carryOverWikiFiles(paths.mediaWikiPath, paths.mediaWikiNew);
       // The app's settings as they are for the new release; update.php then
       // also creates what the extensions enabled there need
@@ -2584,6 +2935,7 @@ async function upgradeMediaWiki() {
 module.exports = {
   setDataPath,
   setFetch,
+  setUserAgent,
   dbServerArgs,
   bufferPoolSizeMb,
   getPaths,
@@ -2600,12 +2952,18 @@ module.exports = {
   downloadServers,
   installMediaWiki,
   upgradeMediaWiki,
+  checkMediaWikiRelease: latestMediaWikiRelease,
   recoverInterruptedUpgrade,
   recoverInterruptedSettingsUpdate,
   retrySettingsUpdate,
   startServers,
   stopServers,
   updatePhp,
+  startMaintenance,
+  runMaintenance,
+  beforeStop,
+  afterStop,
+  terminate,
   // Building blocks, exported for the tests only
   _internal: {
     configurePhpIni,
@@ -2617,6 +2975,9 @@ module.exports = {
     downloadPhp,
     readPhpReleases,
     latestPhpRelease,
+    newestMediaWikiInListing,
+    latestMediaWikiRelease,
+    setUserAgent,
     recoverFromFailedPhp,
     setPhpCheck,
     removeOlderPhp,

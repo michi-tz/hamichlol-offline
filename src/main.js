@@ -1,9 +1,16 @@
-const { app, BrowserWindow, Menu, ipcMain, net, shell, dialog } = require('electron');
+const electron = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, net, shell, dialog } = electron;
 const fs = require('fs');
 const path = require('path');
 const serverManager = require('./server-manager');
 const { APP_NAME, buildMenuTemplate } = require('./menu');
-const { WikiView } = require('./wiki-view');
+const { WikiView, WIKI_BAR_HEIGHT } = require('./wiki-view');
+const { NotificationsPanel, isRightToLeft } = require('./notifications-panel');
+const syncPackages = require('./sync/packages');
+const syncBackground = require('./sync/background');
+const siteApi = require('./sync/remote-api');
+const account = require('./sync/account');
+const notifications = require('./sync/notifications');
 
 // Starting and stopping are looked up on the module at each call rather than
 // bound here, so tests can make them fail (e.g. a stop that leaves the servers
@@ -20,10 +27,21 @@ let isQuitting = false;
 
 // What the app is doing now, shared by the page, the menu and the wiki view.
 // `busy` is the operation in progress (only one at a time); `error` is the
-// failure of the last one: { action, message }.
-const appState = { busy: null, error: null };
+// failure of the last one: { action, message }. `progress` is what the
+// operation in progress is doing now, for those that say (the import).
+const appState = { busy: null, error: null, progress: null };
+// The side panel of the notifications: { open, tab } (tab: 'alert' or 'message')
+const panel = { open: false, tab: 'alert' };
 // Whether the servers were running at the last update, to notice a crash
 let serversWereRunning = false;
+
+// The panel of alerts and messages, laid over the window (and the wiki).
+// The window is mirrored when Chromium's interface language is written right
+// to left (it runs in Hebrew: see the 'lang' switch below).
+const notificationsPanel = new NotificationsPanel({
+  mirrored: () => isRightToLeft(app.isReady() ? app.getLocale() : 'he'),
+  top: () => (wikiView.isShown() ? WIKI_BAR_HEIGHT : 0)
+});
 
 const wikiView = new WikiView({
   onChange: () => {
@@ -48,6 +66,51 @@ setDataPath(process.env.HAMICHLOL_DATA_DIR || path.join(app.getPath('userData'),
 // proxy and the certificates configured on the computer, which matters behind
 // content filters and corporate proxies.
 setFetch((url, options) => net.fetch(url, options));
+// Named in downloads from Wikimedia's servers, with a way to reach the
+// project, as their User-Agent policy asks (see server-manager). The owner
+// chose the public repository as the contact (December 2026).
+const PROJECT_URL = 'https://github.com/michi-tz/hamichlol-offline';
+serverManager.setUserAgent(`HamichlolOffline/${app.getVersion()} (${PROJECT_URL})`);
+siteApi.setFetch((url, options) => net.fetch(url, options));
+siteApi.setUserAgent(`HamichlolOffline/${app.getVersion()} (desktop app)`);
+
+// The account on the site. In dev mode the app reaches no site, unless it is
+// pointed at a test site (HAMICHLOL_SITE_URL).
+account.configure({
+  dataPath: () => getPaths().dataPath,
+  safeStorage: electron.safeStorage || null,
+  openExternal: url => shell.openExternal(url),
+  canReachSite: () => !isDevMode() || Boolean(process.env.HAMICHLOL_SITE_URL)
+});
+
+// The notifications of the account, announced by the system
+notifications.configure({
+  dataPath: () => getPaths().dataPath,
+  notify: ({ title, body }) => {
+    const { Notification } = electron;
+    if (!Notification || !Notification.isSupported()) {
+      return;
+    }
+    // Kept, so its click handler is not collected while it is shown
+    lastToast = new Notification({ title, body });
+    lastToast.on('click', () => {
+      // On macOS the app goes on (and checks) after its last window closed:
+      // a window is opened again for the panel
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        createWindow();
+      } else {
+        if (mainWindow.isMinimized()) {
+          mainWindow.restore();
+        }
+        mainWindow.focus();
+      }
+      openNotifications();
+    });
+    lastToast.show();
+  }
+});
+let lastToast = null;
+
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -73,6 +136,10 @@ function createWindow() {
   window.on('closed', () => {
     if (wikiView.window === window) {
       wikiView.hide();
+    }
+    if (notificationsPanel.window === window) {
+      notificationsPanel.hide();
+      panel.open = false;
     }
     if (mainWindow === window) {
       mainWindow = null;
@@ -108,8 +175,22 @@ function setupApp() {
     }
     // Stop servers left running by a previous run that crashed or was killed
     cleanupStaleProcesses().catch(error => console.error('Failed to clean up leftover servers:', error));
+    // Windows shows notifications only of an app with an id: the installed
+    // app's (the installer sets the same), or the Electron program's when it
+    // runs from the sources (npm start), as Electron's documentation advises
+    if (process.platform === 'win32' && app.setAppUserModelId) {
+      app.setAppUserModelId(app.isPackaged ? 'com.hamichlol.offline' : process.execPath);
+    }
     createWindow();
     syncState();
+    followAccount();
+    // Which MediaWiki release a download or an upgrade would get, for the
+    // setup screen, when one is to come; without a connection the pinned one
+    // is named, and nothing waits for it
+    const startStatus = getStatus();
+    if (startStatus.tools.mediawiki.source === 'download' || startStatus.upgrade) {
+      serverManager.checkMediaWikiRelease().then(() => syncState(), error => console.error('MediaWiki release check failed:', error.message));
+    }
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
@@ -146,6 +227,8 @@ function setupApp() {
     }
     event.preventDefault();
     isQuitting = true;
+    account.cancelLogin();
+    notifications.stop();
     try {
       await serverManager.stopServers();
     } catch (error) {
@@ -156,6 +239,22 @@ function setupApp() {
 
   // A server that stops on its own (crash, killed from outside)
   serverManager.events.on('change', () => syncState());
+  // The work an import leaves for the background starts, moves on or ends
+  syncBackground.events.on('change', () => syncState());
+  // Logged in or out, or a login starts or ends; notifications are checked
+  // while the user is logged in
+  account.events.on('change', () => {
+    followAccount();
+    // Nothing to show once logged out
+    if (!account.getStatus().loggedIn) {
+      closeNotifications();
+    }
+    syncState();
+  });
+  notifications.events.on('change', () => {
+    syncState();
+    sendNotifications();
+  });
 }
 
 function sendToPage(channel, message) {
@@ -167,7 +266,19 @@ function sendToPage(channel, message) {
 
 // Everything the page needs to draw itself
 function currentState() {
-  return { ...getStatus(), busy: appState.busy, error: appState.error, wikiShown: wikiView.isShown() };
+  return {
+    ...getStatus(),
+    busy: appState.busy,
+    error: appState.error,
+    progress: appState.progress,
+    wikiShown: wikiView.isShown(),
+    // The background work of imports: { phase, label, pending, lastError }
+    syncWork: syncBackground.getStatus(),
+    // The account on the site (see account.getStatus)
+    account: account.getStatus(),
+    // Its notifications, without the list (see notifications.getStatus)
+    notifications: notificationSummary()
+  };
 }
 
 // Bring the wiki view, the menu and the page in line with the servers' state.
@@ -180,10 +291,20 @@ function syncState() {
   }
   serversWereRunning = status.running;
 
+  // Work an import left (it goes on after a restart of the app); the
+  // operations stop it themselves when they need to
+  if (status.running && !appState.busy) {
+    syncBackground.start();
+  }
+
   if (status.running && mainWindow && !mainWindow.isDestroyed()) {
     wikiView.show(mainWindow, status.phpPort);
   } else {
     wikiView.hide();
+  }
+  // Kept above the wiki, and below the bar while the wiki is shown
+  if (panel.open && notificationsPanel.isShown() && mainWindow && !mainWindow.isDestroyed()) {
+    notificationsPanel.show(mainWindow);
   }
   updateWindowTitle();
   updateMenu(status);
@@ -242,6 +363,7 @@ async function runOperation(action, task, errorLabel) {
     return { success: false, error: error.message };
   } finally {
     appState.busy = null;
+    appState.progress = null;
     // Servers started or stopped by the operation itself are no surprise
     serversWereRunning = getStatus().running;
     syncState();
@@ -305,8 +427,141 @@ const operations = {
       await serverManager.stopServers();
     }
     return startServers();
-  }, 'Failed to update the wiki settings')
+  }, 'Failed to update the wiki settings'),
+
+  // Import pages from an export of the site (Special:Export) into the wiki
+  importFile: file => runOperation('import', async () => {
+    const result = await syncPackages.importExportFile(file, {
+      onProgress: text => {
+        appState.progress = text;
+        syncState();
+      }
+    });
+    return { imported: result };
+  }, 'Failed to import pages')
 };
+
+// Check the notifications while the user is logged in
+function followAccount() {
+  if (account.getStatus().loggedIn) {
+    notifications.start();
+  } else {
+    notifications.stop();
+  }
+}
+
+// The counts for the menu and the bar; the lists go to the panel alone
+// (sendNotifications), not with every state update
+function notificationSummary() {
+  const { loggedIn, unread, unreadBySection, lastCheck, checking, problem } = notifications.getStatus();
+  return { loggedIn, unread, unreadBySection, lastCheck, checking, problem, panel: { ...panel } };
+}
+
+function panelState() {
+  return { tab: panel.tab, list: notifications.getStatus() };
+}
+
+function sendNotifications() {
+  const contents = notificationsPanel.webContents;
+  if (panel.open && contents && !contents.isDestroyed()) {
+    contents.send('panel-state', panelState());
+  }
+}
+
+// Open the panel over the main window at `tab` (by default the kind with
+// unread notifications, alerts first), or close it. The keyboard goes to the
+// panel, and back to the wiki when it closes.
+function openNotifications(tab = null) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  const { unreadBySection } = notifications.getStatus();
+  panel.tab = tab || (unreadBySection.alert === 0 && unreadBySection.message > 0 ? 'message' : panel.open ? panel.tab : 'alert');
+  panel.open = true;
+  notificationsPanel.show(mainWindow);
+  notificationsPanel.focus();
+  syncState();
+  sendNotifications();
+}
+
+function closeNotifications() {
+  if (!panel.open) {
+    return;
+  }
+  panel.open = false;
+  notificationsPanel.hide();
+  // The keyboard back to what the panel lay over
+  if (wikiView.isShown()) {
+    wikiView.focus();
+  } else if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.focus();
+  }
+  syncState();
+}
+
+// Log in to the site in the user's browser, and say how it went
+async function loginToSite() {
+  try {
+    const { username } = await account.login();
+    const kept = account.getStatus().persistent
+      ? ''
+      : '\nמערכת ההפעלה אינה מאפשרת לשמור את פרטי ההתחברות מוצפנים, ולכן יהיה צורך להתחבר שוב בהפעלה הבאה של האפליקציה.';
+    await showMessage({ type: 'info', title: 'מחובר לאתר', message: `מחובר לאתר המכלול בתור ${username}`, detail: kept.trim() || undefined, buttons: ['סגור'] });
+    return { success: true, username };
+  } catch (error) {
+    if (!error.cancelled && !isQuitting) {
+      console.error('Login to the site failed:', error.message);
+      await showMessage({ type: 'error', title: 'ההתחברות נכשלה', message: 'ההתחברות לאתר נכשלה', detail: error.message, buttons: ['סגור'] });
+    }
+    return { success: false, error: error.message, cancelled: Boolean(error.cancelled) };
+  }
+}
+
+function showMessage(options) {
+  const shown = mainWindow && !mainWindow.isDestroyed()
+    ? dialog.showMessageBox(mainWindow, options)
+    : dialog.showMessageBox(options);
+  return Promise.resolve(shown).catch(error => console.error('Failed to show a message box:', error));
+}
+
+// Ask for the file, import it, and say how it went. The failure is also shown
+// in the status line, like any operation's.
+async function chooseAndImportFile() {
+  const options = {
+    title: 'ייבוא דפים מקובץ ייצוא של אתר המכלול',
+    buttonLabel: 'ייבוא',
+    properties: ['openFile'],
+    filters: [
+      { name: 'ייצוא XML של מדיה־ויקי', extensions: ['xml', 'gz'] },
+      { name: 'כל הקבצים', extensions: ['*'] }
+    ]
+  };
+  const { canceled, filePaths } = mainWindow && !mainWindow.isDestroyed()
+    ? await dialog.showOpenDialog(mainWindow, options)
+    : await dialog.showOpenDialog(options);
+  if (canceled || !filePaths || filePaths.length === 0) {
+    return { success: false, canceled: true };
+  }
+  const result = await operations.importFile(filePaths[0]);
+  // Closing the app stops an import in progress; no message about it then
+  if (isQuitting) {
+    return result;
+  }
+  if (result.success) {
+    const { pages, added, updated } = result.imported;
+    await showMessage({
+      type: 'info',
+      title: 'הייבוא הסתיים',
+      message: `יובאו ${pages.toLocaleString('he-IL')} דפים`,
+      detail: `${added.toLocaleString('he-IL')} מהם חדשים בוויקי המקומי, ו-${updated.toLocaleString('he-IL')} עודכנו לגרסה חדשה יותר.\n` +
+        'אפשר לקרוא אותם כבר עכשיו. הקטגוריות, "דפים המקושרים לכאן" והחיפוש מתעדכנים ברקע, ועד שהעדכון יסתיים הם חלקיים.',
+      buttons: ['סגור']
+    });
+  } else if (!result.canceled) {
+    await showMessage({ type: 'error', title: 'הייבוא נכשל', message: 'הייבוא נכשל', detail: result.error, buttons: ['סגור'] });
+  }
+  return result;
+}
 
 const menuActions = {
   start: () => operations.start(),
@@ -314,6 +569,11 @@ const menuActions = {
   restart: () => operations.restart(),
   upgrade: () => operations.upgrade(),
   retrySettings: () => operations.retrySettings(),
+  importFile: () => chooseAndImportFile(),
+  login: () => loginToSite(),
+  cancelLogin: () => account.cancelLogin(),
+  logout: () => account.logout(),
+  showNotifications: () => (panel.open ? closeNotifications() : openNotifications()),
   quit: () => app.quit(),
   wikiHome: () => wikiView.goHome(),
   wikiBack: () => wikiView.goBack(),
@@ -360,7 +620,10 @@ function updateMenu(status = getStatus()) {
       busy: appState.busy,
       wikiShown: wikiView.isShown(),
       upgrade: status.upgrade,
-      syncBlocked: status.syncBlocked
+      syncBlocked: status.syncBlocked,
+      devMode: status.devMode,
+      account: account.getStatus(),
+      notifications: notificationSummary()
     },
     menuActions
   );
@@ -377,6 +640,25 @@ if (app.requestSingleInstanceLock()) {
 
 // IPC handlers for communication with renderer process
 ipcMain.handle('get-status', () => currentState());
+
+// The side panel of the notifications, and the icons of the wiki bar
+ipcMain.handle('show-notifications', (event, tab) => openNotifications(tab === 'message' ? 'message' : 'alert'));
+ipcMain.handle('hide-notifications', () => closeNotifications());
+ipcMain.handle('notifications-state', () => notifications.getStatus());
+ipcMain.handle('panel-state', () => panelState());
+ipcMain.handle('notifications-check', () => notifications.checkNow().then(() => notifications.getStatus()));
+ipcMain.handle('notifications-mark-all-read', (event, section) => notifications.markAllRead(section === 'message' || section === 'alert' ? section : null));
+// Open a notification in the system browser (only pages of the site; see
+// notifications.toItem) and mark it read
+ipcMain.handle('notifications-open', async (event, id) => {
+  const item = notifications.find(id);
+  if (!item) {
+    return false;
+  }
+  notifications.markRead([item.id]);
+  await shell.openExternal(item.url);
+  return true;
+});
 
 ipcMain.handle('download-servers', () => operations.download());
 

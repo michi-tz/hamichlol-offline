@@ -14,6 +14,7 @@
 
 const { describe, it, before, after } = require('mocha');
 const { expect } = require('chai');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
@@ -45,6 +46,10 @@ const FIXTURE = {
     ''
   ].join('\n')]
 };
+
+// The SHA-1 of a revision's text, as exports carry it (in base 36). importDump
+// compares it to tell a revision it already has.
+const sha1Base36 = text => BigInt(`0x${crypto.createHash('sha1').update(text).digest('hex')}`).toString(36).padStart(31, '0');
 
 const CONFIG = {
   dbName: 'hamichlol_test',
@@ -248,6 +253,148 @@ describe('Real installed software', function() {
     });
 
     expect((await login.json()).clientlogin).to.include({ status: 'PASS', username: CONFIG.adminUser });
+  });
+
+  it('should import an export of the site, and fill its links and search index in the background', async function() {
+    const syncPackages = require('../../src/sync/packages');
+    const syncBackground = require('../../src/sync/background');
+    const syncState = require('../../src/sync/state');
+    const version = getStatus().tools.mediawiki.version;
+    const escape = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const page = (title, ns, id, revId, text) => `  <page>
+    <title>${escape(title)}</title>
+    <ns>${ns}</ns>
+    <id>${id}</id>
+    <revision>
+      <id>${revId}</id>
+      <timestamp>2026-11-20T10:00:00Z</timestamp>
+      <contributor><username>עורך באתר</username><id>77</id></contributor>
+      <comment>יובא לבדיקה</comment>
+      <model>wikitext</model>
+      <format>text/x-wiki</format>
+      <text xml:space="preserve">${escape(text)}</text>
+      <sha1>${sha1Base36(text)}</sha1>
+    </revision>
+  </page>
+`;
+    const xml = `<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0.11" xml:lang="he">
+  <siteinfo>
+    <sitename>המכלול</sitename>
+    <dbname>hamichlol_main-mw_</dbname>
+    <base>https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99</base>
+    <generator>MediaWiki ${version}</generator>
+    <case>first-letter</case>
+  </siteinfo>
+${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיובאת {{{1}}}')}${page('ערך מיובא', 0, 5002, 90002, 'צפרדעון {{בדיקת ייבוא|פרמטר}} [[קטגוריה:ייבוא בדיקה]]')}</mediawiki>
+`;
+    const file = path.join(dataDir, 'ייצוא מהאתר.xml');
+    fs.writeFileSync(file, xml);
+
+    const result = await syncPackages.importExportFile(file);
+    expect(result).to.include({ pages: 2, added: 2 });
+    expect(syncState.readPages(dataDir)['ערך מיובא']).to.deep.equal({ rev: 90002, timestamp: '2026-11-20T10:00:00Z' });
+
+    // Readable at once, the template included
+    const { parse } = await api(`action=parse&prop=text&formatversion=2&page=${encodeURIComponent('ערך מיובא')}`);
+    expect(parse.text).to.include('תבנית-מיובאת פרמטר');
+
+    expect(await waitFor(() => !syncBackground.isRunning(), 240000), 'background work').to.be.true;
+    const { pending, lastBackgroundError } = syncState.readState(dataDir);
+    expect(lastBackgroundError, JSON.stringify(lastBackgroundError)).to.be.null;
+    expect(pending).to.be.null;
+
+    const members = await api(`action=query&list=categorymembers&cmtitle=${encodeURIComponent('קטגוריה:ייבוא בדיקה')}`);
+    expect(members.query.categorymembers.map(member => member.title)).to.deep.equal(['ערך מיובא']);
+    const used = await api(`action=query&prop=templates&titles=${encodeURIComponent('ערך מיובא')}`);
+    expect(Object.values(used.query.pages)[0].templates.map(template => template.title)).to.include('תבנית:בדיקת ייבוא');
+    // In the text, as Special:Search looks (the API's default looks elsewhere).
+    // MySQL's index spells every Hebrew letter in 6 characters, and drops words
+    // longer than 84: a word of more than 14 letters cannot be found.
+    const search = await api(`action=query&list=search&srwhat=text&srsearch=${encodeURIComponent('צפרדעון')}`);
+    expect(search.query.search.map(hit => hit.title)).to.include('ערך מיובא');
+    // Never attributed to a local user
+    const revisions = await api(`action=query&prop=revisions&rvprop=user&titles=${encodeURIComponent('ערך מיובא')}`);
+    expect(Object.values(revisions.query.pages)[0].revisions[0].user).to.match(/^imported>/);
+  });
+
+  // The history of a page, oldest first: [{ user, content }]
+  async function history(title) {
+    const { query } = await api(`action=query&prop=revisions&rvprop=user|content&rvslots=main&formatversion=2&rvlimit=50&rvdir=newer&titles=${encodeURIComponent(title)}`);
+    return query.pages[0].revisions.map(revision => ({ user: revision.user, content: revision.slots.main.content }));
+  }
+
+  it('should skip pages already imported at the same revision', async function() {
+    const syncPackages = require('../../src/sync/packages');
+    const before = await history('ערך מיובא');
+    const result = await syncPackages.importExportFile(path.join(dataDir, 'ייצוא מהאתר.xml'));
+    expect(result).to.include({ pages: 2, added: 0, updated: 0 });
+    expect(await history('ערך מיובא')).to.deep.equal(before);
+  });
+
+  it('should give a page the categories of a template imported again without it', async function() {
+    const syncPackages = require('../../src/sync/packages');
+    const syncBackground = require('../../src/sync/background');
+    const syncState = require('../../src/sync/state');
+    const version = getStatus().tools.mediawiki.version;
+    const text = 'תבנית-מיובאת {{{1}}} [[קטגוריה:מתבנית מעודכנת]]';
+    // Only the template, in a newer revision that adds a category
+    const file = path.join(dataDir, 'תבנית בלבד.xml');
+    fs.writeFileSync(file, `<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0.11" xml:lang="he">
+  <siteinfo>
+    <sitename>המכלול</sitename>
+    <base>https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99</base>
+    <generator>MediaWiki ${version}</generator>
+  </siteinfo>
+  <page>
+    <title>תבנית:בדיקת ייבוא</title>
+    <ns>10</ns>
+    <id>5001</id>
+    <revision>
+      <id>90010</id>
+      <timestamp>2026-11-22T10:00:00Z</timestamp>
+      <contributor><username>עורך באתר</username><id>77</id></contributor>
+      <model>wikitext</model>
+      <format>text/x-wiki</format>
+      <text xml:space="preserve">${text}</text>
+      <sha1>${sha1Base36(text)}</sha1>
+    </revision>
+  </page>
+</mediawiki>
+`);
+
+    await syncPackages.importExportFile(file);
+    expect(await waitFor(() => !syncBackground.isRunning(), 240000), 'background work').to.be.true;
+    expect(syncState.readState(dataDir).lastBackgroundError).to.be.null;
+
+    // The page that uses it was not imported again, and still has the category
+    const members = await api(`action=query&list=categorymembers&cmtitle=${encodeURIComponent('קטגוריה:מתבנית מעודכנת')}`);
+    expect(members.query.categorymembers.map(member => member.title)).to.include('ערך מיובא');
+  });
+
+  it('should keep a local edit current when an older revision of the site is imported after it', async function() {
+    const syncPackages = require('../../src/sync/packages');
+    const mediaWikiPath = getPaths().mediaWikiPath;
+    execFileSync(systemTools.findSystemPhp().exe, [path.join(mediaWikiPath, 'maintenance', 'run.php'), 'edit', '--user', CONFIG.adminUser, 'ערך מיובא'], {
+      cwd: mediaWikiPath,
+      input: 'עריכה מקומית',
+      env: { ...process.env, HAMICHLOL_DB_PORT: String(ports.mysqlPort) }
+    });
+    // A newer revision of the site, made before the local edit
+    const file = path.join(dataDir, 'ייצוא מאוחר יותר.xml');
+    fs.writeFileSync(file, fs.readFileSync(path.join(dataDir, 'ייצוא מהאתר.xml'), 'utf8')
+      .replace('<id>90002</id>', '<id>90005</id>')
+      .replace(/<timestamp>2026-11-20T10:00:00Z<\/timestamp>(?=[\s\S]*?צפרדעון)/, '<timestamp>2026-11-21T10:00:00Z</timestamp>')
+      .replace('צפרדעון {{', 'צפרדעון מעודכן {{')
+      .replace(sha1Base36('צפרדעון {{בדיקת ייבוא|פרמטר}} [[קטגוריה:ייבוא בדיקה]]'),
+        sha1Base36('צפרדעון מעודכן {{בדיקת ייבוא|פרמטר}} [[קטגוריה:ייבוא בדיקה]]')));
+
+    await syncPackages.importExportFile(file);
+
+    const revisions = await history('ערך מיובא');
+    expect(revisions.map(revision => revision.content)).to.have.lengthOf(3);
+    expect(revisions[revisions.length - 1]).to.deep.equal({ user: CONFIG.adminUser, content: 'עריכה מקומית' });
+    expect(revisions[1].content).to.include('צפרדעון מעודכן');
+    expect(await waitFor(() => !require('../../src/sync/background').isRunning(), 240000)).to.be.true;
   });
 
   it('should listen on the loopback interface only', async function() {

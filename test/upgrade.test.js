@@ -180,9 +180,75 @@ describe('Upgrading an installed wiki', function() {
       expect(getStatus().upgrade).to.be.null;
     });
 
+    it('should offer nothing for a wiki of the app\'s branch, of an older patch release', async function() {
+      const { MEDIAWIKI_BRANCH } = require('../src/versions');
+      const older = `${MEDIAWIKI_BRANCH}.0`;
+      fs.writeFileSync(path.join(getPaths().mediaWikiPath, 'includes', 'Defines.php'), defines(older));
+      expect(getStatus().upgrade).to.be.null;
+      // Not on request either: only a new branch upgrades an installed wiki
+      const error = await failure(upgradeMediaWiki());
+      if (older !== NEW_VERSION) {
+        expect(error.message).to.include('ורק מעבר לענף חדש');
+      }
+      expect(version()).to.equal(older);
+    });
+
+    it('should refuse to upgrade a wiki of the app\'s branch to a newer patch release on request', async function() {
+      const { MEDIAWIKI_BRANCH } = require('../src/versions');
+      fs.writeFileSync(path.join(getPaths().mediaWikiPath, 'includes', 'Defines.php'), defines(NEW_VERSION));
+      fs.writeFileSync(path.join(tempDir, 'mediawiki-release.json'), JSON.stringify({ version: `${MEDIAWIKI_BRANCH}.99` }));
+      const savedReleases = DOWNLOADS.mediawiki.releases;
+      DOWNLOADS.mediawiki.releases = `${baseUrl}/mw/`;
+      let error;
+      try {
+        expect(getStatus().versions.mediawiki).to.equal(`${MEDIAWIKI_BRANCH}.99`);
+        expect(getStatus().upgrade).to.be.null;
+        error = await failure(upgradeMediaWiki());
+      } finally {
+        DOWNLOADS.mediawiki.releases = savedReleases;
+      }
+      expect(error.message).to.include('ורק מעבר לענף חדש');
+      // Refused before anything was downloaded or written
+      expect(requests).to.deep.equal([]);
+      expect(fs.existsSync(getPaths().upgradeJournal)).to.be.false;
+      expect(version()).to.equal(NEW_VERSION);
+    });
+
     it('should offer nothing when the version cannot be read', function() {
       fs.rmSync(path.join(getPaths().mediaWikiPath, 'includes', 'Defines.php'));
       expect(getStatus().upgrade).to.be.null;
+    });
+  });
+
+  describe('Upgrading to the newest release of the branch', function() {
+    let savedReleases;
+
+    beforeEach(function() {
+      savedReleases = DOWNLOADS.mediawiki.releases;
+    });
+
+    afterEach(function() {
+      DOWNLOADS.mediawiki.releases = savedReleases;
+    });
+
+    it('should upgrade to the newest release on the list, and say so', async function() {
+      const { MEDIAWIKI_BRANCH } = require('../src/versions');
+      const newest = `${MEDIAWIKI_BRANCH}.99`;
+      files['/mw/'] = Buffer.from(`<a href="mediawiki-${NEW_VERSION}.zip">a</a><a href="mediawiki-${newest}.zip">b</a>`);
+      files[`/mw/mediawiki-${newest}.zip`] = releaseZip(newest);
+      DOWNLOADS.mediawiki.releases = `${baseUrl}/mw/`;
+
+      await upgradeMediaWiki();
+
+      expect(version()).to.equal(newest);
+      expect(requests).to.include(`/mw/mediawiki-${newest}.zip`).and.to.not.include('/mediawiki.zip');
+    });
+
+    it('should upgrade to the pinned release when the list cannot be read', async function() {
+      DOWNLOADS.mediawiki.releases = `${baseUrl}/mw/`;
+      await upgradeMediaWiki();
+      expect(version()).to.equal(NEW_VERSION);
+      expect(requests).to.include('/mw/').and.to.include('/mediawiki.zip');
     });
   });
 
@@ -688,6 +754,9 @@ describe('Upgrading an installed wiki', function() {
         const serverManager = require(${JSON.stringify(require.resolve('../src/server-manager'))});
         const { DOWNLOADS } = require(${JSON.stringify(require.resolve('../src/versions'))});
         DOWNLOADS.mediawiki.urls = [${JSON.stringify(`${baseUrl}/mediawiki.zip`)}];
+        // Nothing from the internet (see helpers.js)
+        DOWNLOADS.mediawiki.releases = null;
+        DOWNLOADS.php.releases = null;
         serverManager.setDataPath(${JSON.stringify(tempDir)});
         serverManager.upgradeMediaWiki().then(() => console.log('finished'), error => console.log(error.message));
       `;

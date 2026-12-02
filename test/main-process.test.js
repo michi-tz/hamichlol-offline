@@ -18,6 +18,10 @@ const MAIN = require.resolve('../src/main');
 const SERVER_MANAGER = require.resolve('../src/server-manager');
 // Modules that take what they need from "electron" when they are loaded
 const ELECTRON_USERS = [MAIN, require.resolve('../src/wiki-view'), require.resolve('../src/menu')];
+// Loaded by main.js; reloaded with it, so their listeners and their copy of
+// the server manager are those of the main.js under test
+const SYNC_MODULES = ['packages', 'background', 'state', 'export-reader', 'account', 'notifications', 'remote-api', 'site']
+  .map(name => require.resolve(`../src/sync/${name}`));
 
 // A stand-in for a page's webContents: records what is sent to it and the
 // handlers registered on it
@@ -205,6 +209,8 @@ function createFakeElectron(tempDir, { gotLock = true } = {}) {
   app.requestSingleInstanceLock = () => gotLock;
   app.getPath = name => path.join(tempDir, name);
   app.getVersion = () => '1.2.3';
+  // Chromium's interface language: Hebrew, as the app asks for
+  app.getLocale = () => 'he';
   app.isReady = () => true;
   app.whenReady = () => Promise.resolve();
   app.switches = {};
@@ -258,9 +264,17 @@ function createFakeElectron(tempDir, { gotLock = true } = {}) {
 
   const dialog = {
     shown: [],
+    // What the next open dialogs answer, in turn; cancelled when none is left
+    openAnswers: [],
+    opened: [],
     showMessageBox: (...args) => {
       dialog.shown.push(args[args.length - 1]);
       return Promise.resolve({ response: 0 });
+    },
+    showOpenDialog: (...args) => {
+      dialog.opened.push(args[args.length - 1]);
+      const file = dialog.openAnswers.shift();
+      return Promise.resolve(file ? { canceled: false, filePaths: [file] } : { canceled: true, filePaths: [] });
     }
   };
 
@@ -290,7 +304,7 @@ describe('Electron main process', function() {
   // against a fake Electron.
   async function loadMain(options) {
     fake = createFakeElectron(tempDir, options);
-    for (const module of [...ELECTRON_USERS, SERVER_MANAGER]) {
+    for (const module of [...ELECTRON_USERS, ...SYNC_MODULES, SERVER_MANAGER]) {
       delete require.cache[module];
     }
     Module._load = function(request, ...rest) {
@@ -380,7 +394,7 @@ describe('Electron main process', function() {
       expect(serverManager.getPaths().dataPath).to.equal(path.join(tempDir, 'custom'));
     });
 
-    it('should download through Electron\'s network stack', async function() {
+    it('should download through Electron\'s network stack, naming the app', async function() {
       await loadMain();
       const target = path.join(tempDir, 'file.bin');
       fs.mkdirSync(tempDir, { recursive: true });
@@ -388,8 +402,13 @@ describe('Electron main process', function() {
       // Any failure here would come after the request was made; only the
       // route the request takes matters
       await serverManager._internal.downloadAndExtract(['https://example.invalid/a.zip'], target).catch(() => {});
+      await serverManager._internal.downloadAndExtract(['https://releases.wikimedia.org/b.zip'], target).catch(() => {});
 
-      expect(fake.netRequests).to.deep.equal([['https://example.invalid/a.zip', { redirect: 'follow' }]]);
+      expect(fake.netRequests).to.deep.equal([
+        ['https://example.invalid/a.zip', { redirect: 'follow' }],
+        // Wikimedia's servers are told which program asks (see server-manager's downloadOptions)
+        ['https://releases.wikimedia.org/b.zip', { redirect: 'follow', headers: { 'User-Agent': 'HamichlolOffline/1.2.3 (https://github.com/michi-tz/hamichlol-offline)' } }]
+      ]);
     });
 
     it('should only push messages the page listens to, and no status texts', async function() {
@@ -586,12 +605,12 @@ describe('Electron main process', function() {
       expect(stateUpdates(fake.windows[0]).pop()).to.include({ running: false, wikiShown: false });
     });
 
-    it('should only offer site synchronisation as a disabled placeholder', function() {
+    it('should offer no site synchronisation in dev mode, which has no real wiki to import into', function() {
       const sync = fake.menu.current.find(entry => entry.label === 'סנכרון');
-      expect(sync.submenu).to.not.be.empty;
-      for (const entry of sync.submenu) {
+      const entries = sync.submenu.filter(entry => entry.type !== 'separator');
+      expect(entries).to.not.be.empty;
+      for (const entry of entries) {
         expect(entry.enabled, entry.label).to.be.false;
-        expect(entry.click).to.be.undefined;
       }
     });
 
@@ -600,6 +619,31 @@ describe('Electron main process', function() {
       expect(fake.dialog.shown).to.have.lengthOf(1);
       expect(fake.dialog.shown[0].message).to.equal('המכלול אופליין');
       expect(fake.dialog.shown[0].detail).to.include('1.2.3');
+    });
+
+    it('should offer no login to the site in dev mode, which reaches no site', function() {
+      expect(item('account')).to.include({ enabled: false });
+      expect(item('account').label).to.include('לא במצב פיתוח');
+      expect(stateUpdates(fake.windows[0]).pop().account).to.include({ configured: true, available: false, loggedIn: false });
+    });
+
+    it('should do nothing when choosing the export file to import is cancelled', async function() {
+      const before = stateUpdates(fake.windows[0]).length;
+      const result = await item('importFile').click();
+      expect(result).to.include({ success: false, canceled: true });
+      expect(fake.dialog.opened).to.have.lengthOf(1);
+      expect(fake.dialog.shown).to.deep.equal([]);
+      expect(stateUpdates(fake.windows[0])).to.have.lengthOf(before);
+    });
+
+    it('should refuse to import in dev mode, and say why', async function() {
+      fake.dialog.openAnswers.push('/nowhere/export.xml');
+      const result = await item('importFile').click();
+      expect(result.success).to.be.false;
+      expect(fake.dialog.shown).to.have.lengthOf(1);
+      expect(fake.dialog.shown[0]).to.include({ type: 'error', title: 'הייבוא נכשל' });
+      expect(fake.dialog.shown[0].detail).to.include('במצב פיתוח');
+      expect(stateUpdates(fake.windows[0]).pop().error).to.deep.equal({ action: 'import', message: fake.dialog.shown[0].detail });
     });
 
     it('should open the data folder', async function() {
