@@ -1,0 +1,109 @@
+// The panel of alerts and messages from the site (renderer/panel.html), laid
+// over the main window at its left: over the wiki too, which is a view of its
+// own above the app page, so the panel has to be a view above it in turn.
+// It does not move anything aside.
+//
+// The window is laid out right to left when Chromium's interface language is
+// (the app runs it in Hebrew), and then a view's x counts from the window's
+// right edge: the panel is placed by that.
+
+const path = require('path');
+const { WebContentsView } = require('electron');
+
+const PANEL_WIDTH = 380;
+const BACKGROUND = '#ffffff';
+
+// Whether text in the language of `locale` (e.g. "he", "ar-EG") is written
+// right to left
+function isRightToLeft(locale) {
+  return /^(ar|fa|he|iw|ps|sd|ug|ur|yi|dv|ckb)(\b|[-_])/i.test(String(locale || ''));
+}
+
+// Where the panel goes in a content area of `width` x `height`, below `top`
+// (the bar above the wiki, when it is shown): at the left, also when the
+// layout is `mirrored`
+function panelBounds({ width, height, top, mirrored }) {
+  const panelWidth = Math.min(PANEL_WIDTH, width);
+  return { x: mirrored ? width - panelWidth : 0, y: top, width: panelWidth, height: Math.max(0, height - top) };
+}
+
+class NotificationsPanel {
+  // `mirrored()`: whether the window is laid out right to left; `top()`: how
+  // much of the window's top the panel leaves free (the wiki bar)
+  constructor({ mirrored = () => false, top = () => 0, webPreferences = {} } = {}) {
+    this.mirrored = mirrored;
+    this.top = top;
+    this.webPreferences = webPreferences;
+    this.window = null;
+    this.view = null;
+    this.layout = this.layout.bind(this);
+  }
+
+  isShown() {
+    return this.view !== null;
+  }
+
+  get webContents() {
+    return this.view ? this.view.webContents : null;
+  }
+
+  // Lay the panel over `window` (above every view it has), or bring it to
+  // the top again if it is there already
+  show(window) {
+    if (this.view && this.window === window) {
+      // Added again: a view added later (the wiki) would otherwise cover it
+      window.contentView.addChildView(this.view);
+      this.layout();
+      return;
+    }
+    this.hide();
+    const view = new WebContentsView({ webPreferences: { nodeIntegration: true, contextIsolation: false, ...this.webPreferences } });
+    this.view = view;
+    this.window = window;
+    const contents = view.webContents;
+    // Nothing opens inside it: notifications open in the system browser
+    contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    contents.on('will-navigate', event => event.preventDefault());
+    view.setBackgroundColor(BACKGROUND);
+    window.contentView.addChildView(view);
+    this.layout();
+    window.on('resize', this.layout);
+    window.on('enter-full-screen', this.layout);
+    window.on('leave-full-screen', this.layout);
+    contents.loadFile(path.join(__dirname, 'renderer', 'panel.html'));
+  }
+
+  hide() {
+    const { view, window } = this;
+    if (!view) {
+      return;
+    }
+    this.view = null;
+    this.window = null;
+    if (window && !window.isDestroyed()) {
+      window.removeListener('resize', this.layout);
+      window.removeListener('enter-full-screen', this.layout);
+      window.removeListener('leave-full-screen', this.layout);
+      window.contentView.removeChildView(view);
+    }
+    if (!view.webContents.isDestroyed()) {
+      view.webContents.close();
+    }
+  }
+
+  layout() {
+    if (!this.view || !this.window || this.window.isDestroyed()) {
+      return;
+    }
+    const [width, height] = this.window.getContentSize();
+    this.view.setBounds(panelBounds({ width, height, top: this.top(), mirrored: this.mirrored() }));
+  }
+
+  focus() {
+    if (this.view) {
+      this.view.webContents.focus();
+    }
+  }
+}
+
+module.exports = { NotificationsPanel, PANEL_WIDTH, panelBounds, isRightToLeft };

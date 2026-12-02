@@ -89,8 +89,10 @@ describe('Application window (dev mode)', function() {
   // The wiki view as the main process sees it, or null when there is none
   const viewInfo = () => app.evaluate(async ({ BrowserWindow, WebContentsView }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    // The window's own page is not among the children of its content view
-    const views = window.contentView.children.filter(child => child instanceof WebContentsView);
+    // The window's own page is not among the children of its content view, and
+    // the panel of alerts and messages (a page of the app) is not the wiki
+    const views = window.contentView.children.filter(child => child instanceof WebContentsView &&
+      !child.webContents.getURL().startsWith('file:'));
     if (views.length > 1) {
       throw new Error(`${views.length} wiki views in the window`);
     }
@@ -114,8 +116,38 @@ describe('Application window (dev mode)', function() {
   // Run `code` in the wiki page, as if the user did it (clicks count as user
   // actions, so the history of the page behaves as it does for real clicks)
   const inWiki = code => app.evaluate(({ BrowserWindow, WebContentsView }, source) =>
-    BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView)
+    BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
+      !child.webContents.getURL().startsWith('file:'))
       .webContents.executeJavaScript(source, true), code);
+
+  // The panel of alerts and messages: its view's bounds, and whether it is
+  // the topmost view of the window; null while it is closed
+  const panelInfo = () => app.evaluate(({ BrowserWindow, WebContentsView }) => {
+    const children = BrowserWindow.getAllWindows()[0].contentView.children.filter(child => child instanceof WebContentsView);
+    const index = children.findIndex(child => child.webContents.getURL().endsWith('/panel.html'));
+    return index === -1 ? null : { bounds: children[index].getBounds(), topmost: index === children.length - 1 };
+  });
+
+  // Run `code` in the panel's page through the main process (Playwright does
+  // not always attach to a view's page that was opened again)
+  const inPanel = code => app.evaluate(({ BrowserWindow, WebContentsView }, source) =>
+    BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
+      child.webContents.getURL().endsWith('/panel.html')).webContents.executeJavaScript(source, true), code);
+
+  // The panel's page, to read and click in it
+  async function panelPage() {
+    for (let i = 0; i < 100; i++) {
+      // Among all the pages of the app: Playwright does not list a view's page
+      // among its windows every time
+      const found = app.context().pages().find(candidate => !candidate.isClosed() && candidate.url().endsWith('/panel.html'));
+      if (found) {
+        await found.waitForLoadState('domcontentloaded');
+        return found;
+      }
+      await page.waitForTimeout(50);
+    }
+    throw new Error('The panel did not open');
+  }
 
   // Wait until the wiki is shown and its page has loaded
   async function wikiView(predicate = info => info.url.startsWith('http://127.0.0.1:')) {
@@ -246,44 +278,42 @@ describe('Application window (dev mode)', function() {
       expect(await menuItem('account')).to.include({ label: 'התחברות לאתר המכלול...' });
     });
 
-    it('should keep the panel beside whatever is shown when the servers start and stop', async function() {
+    it('should lay the panel over whatever is shown, without moving it, also when the servers start and stop', async function() {
       await download();
       await install();
+      const setupBefore = await page.evaluate(() => document.querySelector('.setup').getBoundingClientRect().left);
       await page.evaluate(() => require('electron').ipcRenderer.invoke('show-notifications', 'alert'));
-      await page.waitForSelector('#notificationsPanel', { state: 'visible' });
+      await panelPage();
+      // Over the setup screen, which stays where it was
+      expect(await panelInfo()).to.include({ topmost: true });
+      expect((await panelInfo()).bounds.y).to.equal(0);
+      expect(await page.evaluate(() => document.querySelector('.setup').getBoundingClientRect().left)).to.equal(setupBefore);
 
       await page.click('#startServersBtn');
       const shown = await wikiView();
-      expect(shown.bounds.x).to.equal(0);
-      expect(shown.bounds.width).to.equal(shown.contentSize[0] - 380);
-      expect(await page.isVisible('#notificationsPanel')).to.be.true;
-      const colors = await screenColors([[0.95, 0.8]]);
+      // The wiki fills the window; the panel lies over it, below the bar
+      expect(shown.bounds).to.deep.equal({ x: 0, y: 48, width: shown.contentSize[0], height: shown.contentSize[1] - 48 });
+      for (let i = 0; i < 50 && !(await panelInfo()).topmost; i++) {
+        await page.waitForTimeout(50);
+      }
+      const over = await panelInfo();
+      expect(over).to.include({ topmost: true });
+      expect(over.bounds.y).to.equal(48);
+      expect(over.bounds.width).to.equal(380);
+      const colors = await screenColors([[0.05, 0.5], [0.95, 0.5]]);
       if (colors) {
-        expect(colors[0], 'right of the window: the wiki, not the page behind it').to.not.equal('#F4F6FA');
+        // At the left the panel (white), at the right the wiki (white): the
+        // page's grey background shows nowhere
+        expect(colors, 'the page behind the views').to.not.include('#F4F6FA');
       }
 
       await page.click('#stopServersBtn');
       await page.waitForFunction(() => !document.body.classList.contains('wiki-mode'));
       expect(await viewInfo()).to.be.null;
-      expect(await page.isVisible('#notificationsPanel')).to.be.true;
-      const setupLeft = await page.evaluate(() => document.querySelector('.setup').getBoundingClientRect().left);
-      expect(setupLeft).to.equal(380);
+      expect((await panelInfo()).bounds.y).to.equal(0);
     });
 
-    it('should push the setup screen aside as well, rather than cover it', async function() {
-      await page.evaluate(() => require('electron').ipcRenderer.invoke('show-notifications', 'alert'));
-      await page.waitForSelector('#notificationsPanel', { state: 'visible' });
-      const { panel, setup } = await page.evaluate(() => ({
-        panel: document.getElementById('notificationsPanel').getBoundingClientRect().toJSON(),
-        setup: document.querySelector('.setup').getBoundingClientRect().toJSON()
-      }));
-      expect(setup.left).to.be.at.least(panel.right);
-      await page.keyboard.press('Escape');
-      await page.waitForSelector('#notificationsPanel', { state: 'hidden' });
-      expect(await page.evaluate(() => document.querySelector('.setup').getBoundingClientRect().left)).to.equal(0);
-    });
-
-    it('should show alerts and messages in a side panel, with the wiki beside it, and open them in the browser', async function() {
+    it('should show alerts and messages in the panel, and open them in the browser', async function() {
       const notice = (id, section, header) => ({
         id,
         section,
@@ -296,11 +326,10 @@ describe('Application window (dev mode)', function() {
         notice(8, 'alert', 'תודה'),
         notice(9, 'message', 'הודעה בדף השיחה')
       ];
-      // The wiki runs, so the panel has to share the window with it
       await download();
       await install();
       await page.click('#startServersBtn');
-      const before = await wikiView();
+      await wikiView();
 
       await app.evaluate(({ shell, dialog }) => {
         global.openedExternally = [];
@@ -319,60 +348,60 @@ describe('Application window (dev mode)', function() {
       expect((await menuItem('notifications')).label).to.equal('התראות והודעות מהאתר (3 שלא נקראו)');
 
       await page.click('#alertsBtn');
-      await page.waitForSelector('#notificationsPanel:not([hidden]) .panel-list button');
-      expect(await page.textContent('#alertTab')).to.equal('התראות (2)');
-      expect(await page.textContent('#messageTab')).to.equal('הודעות (1)');
-      expect(await page.$$eval('.panel-list .item-header', lines => lines.map(line => line.textContent)))
+      const list = await panelPage();
+      await list.waitForSelector('.panel-list button');
+      expect(await list.textContent('#alertTab')).to.equal('התראות (2)');
+      expect(await list.textContent('#messageTab')).to.equal('הודעות (1)');
+      expect(await list.$$eval('.panel-list .item-header', lines => lines.map(line => line.textContent)))
         .to.deep.equal(['עורך הזכיר אותך', 'תודה']);
-      expect(await page.evaluate(() => window.injected)).to.be.undefined;
-      // The wiki narrowed to make room for the panel. The window is laid out
-      // right to left (the interface is in Hebrew), so x counts from its right
-      // edge: the view starts there, and the left stays free for the panel.
-      const narrowed = await viewInfo();
-      expect(narrowed.bounds.x).to.equal(0);
-      expect(narrowed.bounds.width).to.equal(before.bounds.width - 380);
-      // What is on the screen: the panel at the left, the wiki at the right
-      // (a mistake here once left the page's grey background at the right,
-      // and the panel under the wiki, which no check of numbers saw)
-      const colors = await screenColors([[0.95, 0.8], [0.05, 0.8]]);
-      if (colors) {
-        expect(colors[0], 'right of the window: the wiki, not the page behind it').to.not.equal('#F4F6FA');
-        expect(await page.isVisible('#panelCheckBtn')).to.be.true;
-      }
+      expect(await list.evaluate(() => window.injected)).to.be.undefined;
 
-      await page.click('#messageTab');
-      await page.waitForFunction(() => document.querySelector('.panel-list .item-header').textContent === 'הודעה בדף השיחה');
-      await page.click('.panel-list button');
+      await list.click('#messageTab');
+      await list.waitForFunction(() => document.querySelector('.panel-list .item-header').textContent === 'הודעה בדף השיחה');
+      await list.click('.panel-list button');
       expect(await openedExternally()).to.deep.equal([`${site.url}/w/index.php?title=Talk:9`]);
-      await page.waitForFunction(() => document.getElementById('messageTab').textContent === 'הודעות');
+      await list.waitForFunction(() => document.getElementById('messageTab').textContent === 'הודעות');
       await page.waitForFunction(() => document.querySelector('#messagesBtn .notifications-count').hidden);
 
-      await page.click('#alertTab');
-      await page.click('#panelMarkAllBtn');
+      await list.click('#alertTab');
+      await list.click('#panelMarkAllBtn');
       await page.waitForFunction(() => document.querySelector('#alertsBtn .notifications-count').hidden);
 
-      await page.keyboard.press('Escape');
-      await page.waitForSelector('#notificationsPanel', { state: 'hidden' });
-      expect((await viewInfo()).bounds).to.deep.equal(before.bounds);
+      // Escape closes it (and its page with it)
+      await list.keyboard.press('Escape').catch(() => {});
+      for (let i = 0; i < 50 && await panelInfo(); i++) {
+        await page.waitForTimeout(50);
+      }
+      expect(await panelInfo()).to.be.null;
 
       // A long list stays where it was scrolled when the state changes
       site.notifications = Array.from({ length: 25 }, (unused, index) => notice(100 + index, 'alert', `התראה ${index}`));
       await page.click('#alertsBtn');
-      await page.click('#panelCheckBtn');
-      await page.waitForFunction(() => document.querySelectorAll('.panel-list button').length === 25);
-      await page.$eval('#panelList', list => {
-        list.scrollTop = list.scrollHeight;
-      });
-      const scrolled = await page.$eval('#panelList', list => list.scrollTop);
+      const until = async condition => {
+        for (let i = 0; i < 100; i++) {
+          if (await inPanel(condition).catch(() => false)) {
+            return true;
+          }
+          await page.waitForTimeout(50);
+        }
+        return false;
+      };
+      expect(await until("document.readyState === 'complete' && Boolean(document.getElementById('panelCheckBtn'))")).to.be.true;
+      await inPanel("document.getElementById('panelCheckBtn').click()");
+      expect(await until("document.querySelectorAll('.panel-list button').length === 25")).to.be.true;
+      const scrolled = await inPanel("(() => { const list = document.getElementById('panelList'); list.scrollTop = list.scrollHeight; return list.scrollTop; })()");
       expect(scrolled).to.be.above(0);
-      await page.click('#panelCheckBtn');
-      await page.waitForFunction(() => !document.getElementById('panelCheckBtn').disabled);
-      expect(await page.$eval('#panelList', list => list.scrollTop)).to.equal(scrolled);
+      await inPanel("document.getElementById('panelCheckBtn').click()");
+      expect(await until("!document.getElementById('panelCheckBtn').disabled")).to.be.true;
+      expect(await inPanel("document.getElementById('panelList').scrollTop")).to.equal(scrolled);
 
-      // Logging out closes the panel, and the wiki fills the window again
+      // Logging out closes it too
+      expect(await panelInfo()).to.not.be.null;
       await clickMenuItem('account');
-      await page.waitForSelector('#notificationsPanel', { state: 'hidden' });
-      expect((await viewInfo()).bounds).to.deep.equal(before.bounds);
+      for (let i = 0; i < 50 && await panelInfo(); i++) {
+        await page.waitForTimeout(50);
+      }
+      expect(await panelInfo()).to.be.null;
     });
   });
 

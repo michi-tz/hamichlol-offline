@@ -11,10 +11,6 @@ const { WebContentsView, shell } = require('electron');
 
 // Height of the bar the app page shows above the wiki (see #wikiBar in index.html)
 const WIKI_BAR_HEIGHT = 48;
-// Width of the side panel of the app page (the notifications) while it is
-// open, at the window's left (see --panel-width in index.html): the wiki
-// narrows to make room for it
-const SIDE_PANEL_WIDTH = 380;
 
 // Wiki cookies (logins) are kept apart from the app page and survive restarts
 const WIKI_PARTITION = 'persist:wiki';
@@ -81,26 +77,12 @@ function errorPage(homeUrl, description) {
 
 class WikiView {
   // `onChange` is called when the page shown in the view changes (title, history)
-  // `mirrored()`: whether the window's content is laid out right to left, so
-  // that x counts from its right edge. Chromium does that, on every system,
-  // when the interface language is written right to left (main.js runs it in
-  // Hebrew); asked at each layout, since the language is known only once the
-  // app is ready.
-  constructor({ onChange = () => {}, mirrored = () => false } = {}) {
-    this.mirrored = mirrored;
+  constructor({ onChange = () => {} } = {}) {
     this.window = null;
     this.view = null;
     this.port = null;
     this.onChange = onChange;
     this.layout = this.layout.bind(this);
-    // Room kept at the window's left for the app page's side panel
-    this.reservedWidth = 0;
-  }
-
-  // Keep `width` pixels at the left free for the app page (0: none)
-  setReservedWidth(width) {
-    this.reservedWidth = width;
-    this.layout();
   }
 
   isShown() {
@@ -205,23 +187,13 @@ class WikiView {
     this.onChange();
   }
 
-  // The whole content area of the window below the bar, but the room kept
-  // for the side panel at its left. In a mirrored window x counts from the
-  // right, so the view starts at 0 to leave the left free (at x = the panel's
-  // width, the room was left on the right, and the panel, drawn on the left,
-  // was under the wiki).
+  // The whole content area of the window below the bar
   layout() {
     if (!this.view || !this.window || this.window.isDestroyed()) {
       return;
     }
     const [width, height] = this.window.getContentSize();
-    const reserved = Math.min(this.reservedWidth, width);
-    this.view.setBounds({
-      x: this.mirrored() ? 0 : reserved,
-      y: WIKI_BAR_HEIGHT,
-      width: width - reserved,
-      height: Math.max(0, height - WIKI_BAR_HEIGHT)
-    });
+    this.view.setBounds({ x: 0, y: WIKI_BAR_HEIGHT, width, height: Math.max(0, height - WIKI_BAR_HEIGHT) });
   }
 
   // Navigation for the menu and the bar
@@ -279,10 +251,4 @@ class WikiView {
   }
 }
 
-// Whether text in the language of `locale` (e.g. "he", "ar-EG") is written
-// right to left
-function isRightToLeft(locale) {
-  return /^(ar|fa|he|iw|ps|sd|ug|ur|yi|dv|ckb)(\b|[-_])/i.test(String(locale || ''));
-}
-
-module.exports = { isRightToLeft, WikiView, WIKI_BAR_HEIGHT, SIDE_PANEL_WIDTH, WIKI_PARTITION, isWikiUrl, openExternally, errorPage };
+module.exports = { WikiView, WIKI_BAR_HEIGHT, WIKI_PARTITION, isWikiUrl, openExternally, errorPage };

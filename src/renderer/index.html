@@ -29,7 +29,6 @@
       --shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 8px 24px rgba(15, 23, 42, 0.06);
       /* Must match WIKI_BAR_HEIGHT in src/wiki-view.js: the wiki is placed right below the bar */
       --bar-height: 48px;
-      --panel-width: 380px;
     }
 
     * { box-sizing: border-box; }
@@ -542,76 +541,6 @@
       margin: 0 4px;
     }
 
-    /* ---------- Side panel: alerts and messages from the site ---------- */
-
-    .side-panel {
-      position: fixed;
-      top: 0;
-      bottom: 0;
-      left: 0;
-      /* Must match SIDE_PANEL_WIDTH in src/wiki-view.js: the wiki narrows by as much */
-      width: var(--panel-width);
-      display: flex;
-      flex-direction: column;
-      background: var(--surface);
-      border-right: 1px solid var(--border);
-      box-shadow: var(--shadow);
-      z-index: 20;
-      font-size: 14px;
-    }
-    body.wiki-mode .side-panel { top: var(--bar-height); }
-    /* The panel never covers anything: as the wiki narrows beside it (see
-       SIDE_PANEL_WIDTH in src/wiki-view.js), so does the setup screen */
-    body.panel-open .setup { margin-left: var(--panel-width); }
-    .side-panel[hidden] { display: none; }
-    .panel-header { display: flex; align-items: center; gap: 8px; padding: 10px 12px 0; }
-    .panel-header h2 { flex: 1; margin: 0; font-size: 16px; }
-    .panel-tabs { display: flex; gap: 4px; padding: 8px 12px 0; border-bottom: 1px solid var(--border); }
-    .panel-tab {
-      padding: 6px 12px;
-      border: none;
-      border-bottom: 2px solid transparent;
-      background: none;
-      color: var(--text-muted);
-      cursor: pointer;
-      font-weight: 600;
-    }
-    .panel-tab[aria-selected="true"] { color: var(--primary); border-bottom-color: var(--primary); }
-    .panel-actions { display: flex; gap: 6px; padding: 8px 12px; }
-    .panel-actions button, .panel-close {
-      padding: 4px 10px;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      background: var(--surface);
-      color: var(--text);
-      cursor: pointer;
-      font-size: 13px;
-    }
-    .panel-actions button:disabled { opacity: 0.5; cursor: default; }
-    .panel-status { padding: 0 12px 6px; font-size: 12px; color: var(--text-muted); }
-    .panel-problem { margin: 0 12px 8px; padding: 6px 8px; border-radius: 6px; background: var(--warning-soft); color: var(--warning); font-size: 13px; }
-    .panel-problem[hidden] { display: none; }
-    .panel-list { list-style: none; margin: 0; padding: 0 8px 8px; overflow-y: auto; flex: 1; }
-    .panel-list li { margin-bottom: 6px; }
-    .panel-list li.empty { padding: 24px; text-align: center; color: var(--text-muted); }
-    .panel-list button {
-      display: block;
-      width: 100%;
-      padding: 9px 11px;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      background: var(--surface);
-      color: var(--text);
-      text-align: start;
-      cursor: pointer;
-      font: inherit;
-    }
-    .panel-list button.unread { background: var(--primary-soft); border-color: #c7d6f8; }
-    .panel-list .item-header { font-weight: 600; }
-    .panel-list .unread .item-header::before { content: '● '; color: var(--primary); }
-    .panel-list .item-body { margin-top: 2px; }
-    .panel-list .item-meta { margin-top: 4px; font-size: 12px; color: var(--text-muted); }
-
     .notifications-btn { position: relative; }
     .notifications-btn[hidden] { display: none; }
     .notifications-count {
@@ -777,24 +706,6 @@
 
   <!-- Shown above the wiki while the servers run; the wiki itself is a separate,
        sandboxed view placed below this bar by the main process -->
-  <aside class="side-panel" id="notificationsPanel" aria-labelledby="panelTitle" hidden>
-    <div class="panel-header">
-      <h2 id="panelTitle">מאתר המכלול</h2>
-      <button type="button" class="panel-close" id="panelCloseBtn" aria-label="סגירה" title="סגירה (Esc)">✕</button>
-    </div>
-    <div class="panel-tabs" role="tablist">
-      <button type="button" class="panel-tab" role="tab" id="alertTab" data-section="alert" aria-controls="panelList">התראות</button>
-      <button type="button" class="panel-tab" role="tab" id="messageTab" data-section="message" aria-controls="panelList">הודעות</button>
-    </div>
-    <div class="panel-actions">
-      <button type="button" id="panelCheckBtn">בדוק עכשיו</button>
-      <button type="button" id="panelMarkAllBtn">סמן הכול כנקרא</button>
-    </div>
-    <div class="panel-problem" id="panelProblem" role="alert" hidden></div>
-    <div class="panel-status" id="panelStatus" role="status"></div>
-    <ul class="panel-list" id="panelList" role="tabpanel"></ul>
-  </aside>
-
   <header class="wiki-bar" id="wikiBar">
     <div class="bar-brand">
       <svg viewBox="0 0 52 52" aria-hidden="true"><use href="#logo"></use></svg>
@@ -1241,23 +1152,16 @@
     }
 
     // The alerts and messages of the user's account on the site, as on the
-    // site: an icon for each kind in the bar, with the number of unread ones,
-    // and a side panel with a tab for each. Everything in it comes from the
-    // site and is set as text only.
+    // site: an icon for each kind in the bar, with the number of unread ones.
+    // They open the panel (panel.html), which the main process lays over the
+    // window; the icon of the kind it shows closes it.
     const SECTION_NAMES = { alert: 'התראות', message: 'הודעות' };
     const sectionButtons = { alert: document.getElementById('alertsBtn'), message: document.getElementById('messagesBtn') };
-    const panelEl = document.getElementById('notificationsPanel');
-    const panelTabs = { alert: document.getElementById('alertTab'), message: document.getElementById('messageTab') };
-    const panelList = document.getElementById('panelList');
-    const panelStatus = document.getElementById('panelStatus');
-    const panelProblem = document.getElementById('panelProblem');
-    const panelCheckBtn = document.getElementById('panelCheckBtn');
-    const panelMarkAllBtn = document.getElementById('panelMarkAllBtn');
-    let panelTab = 'alert';
-    let notificationList = null;
+    let panelState = { open: false, tab: 'alert' };
 
     function showNotificationsButtons(status) {
       const loggedIn = Boolean(status && status.loggedIn);
+      panelState = (status && status.panel) || { open: false, tab: 'alert' };
       for (const [section, button] of Object.entries(sectionButtons)) {
         button.hidden = !loggedIn;
         const unread = loggedIn && status.unreadBySection ? status.unreadBySection[section] : 0;
@@ -1267,128 +1171,19 @@
         const label = unread ? `${SECTION_NAMES[section]} מאתר המכלול: ${unread} שלא נקראו` : `${SECTION_NAMES[section]} מאתר המכלול`;
         button.title = status && status.problem ? `${label}\n${status.problem}` : label;
         button.setAttribute('aria-label', label);
-      }
-      const panel = status && status.panel;
-      const wasOpen = !panelEl.hidden;
-      const tabBefore = panelTab;
-      panelEl.hidden = !(panel && panel.open);
-      document.body.classList.toggle('panel-open', !panelEl.hidden);
-      if (panel && panel.open) {
-        panelTab = panel.tab;
-        if (!wasOpen) {
-          ipcRenderer.invoke('notifications-state').then(list => {
-            notificationList = list;
-            renderPanel();
-          });
-          panelTabs[panelTab].focus();
-        }
-        // Only when it opened or its tab changed: any other state update
-        // leaves the list as it is (where it was scrolled, what has the focus)
-        if (!wasOpen || tabBefore !== panelTab) {
-          panelList.scrollTop = 0;
-          renderPanel();
-        }
-      }
-    }
-
-    const formatTime = iso => {
-      const date = iso ? new Date(iso) : null;
-      return date && !Number.isNaN(date.getTime()) ? date.toLocaleString('he-IL', { dateStyle: 'short', timeStyle: 'short' }) : '';
-    };
-
-    // Draw the panel from the list. The list is drawn again only when it
-    // changed (or the tab did), keeping where it was scrolled and, where it
-    // can, which item has the keyboard focus.
-    let drawnList = null;
-    function renderPanel() {
-      if (panelEl.hidden) {
-        return;
-      }
-      const scrolled = panelList.scrollTop;
-      const focusedId = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.id : null;
-      const list = notificationList || { loggedIn: false, items: [], unreadBySection: { alert: 0, message: 0 } };
-      for (const [section, tab] of Object.entries(panelTabs)) {
-        const unread = list.unreadBySection ? list.unreadBySection[section] : 0;
-        tab.textContent = unread ? `${SECTION_NAMES[section]} (${unread})` : SECTION_NAMES[section];
-        tab.setAttribute('aria-selected', String(section === panelTab));
-      }
-      panelProblem.hidden = !list.problem;
-      panelProblem.textContent = list.problem ? `הבדיקה האחרונה נכשלה: ${list.problem}` : '';
-      const items = (list.items || []).filter(item => item.section === panelTab);
-      const unread = items.filter(item => !item.read).length;
-      if (!list.loggedIn) {
-        panelStatus.textContent = 'לא מחובר לאתר. אפשר להתחבר מתפריט "סנכרון".';
-      } else if (list.checking) {
-        panelStatus.textContent = 'בודק...';
-      } else {
-        const summary = unread ? `${unread} שלא נקראו` : 'הכול נקרא';
-        panelStatus.textContent = list.lastCheck ? `${summary}. נבדק לאחרונה: ${formatTime(list.lastCheck)}` : summary;
-      }
-      panelCheckBtn.disabled = !list.loggedIn || list.checking;
-      panelMarkAllBtn.disabled = !list.loggedIn || unread === 0;
-      const drawing = JSON.stringify([panelTab, list.loggedIn, Boolean(list.lastCheck), items]);
-      if (drawing === drawnList) {
-        return;
-      }
-      drawnList = drawing;
-      panelList.textContent = '';
-      if (list.loggedIn && items.length === 0 && list.lastCheck) {
-        const empty = document.createElement('li');
-        empty.className = 'empty';
-        empty.textContent = panelTab === 'message' ? 'אין הודעות' : 'אין התראות';
-        panelList.append(empty);
-      }
-      for (const item of items) {
-        const entry = document.createElement('li');
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = item.read ? 'read' : 'unread';
-        button.title = 'פתיחה בדפדפן';
-        for (const [className, text] of [['item-header', item.header], ['item-body', item.body], ['item-meta', formatTime(item.timestamp)]]) {
-          if (text) {
-            const line = document.createElement('div');
-            line.className = className;
-            line.textContent = text;
-            button.append(line);
-          }
-        }
-        button.dataset.id = item.id;
-        button.addEventListener('click', () => ipcRenderer.invoke('notifications-open', item.id));
-        entry.append(button);
-        panelList.append(entry);
-      }
-      panelList.scrollTop = scrolled;
-      const focused = focusedId ? panelList.querySelector(`button[data-id="${CSS.escape(focusedId)}"]`) : null;
-      if (focused) {
-        focused.focus();
+        button.setAttribute('aria-pressed', String(panelState.open && panelState.tab === section));
       }
     }
 
     for (const [section, button] of Object.entries(sectionButtons)) {
       button.addEventListener('click', () => {
-        // The icon of the kind shown closes the panel, as on the site
-        if (!panelEl.hidden && panelTab === section) {
+        if (panelState.open && panelState.tab === section) {
           ipcRenderer.invoke('hide-notifications');
         } else {
           ipcRenderer.invoke('show-notifications', section);
         }
       });
     }
-    for (const [section, tab] of Object.entries(panelTabs)) {
-      tab.addEventListener('click', () => ipcRenderer.invoke('show-notifications', section));
-    }
-    document.getElementById('panelCloseBtn').addEventListener('click', () => ipcRenderer.invoke('hide-notifications'));
-    panelCheckBtn.addEventListener('click', () => ipcRenderer.invoke('notifications-check'));
-    panelMarkAllBtn.addEventListener('click', () => ipcRenderer.invoke('notifications-mark-all-read', panelTab));
-    document.addEventListener('keydown', event => {
-      if (event.key === 'Escape' && !panelEl.hidden) {
-        ipcRenderer.invoke('hide-notifications');
-      }
-    });
-    ipcRenderer.on('notifications-changed', (event, list) => {
-      notificationList = list;
-      renderPanel();
-    });
 
     // Ask the main process for the current state and draw it
     async function refreshView(newState) {
