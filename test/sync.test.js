@@ -369,6 +369,8 @@ describe('Sync: importing an export into the wiki', function() {
     // The ranges cover all page ids, 1 to MAX(page_id)
     expect(refreshRuns.map(args => [Number(args[3]), Number(args[2])]).sort((a, b) => a[0] - b[0]))
       .to.deep.equal(background._internal.pageRanges(10, background._internal.refreshProcessCount()));
+    // The page is told what is left to do, not which templates
+    expect(background.getStatus().pending).to.equal(null);
     // First the pages that use the imported template are marked as changed
     const touch = maintenanceLog().find(entry => entry.script === 'sql' && /UPDATE/.test(entry.file || ''));
     expect(touch.file).to.include(`lt_title = X'${Buffer.from('מידע_&_עוד').toString('hex')}'`);
@@ -450,6 +452,7 @@ describe('Sync: importing an export into the wiki', function() {
     await importExportFile(exportFile);
     expect(await waitFor(() => scripts().includes('refreshLinks'))).to.be.true;
     expect(background.getStatus().phase).to.equal('refreshLinks');
+    expect(background.getStatus().pending).to.include({ refreshLinks: true }).and.to.not.have.property('templates');
     // Below the wiki's own server
     const running = maintenanceLog().filter(entry => entry.script === 'refreshLinks');
     expect(running.length).to.be.above(0);

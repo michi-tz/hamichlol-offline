@@ -90,10 +90,17 @@ function pageRanges(maxId, count) {
 function getStatus() {
   const state = syncState.readState(dataPath());
   const phase = current ? current.phase : null;
+  // What is pending, without the list of templates (it can be long, and the
+  // page only needs to know that work is left)
+  let pending = null;
+  if (state.pending) {
+    const { templates, ...rest } = state.pending;
+    pending = rest;
+  }
   return {
     phase,
     label: phase ? PHASE_LABELS[phase] : null,
-    pending: state.pending,
+    pending,
     lastError: state.lastBackgroundError
   };
 }
