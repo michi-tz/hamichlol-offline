@@ -2,6 +2,11 @@
 // imported without updating their links (importDump.php --no-updates), so the
 // user can read them at once; afterwards, while the wiki runs, in this order:
 //
+//   dependents     pages that use an imported template or module are marked
+//                  as changed (page_touched), since importDump.php
+//                  --no-updates does not: refreshLinks then does them too,
+//                  and they show the template's new categories and links.
+//                  The templates and modules are listed in `pending.templates`.
 //   recentChanges  rebuildrecentchanges.php lists the imported revisions in
 //                  the recent changes.
 //   refreshLinks   refreshLinks.php fills the link tables (categories, "what
@@ -37,6 +42,7 @@ const syncState = require('./state');
 const MAX_REFRESH_PROCESSES = 4;
 
 const PHASE_LABELS = {
+  dependents: 'סימון הדפים שמשתמשים בתבניות שיובאו',
   recentChanges: 'בניית השינויים האחרונים (rebuildrecentchanges.php)',
   refreshLinks: 'עדכון הקישורים והקטגוריות (refreshLinks.php)',
   siteStats: 'עדכון מוני הדפים (initSiteStats.php)',
@@ -44,7 +50,11 @@ const PHASE_LABELS = {
 };
 
 // Everything an import leaves to do, as recorded in `pending`
-const ALL_PHASES = ['recentChanges', 'refreshLinks', 'siteStats', 'searchIndex'];
+const ALL_PHASES = ['dependents', 'recentChanges', 'refreshLinks', 'siteStats', 'searchIndex'];
+// Namespaces whose pages are transcluded: templates and Lua modules
+const TRANSCLUDED_NAMESPACES = [10, 828];
+// Titles per statement
+const TOUCH_BATCH = 500;
 
 // Emits 'change' when the work starts, moves to its next phase or ends
 const events = new EventEmitter();
@@ -134,6 +144,45 @@ async function maxPageId(job) {
   }
 }
 
+// Run `statements` (SQL, one per line, with /*_*/ for the table prefix) with
+// sql.php, which adds the prefix only to statements read from a file
+async function runSql(job, statements) {
+  const file = path.join(dataPath(), 'sync-statements.sql');
+  fs.writeFileSync(file, `${statements.join('\n')}\n`);
+  try {
+    return await runScript(job, 'sql', ['--json', file]);
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
+}
+
+// MediaWiki's timestamp of now: 20261202143000
+function mediaWikiTimestamp(date = new Date()) {
+  return date.toISOString().replace(/[-:T]/g, '').slice(0, 14);
+}
+
+// The statements that mark as changed every page using one of `templates`
+// ([[namespace, title in the database's form], ...]). The titles go in as
+// hexadecimal literals: no title can break the statement.
+function touchStatements(templates, now = mediaWikiTimestamp()) {
+  const statements = [];
+  for (let at = 0; at < templates.length; at += TOUCH_BATCH) {
+    const conditions = templates.slice(at, at + TOUCH_BATCH)
+      .map(([ns, title]) => `(lt_namespace = ${Number(ns)} AND lt_title = X'${Buffer.from(title, 'utf8').toString('hex')}')`);
+    statements.push(`UPDATE /*_*/page SET page_touched = '${now}' WHERE page_id IN ` +
+      `(SELECT tl_from FROM /*_*/templatelinks JOIN /*_*/linktarget ON lt_id = tl_target_id WHERE ${conditions.join(' OR ')});`);
+  }
+  return statements;
+}
+
+async function touchDependents(job) {
+  const { pending } = syncState.readState(dataPath());
+  const templates = (pending && pending.templates) || [];
+  if (templates.length > 0) {
+    await runSql(job, touchStatements(templates));
+  }
+}
+
 async function refreshLinks(job) {
   const maxId = await maxPageId(job);
   if (!maxId) {
@@ -152,6 +201,7 @@ async function refreshLinks(job) {
 }
 
 const PHASES = [
+  ['dependents', touchDependents],
   ['recentChanges', job => runScript(job, 'rebuildrecentchanges', [])],
   ['refreshLinks', refreshLinks],
   ['siteStats', job => runScript(job, 'initSiteStats', ['--update'])],
@@ -171,6 +221,9 @@ async function run(job) {
       syncState.updateState(dataPath(), state => {
         if (state.pending) {
           state.pending[phase] = false;
+          if (phase === 'dependents') {
+            state.pending.templates = [];
+          }
         }
       });
     }
@@ -243,4 +296,7 @@ serverManager.afterStop(() => {
   serversStopping = false;
 });
 
-module.exports = { events, start, stop, getStatus, isRunning, PHASE_LABELS, ALL_PHASES, _internal: { pageRanges, refreshProcessCount } };
+module.exports = {
+  events, start, stop, getStatus, isRunning, PHASE_LABELS, ALL_PHASES, TRANSCLUDED_NAMESPACES,
+  _internal: { pageRanges, refreshProcessCount, touchStatements, mediaWikiTimestamp }
+};

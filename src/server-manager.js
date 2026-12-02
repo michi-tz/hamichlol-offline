@@ -570,9 +570,26 @@ function phpProcessMarker() {
   return getPaths().mediaWikiPath;
 }
 
+// What tells a maintenance script of this app's wiki: the runner it was started with
+function maintenanceProcessMarker() {
+  return path.join(getPaths().mediaWikiPath, 'maintenance', 'run.php');
+}
+
 function writeRunState() {
   const { runStateFile } = getPaths();
   const state = { ...unresolvedRunState };
+  // Maintenance scripts (imports, the background work after them): a crash
+  // can leave them running too, writing to a database that is stopped under
+  // them at the next start
+  const scripts = [...maintenanceChildren]
+    .filter(child => child.pid && child.exitCode === null && child.signalCode === null)
+    .map(child => ({ pid: child.pid, exe: child.spawnfile, marker: maintenanceProcessMarker() }));
+  if (scripts.length > 0 || state.maintenance) {
+    state.maintenance = [...(state.maintenance || []), ...scripts];
+    if (state.maintenance.length === 0) {
+      delete state.maintenance;
+    }
+  }
   if (mysqlProcess) {
     state.mysql = { pid: mysqlProcess.pid, port: mysqlPort, exe: mysqlProcess.spawnfile, marker: dbProcessMarker() };
   }
@@ -732,6 +749,14 @@ async function stopLeftover(label, entry, gracefulStop) {
 async function cleanupStaleProcesses() {
   const state = readRunState();
   const unresolved = {};
+
+  // Maintenance scripts first, while their database still runs
+  const ownScripts = new Set([...maintenanceChildren].map(child => child.pid));
+  for (const script of Array.isArray(state.maintenance) ? state.maintenance : []) {
+    if (!ownScripts.has(script.pid) && !(await stopLeftover('maintenance script', script))) {
+      unresolved.maintenance = [...(unresolved.maintenance || []), script];
+    }
+  }
 
   const stalePhp = state.php;
   if (stalePhp && !(phpProcess && phpProcess.pid === stalePhp.pid) &&
@@ -1191,12 +1216,17 @@ async function readPhpReleases() {
 
 // readPhpReleases(), or null (logged) when the list cannot be used or offers
 // nothing newer than the pinned release
+// A server that limits the requests (429) is an error, not a list that cannot
+// be read: the pinned release is on the same server, and is not asked for at once
 async function latestPhpRelease() {
   try {
     const latest = await readPhpReleases();
     return systemTools.compareVersions(latest.version, DOWNLOADS.php.version) >= 0 ? latest : null;
   } catch (error) {
     console.error(`Could not read the list of PHP releases: ${error.message}`);
+    if (error instanceof RateLimitedError) {
+      throw error;
+    }
     return null;
   }
 }
@@ -1323,6 +1353,9 @@ async function downloadPhp() {
       }
       return getPaths().phpVersion;
     } catch (error) {
+      if (error instanceof RateLimitedError) {
+        throw error;
+      }
       console.error(`PHP ${latest.version} could not be downloaded (${error.message}); downloading PHP ${DOWNLOADS.php.version}`);
     }
   }
@@ -2165,7 +2198,11 @@ function startMaintenance(script, args, { label = script, onOutput, input } = {}
     input.pipe(child.stdin);
   }
   maintenanceChildren.add(child);
-  child.once('close', () => maintenanceChildren.delete(child));
+  writeRunState();
+  child.once('close', () => {
+    maintenanceChildren.delete(child);
+    writeRunState();
+  });
   let output = '';
   const collect = chunk => {
     const text = chunk.toString();

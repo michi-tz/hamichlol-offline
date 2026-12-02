@@ -78,6 +78,11 @@ function load() {
   if (loaded) {
     return;
   }
+  // Where the app may not reach the site (dev mode), a login kept on disk is
+  // not used: its token would be sent to the site
+  if (!config.canReachSite()) {
+    return;
+  }
   loaded = true;
   const file = accountFile();
   if (!file || !canEncrypt()) {
@@ -245,7 +250,16 @@ async function login() {
   const { server, port, result, settle } = await listenForCallback(state);
   const redirectUri = `http://127.0.0.1:${port}${CALLBACK_PATH}`;
   const timer = setTimeout(() => settle.failed(new Error('ההתחברות לא הושלמה בזמן. אפשר לנסות שוב')), LOGIN_TIMEOUT_MS);
-  pendingLogin = { cancel: () => settle.failed(Object.assign(new Error('ההתחברות בוטלה'), { cancelled: true })) };
+  // Cancelling counts also once the browser came back: the account is not
+  // kept while the code is being exchanged or the profile read
+  const attempt = { cancelled: false };
+  const cancelled = () => Object.assign(new Error('ההתחברות בוטלה'), { cancelled: true });
+  pendingLogin = {
+    cancel: () => {
+      attempt.cancelled = true;
+      settle.failed(cancelled());
+    }
+  };
   events.emit('change');
   try {
     const query = new URLSearchParams({
@@ -262,6 +276,9 @@ async function login() {
     const profile = await remote.restGet('/oauth2/resource/profile', { accessToken: tokens.accessToken });
     if (!profile || !profile.username) {
       throw new Error('האתר לא מסר את שם המשתמש');
+    }
+    if (attempt.cancelled) {
+      throw cancelled();
     }
     session = { username: profile.username, ...tokens };
     loggedOutReason = null;

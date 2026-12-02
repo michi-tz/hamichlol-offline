@@ -22,6 +22,7 @@
 //   apiRefuses the action API refuses every token (as for a blocked user),
 //              while the token endpoint still renews them
 //   noRefreshToken  tokens are issued without a refresh token
+//   delayMs    every answer of the token endpoint and the API waits this long
 //   tokenEndpointStatus  the token endpoint answers this HTTP status with a
 //              JSON error that is not an OAuth refusal (e.g. 404, 500)
 // `requests` lists what was asked: { method, path, params, auth }.
@@ -40,6 +41,7 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
     deny: false,
     expiresIn: 3600,
     tokenEndpointStatus: null,
+    delayMs: 0,
     apiRefuses: false,
     noRefreshToken: false,
     requests: [],
@@ -77,6 +79,10 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
     }
     const params = Object.fromEntries(req.method === 'POST' ? new URLSearchParams(body) : url.searchParams);
     site.requests.push({ method: req.method, path: url.pathname, params, auth: bearer(req), userAgent: req.headers['user-agent'] });
+
+    if (site.delayMs && (url.pathname.endsWith('/access_token') || url.pathname === '/w/api.php')) {
+      await new Promise(resolve => setTimeout(resolve, site.delayMs));
+    }
 
     if (site.blocked) {
       res.writeHead(403, { 'Content-Type': 'text/html; charset=UTF-8', 'cf-mitigated': 'challenge' });

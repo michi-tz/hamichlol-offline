@@ -232,6 +232,28 @@ describe('Sync: the account on the site', function() {
     expect(account.getStatus().loggedIn).to.be.true;
   });
 
+  it('should keep no account when the login is cancelled after the browser came back', async function() {
+    site.delayMs = 300;
+    const login = account.login().catch(e => e);
+    // The browser has come back; the code is being exchanged
+    expect(await waitFor(() => site.requests.some(request => request.path.endsWith('/oauth2/authorize')))).to.be.true;
+    await new Promise(resolve => setTimeout(resolve, 100));
+    account.cancelLogin();
+    const error = await login;
+    expect(error.cancelled).to.be.true;
+    expect(account.getStatus().loggedIn).to.be.false;
+    expect(fs.existsSync(path.join(tempDir, 'account.json'))).to.be.false;
+  });
+
+  it('should not use a kept login where the app may not reach the site (dev mode)', async function() {
+    await account.login();
+    configure({ canReachSite: () => false });
+    expect(account.getStatus()).to.include({ loggedIn: false });
+    expect(await account.accessToken().catch(e => e)).to.be.instanceOf(remote.AuthError);
+    configure();
+    expect(account.getStatus().loggedIn).to.be.true;
+  });
+
   it('should send no personal details to the site', async function() {
     remote.setUserAgent('HamichlolOffline/9.9 (desktop app)');
     await account.login();

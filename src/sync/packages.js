@@ -80,6 +80,14 @@ function openForImport(file) {
   return source;
 }
 
+// The imported templates and modules, as the database names them:
+// [[namespace, title without the namespace, spaces as underscores], ...]
+function transcludedTitles(pages) {
+  return pages
+    .filter(page => background.TRANSCLUDED_NAMESPACES.includes(page.ns))
+    .map(page => [page.ns, page.title.slice(page.title.indexOf(':') + 1).replace(/ /g, '_')]);
+}
+
 // Import the export in `file` into the local wiki, whose servers must run.
 // `onProgress(text)` hears what is being done. Resolves with
 // { pages, added, updated, version }: the pages in the file, those recorded
@@ -111,22 +119,31 @@ async function importExportFile(file, { onProgress = () => {} } = {}) {
   // import (recent changes, links, page counts, search) is background work.
   await background.stop();
   syncState.updateState(dataPath, state => {
+    const known = new Set(((state.pending && state.pending.templates) || []).map(entry => JSON.stringify(entry)));
+    for (const template of transcludedTitles(pages)) {
+      known.add(JSON.stringify(template));
+    }
     state.pending = {
       ...Object.fromEntries(background.ALL_PHASES.map(phase => [phase, true])),
+      // The templates and modules of this import and of earlier ones not yet seen to
+      templates: [...known].map(entry => JSON.parse(entry)),
       since: (state.pending && state.pending.since) || new Date().toISOString()
     };
   });
 
   onProgress(`מייבא ${pages.length.toLocaleString('he-IL')} דפים...`);
-  await serverManager.runMaintenance('importDump', ['--no-updates', '--no-local-users'], {
-    label: 'ייבוא הדפים (importDump.php)',
-    input: openForImport(file)
-  });
+  try {
+    await serverManager.runMaintenance('importDump', ['--no-updates', '--no-local-users'], {
+      label: 'ייבוא הדפים (importDump.php)',
+      input: openForImport(file)
+    });
+  } finally {
+    // Pages that use a template the import changed are not marked as changed
+    // (--no-updates): every cached page is thrown away, also after an import
+    // that failed half-way, which may have changed templates already
+    wikiSettings.invalidateCachedPages(mediaWikiPath);
+  }
   const recorded = syncState.recordPages(dataPath, pages);
-
-  // Pages that use a template the import changed are not marked as changed
-  // (--no-updates): every cached page is thrown away
-  wikiSettings.invalidateCachedPages(mediaWikiPath);
 
   syncState.updateState(dataPath, state => {
     state.imports.push({ file: path.basename(file), importedAt: new Date().toISOString(), generator: siteinfo.generator, pages: pages.length });
@@ -135,4 +152,4 @@ async function importExportFile(file, { onProgress = () => {} } = {}) {
   return { pages: pages.length, ...recorded, version };
 }
 
-module.exports = { importExportFile, checkSource, generatorVersion };
+module.exports = { importExportFile, checkSource, generatorVersion, transcludedTitles };

@@ -198,6 +198,12 @@ async function check() {
       notmessageunreadfirst: '1',
       notlimit: String(FETCH_LIMIT)
     });
+    // Logged out, or in as someone else, while the answer was on its way:
+    // nothing of it is shown or announced
+    const now = account.getStatus();
+    if (!now.loggedIn || now.username !== username) {
+      return;
+    }
     const state = userState(username);
     const grouped = (answer.query && answer.query.notifications) || {};
     items = SECTIONS.flatMap(section => ((grouped[section] && grouped[section].list) || [])

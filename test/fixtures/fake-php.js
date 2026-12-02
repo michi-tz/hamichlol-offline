@@ -53,10 +53,13 @@ const SYNC_SCRIPTS = ['importDump', 'initSiteStats', 'rebuildrecentchanges', 'sq
 function runSyncScript(script, scriptArgs) {
   const chunks = [];
   const finish = () => {
+    const lastArg = scriptArgs[scriptArgs.length - 1];
     const entry = {
       script,
       pid: process.pid,
       args: scriptArgs,
+      // The statements sql.php runs from a file
+      file: script === 'sql' && lastArg && fs.existsSync(lastArg) ? fs.readFileSync(lastArg, 'utf8') : null,
       dbPort: process.env.HAMICHLOL_DB_PORT || null,
       input: chunks.length ? Buffer.concat(chunks).toString('utf8') : null
     };

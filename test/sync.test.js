@@ -26,7 +26,7 @@ const { DOWNLOADS } = require('../src/versions');
 const serverManager = require('../src/server-manager');
 const { readExport, ExportParser, decodeEntities } = require('../src/sync/export-reader');
 const syncState = require('../src/sync/state');
-const { importExportFile, checkSource, generatorVersion } = require('../src/sync/packages');
+const { importExportFile, checkSource, generatorVersion, transcludedTitles } = require('../src/sync/packages');
 const background = require('../src/sync/background');
 
 const SITE_BASE = 'https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99';
@@ -240,6 +240,32 @@ describe('Sync: background work', function() {
     expect(pageRanges(100, 1)).to.deep.equal([[1, 100]]);
   });
 
+  it('should mark as changed the pages that use imported templates and modules, whatever their titles', function() {
+    const { touchStatements, mediaWikiTimestamp } = background._internal;
+    expect(mediaWikiTimestamp(new Date(Date.UTC(2026, 11, 2, 14, 30, 5)))).to.equal('20261202143005');
+    const [statement] = touchStatements([[10, "מידע_'; DROP TABLE page; --"], [828, 'Navbox']], '20261202143005');
+    expect(statement).to.equal(
+      "UPDATE /*_*/page SET page_touched = '20261202143005' WHERE page_id IN (SELECT tl_from FROM /*_*/templatelinks " +
+      'JOIN /*_*/linktarget ON lt_id = tl_target_id WHERE ' +
+      `(lt_namespace = 10 AND lt_title = X'${Buffer.from("מידע_'; DROP TABLE page; --").toString('hex')}') OR ` +
+      `(lt_namespace = 828 AND lt_title = X'${Buffer.from('Navbox').toString('hex')}'));`);
+    // In batches, one statement a line
+    const many = touchStatements(Array.from({ length: 1201 }, (unused, index) => [10, `T${index}`]));
+    expect(many).to.have.lengthOf(3);
+    for (const line of many) {
+      expect(line).to.not.include('\n');
+    }
+  });
+
+  it('should list the imported templates and modules as the database names them', function() {
+    expect(transcludedTitles([
+      { title: 'תבנית:מידע & עוד', ns: 10 },
+      { title: 'יחידה:Navbox/תצורה', ns: 828 },
+      { title: 'ירושלים', ns: 0 },
+      { title: 'קטגוריה:ערים', ns: 14 }
+    ])).to.deep.equal([[10, 'מידע_&_עוד'], [828, 'Navbox/תצורה']]);
+  });
+
   it('should leave one core to the wiki, and run at most four processes', function() {
     expect(refreshProcessCount(1)).to.equal(1);
     expect(refreshProcessCount(2)).to.equal(1);
@@ -343,7 +369,11 @@ describe('Sync: importing an export into the wiki', function() {
     // The ranges cover all page ids, 1 to MAX(page_id)
     expect(refreshRuns.map(args => [Number(args[3]), Number(args[2])]).sort((a, b) => a[0] - b[0]))
       .to.deep.equal(background._internal.pageRanges(10, background._internal.refreshProcessCount()));
-    // In order: recent changes, links, page counts (by the links), search
+    // First the pages that use the imported template are marked as changed
+    const touch = maintenanceLog().find(entry => entry.script === 'sql' && /UPDATE/.test(entry.file || ''));
+    expect(touch.file).to.include(`lt_title = X'${Buffer.from('מידע_&_עוד').toString('hex')}'`);
+    expect(maintenanceLog().indexOf(touch)).to.be.below(maintenanceLog().findIndex(entry => entry.script === 'refreshLinks'));
+    // Then in order: recent changes, links, page counts (by the links), search
     const order = scripts().filter(name => name !== 'sql' && name !== 'importDump');
     const firstOf = name => order.indexOf(name);
     expect(firstOf('rebuildrecentchanges')).to.equal(0);
@@ -471,6 +501,41 @@ describe('Sync: importing an export into the wiki', function() {
     expect(scripts().filter(name => name === 'rebuildrecentchanges')).to.have.lengthOf(2);
     expect(scripts()).to.include('initSiteStats');
     expect(state().pending).to.be.null;
+  });
+
+  it('should stop an import the app left running when it died, before the database at the next start', async function() {
+    // A separate process plays the app: it starts the servers and an import that
+    // hangs, and is killed
+    const { spawn } = require('child_process');
+    const script = `
+      process.env.DEV_MODE = 'false';
+      process.env.HAMICHLOL_USE_SYSTEM = 'false';
+      process.env.FAKE_PHP_HANG_SCRIPT = 'importDump';
+      const serverManager = require(${JSON.stringify(require.resolve('../src/server-manager'))});
+      const packages = require(${JSON.stringify(require.resolve('../src/sync/packages'))});
+      serverManager.setDataPath(${JSON.stringify(tempDir)});
+      serverManager.startServers().then(() => packages.importExportFile(${JSON.stringify(exportFile)})).catch(error => console.error(error.message));
+    `;
+    const app = spawn(process.execPath, ['-e', script], { stdio: 'ignore' });
+    try {
+      expect(await waitFor(() => scripts().includes('importDump'), 15000)).to.be.true;
+      expect(await waitFor(() => {
+        const state = JSON.parse(fs.readFileSync(serverManager.getPaths().runStateFile, 'utf8'));
+        return Array.isArray(state.maintenance) && state.maintenance.length === 1;
+      })).to.be.true;
+    } finally {
+      app.kill('SIGKILL');
+    }
+    await waitFor(() => !isAlive(app.pid));
+    const left = JSON.parse(fs.readFileSync(serverManager.getPaths().runStateFile, 'utf8'));
+    const importPid = left.maintenance[0].pid;
+    expect(isAlive(importPid)).to.be.true;
+
+    await serverManager.cleanupStaleProcesses();
+
+    expect(await waitFor(() => !isAlive(importPid))).to.be.true;
+    expect(await waitFor(() => !isAlive(left.mysql.pid))).to.be.true;
+    expect(fs.existsSync(serverManager.getPaths().runStateFile)).to.be.false;
   });
 
   it('should do nothing in the background for a wiki without pages', async function() {

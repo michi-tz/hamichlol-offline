@@ -331,6 +331,46 @@ ${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיוב
     expect(await history('ערך מיובא')).to.deep.equal(before);
   });
 
+  it('should give a page the categories of a template imported again without it', async function() {
+    const syncPackages = require('../../src/sync/packages');
+    const syncBackground = require('../../src/sync/background');
+    const syncState = require('../../src/sync/state');
+    const version = getStatus().tools.mediawiki.version;
+    const text = 'תבנית-מיובאת {{{1}}} [[קטגוריה:מתבנית מעודכנת]]';
+    // Only the template, in a newer revision that adds a category
+    const file = path.join(dataDir, 'תבנית בלבד.xml');
+    fs.writeFileSync(file, `<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0.11" xml:lang="he">
+  <siteinfo>
+    <sitename>המכלול</sitename>
+    <base>https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99</base>
+    <generator>MediaWiki ${version}</generator>
+  </siteinfo>
+  <page>
+    <title>תבנית:בדיקת ייבוא</title>
+    <ns>10</ns>
+    <id>5001</id>
+    <revision>
+      <id>90010</id>
+      <timestamp>2026-11-22T10:00:00Z</timestamp>
+      <contributor><username>עורך באתר</username><id>77</id></contributor>
+      <model>wikitext</model>
+      <format>text/x-wiki</format>
+      <text xml:space="preserve">${text}</text>
+      <sha1>${sha1Base36(text)}</sha1>
+    </revision>
+  </page>
+</mediawiki>
+`);
+
+    await syncPackages.importExportFile(file);
+    expect(await waitFor(() => !syncBackground.isRunning(), 240000), 'background work').to.be.true;
+    expect(syncState.readState(dataDir).lastBackgroundError).to.be.null;
+
+    // The page that uses it was not imported again, and still has the category
+    const members = await api(`action=query&list=categorymembers&cmtitle=${encodeURIComponent('קטגוריה:מתבנית מעודכנת')}`);
+    expect(members.query.categorymembers.map(member => member.title)).to.include('ערך מיובא');
+  });
+
   it('should keep a local edit current when an older revision of the site is imported after it', async function() {
     const syncPackages = require('../../src/sync/packages');
     const mediaWikiPath = getPaths().mediaWikiPath;

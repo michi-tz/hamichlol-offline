@@ -262,6 +262,17 @@ describe('Sync: notifications from the site', function() {
     expect(checks()).to.equal(after);
   });
 
+  it('should show and announce nothing of an answer that came after the user logged out', async function() {
+    site.notifications = [notification(1)];
+    site.delayMs = 300;
+    const checking = notifications.checkNow();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    account.logout();
+    await checking;
+    expect(announced).to.deep.equal([]);
+    expect(notifications.getStatus().items).to.deep.equal([]);
+  });
+
   it('should keep what was read and seen apart for each user', async function() {
     site.notifications = [notification(1)];
     await notifications.checkNow();

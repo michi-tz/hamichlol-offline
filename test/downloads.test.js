@@ -858,6 +858,18 @@ describe('Downloads', function() {
         expect(getStatus().downloaded).to.be.true;
       });
 
+      it('should not ask for the pinned release after the server limited the list', async function() {
+        DOWNLOADS.php.releases = `${baseUrl}/releases.json`;
+        limited.add('/releases.json');
+        // The pinned release on the same server as the list
+        DOWNLOADS.php.urls = [`${baseUrl}/php.zip`];
+
+        const error = await downloadAsWindows().catch(e => e);
+
+        expect(error.message).to.include('מגביל כרגע הורדות');
+        expect(requests).to.not.include('/php.zip');
+      });
+
       it('should fall back to the pinned release when the list cannot be read', async function() {
         DOWNLOADS.php.releases = `${baseUrl}/releases.json`;
 
