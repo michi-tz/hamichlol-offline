@@ -51,8 +51,12 @@ class NotificationsPanel {
   // the top again if it is there already
   show(window) {
     if (this.view && this.window === window) {
-      // Added again: a view added later (the wiki) would otherwise cover it
-      window.contentView.addChildView(this.view);
+      // Added again (which moves it to the top) only when a view added later
+      // (the wiki) covers it: re-adding takes the keyboard focus away
+      const children = window.contentView.children;
+      if (children[children.length - 1] !== this.view) {
+        window.contentView.addChildView(this.view);
+      }
       this.layout();
       return;
     }

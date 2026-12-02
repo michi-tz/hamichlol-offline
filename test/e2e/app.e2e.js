@@ -210,6 +210,35 @@ describe('Application window (dev mode)', function() {
     });
   }
 
+  // A small picture of each region of the window's content area, given as
+  // fractions [left, top, width, height]: its pixels scaled down to 24 x 24,
+  // as text, to tell whether the region changed; null where the screen cannot
+  // be read (see screenColors)
+  async function screenRegions(regions) {
+    const { execFileSync } = require('child_process');
+    if (!(await screenColors([[0.5, 0.5]]))) {
+      return null;
+    }
+    const area = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentBounds());
+    const file = path.join(dataDir, 'screen.png');
+    return regions.map(([fx, fy, fw, fh]) => {
+      const geometry = `${Math.round(area.width * fw)}x${Math.round(area.height * fh)}+${Math.round(area.x + area.width * fx)}+${Math.round(area.y + area.height * fy)}`;
+      const text = execFileSync('convert', [file, '-crop', geometry, '+repage', '-resize', '24x24!', '-depth', '8', 'txt:-'], { encoding: 'utf8' });
+      return text.split('\n').slice(1).map(line => (/#[0-9A-F]{6}/i.exec(line) || [''])[0]);
+    });
+  }
+  // How many of the small picture's pixels differ by more than a little
+  function changedPixels(before, after) {
+    const value = hex => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16));
+    return before.filter((pixel, index) => {
+      if (!pixel || !after[index]) {
+        return false;
+      }
+      const [a, b] = [value(pixel), value(after[index])];
+      return a.some((channel, at) => Math.abs(channel - b[at]) > 8);
+    }).length;
+  }
+
   const menuItem = id => app.evaluate(({ Menu }, itemId) => {
     const item = Menu.getApplicationMenu().getMenuItemById(itemId);
     return item ? { label: item.label, enabled: item.enabled } : null;
@@ -289,8 +318,14 @@ describe('Application window (dev mode)', function() {
       expect((await panelInfo()).bounds.y).to.equal(0);
       expect(await page.evaluate(() => document.querySelector('.setup').getBoundingClientRect().left)).to.equal(setupBefore);
 
+      await page.evaluate(() => require('electron').ipcRenderer.invoke('hide-notifications'));
       await page.click('#startServersBtn');
       const shown = await wikiView();
+      // The left and right strips of the window, before the panel opens over the wiki
+      const strips = [[0.02, 0.2, 0.25, 0.6], [0.73, 0.2, 0.25, 0.6]];
+      const before = await screenRegions(strips);
+      await page.evaluate(() => require('electron').ipcRenderer.invoke('show-notifications', 'alert'));
+      await panelPage();
       // The wiki fills the window; the panel lies over it, below the bar
       expect(shown.bounds).to.deep.equal({ x: 0, y: 48, width: shown.contentSize[0], height: shown.contentSize[1] - 48 });
       for (let i = 0; i < 50 && !(await panelInfo()).topmost; i++) {
@@ -300,12 +335,19 @@ describe('Application window (dev mode)', function() {
       expect(over).to.include({ topmost: true });
       expect(over.bounds.y).to.equal(48);
       expect(over.bounds.width).to.equal(380);
-      const colors = await screenColors([[0.05, 0.5], [0.95, 0.5]]);
-      if (colors) {
-        // At the left the panel (white), at the right the wiki (white): the
-        // page's grey background shows nowhere
-        expect(colors, 'the page behind the views').to.not.include('#F4F6FA');
+      // On the screen: the left of the window changed (the panel is there,
+      // over the wiki), its right did not (the wiki, as it was)
+      const after = await screenRegions(strips);
+      if (before && after) {
+        expect(changedPixels(before[0], after[0]), 'pixels changed at the left').to.be.above(5);
+        expect(changedPixels(before[1], after[1]), 'pixels changed at the right').to.equal(0);
       }
+      // The keyboard stays in the panel when the state is updated
+      await page.evaluate(() => require('electron').ipcRenderer.invoke('notifications-check'));
+      await page.waitForTimeout(200);
+      expect(await app.evaluate(({ BrowserWindow, WebContentsView }) =>
+        BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
+          child.webContents.getURL().endsWith('/panel.html')).webContents.isFocused())).to.be.true;
 
       await page.click('#stopServersBtn');
       await page.waitForFunction(() => !document.body.classList.contains('wiki-mode'));

@@ -486,8 +486,11 @@ function closeNotifications() {
   }
   panel.open = false;
   notificationsPanel.hide();
+  // The keyboard back to what the panel lay over
   if (wikiView.isShown()) {
     wikiView.focus();
+  } else if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.focus();
   }
   syncState();
 }
