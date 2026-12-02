@@ -342,6 +342,8 @@ describe('Application window (dev mode)', function() {
         expect(changedPixels(before[0], after[0]), 'pixels changed at the left').to.be.above(5);
         expect(changedPixels(before[1], after[1]), 'pixels changed at the right').to.equal(0);
       }
+      // On opening, the keyboard is in the panel, but no tab is marked as focused
+      expect(await inPanel("document.activeElement.id")).to.equal('notificationsPanel');
       // The keyboard stays in the panel when the state is updated
       await page.evaluate(() => require('electron').ipcRenderer.invoke('notifications-check'));
       await page.waitForTimeout(200);

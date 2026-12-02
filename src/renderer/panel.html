@@ -31,6 +31,7 @@
       background: var(--surface);
     }
     /* The view is as wide as the panel (PANEL_WIDTH in src/notifications-panel.js) */
+    .side-panel:focus { outline: none; }
     .side-panel {
       position: absolute;
       inset: 0;
@@ -91,7 +92,7 @@
   </style>
 </head>
 <body>
-  <aside class="side-panel" id="notificationsPanel" aria-labelledby="panelTitle">
+  <aside class="side-panel" id="notificationsPanel" aria-labelledby="panelTitle" tabindex="-1">
     <div class="panel-header">
       <h2 id="panelTitle">מאתר המכלול</h2>
       <button type="button" class="panel-close" id="panelCloseBtn" aria-label="סגירה" title="סגירה (Esc)">✕</button>
@@ -216,7 +217,9 @@
       panelTab = tab;
       notificationList = list;
       renderPanel();
-      panelTabs[panelTab].focus();
+      // The keyboard goes to the panel (Esc closes it, Tab reaches the tabs),
+      // without marking a tab as focused as if it were reached with the keyboard
+      document.getElementById('notificationsPanel').focus();
     });
   </script>
 </body>
