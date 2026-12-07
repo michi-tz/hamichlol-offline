@@ -457,7 +457,8 @@ describe('Application window (dev mode)', function() {
   describe('The local edits waiting to be uploaded', function() {
     this.timeout(120000);
     const EXPERIMENTS = 'משתמש:מוטי בוט/ניסויים';
-    const SCREENS = '/tmp/claude-0/s/045130840774/scratchpad/outbox-screens';
+    // Where the pictures of the screen go, for people to look at; none when unset
+    const SCREENS = process.env.HAMICHLOL_E2E_SCREENSHOTS || null;
     let site;
     let wikiFile;
 
@@ -476,7 +477,8 @@ describe('Application window (dev mode)', function() {
         { id: 501, page: 5, parent: 500, timestamp: '20261205130000', local: true, comment: 'תיקון', text: 'תל אביב-יפו היא עיר בחוף הים.' }
       ],
       // What a diff must never bring into the screen
-      compareExtra: '<tr><td colspan="4" class="diff-context"><img src="x" onerror="window.injected=1"><script>window.injected=2</script><a href="https://evil.example/">קישור זר</a><style>body{display:none}</style></td></tr>'
+      compareExtra: '<tr><td colspan="4" class="diff-context" onclick="alert(1)" style="color:red" id="x"><img src="x" onerror="window.injected=1">' +
+        '<script>window.injected=2</script><a href="https://evil.example/">קישור זר</a><style>body{display:none}</style></td></tr>'
     });
 
     // An installed wiki of the fake programs, in the data folder the app is
@@ -542,6 +544,34 @@ describe('Application window (dev mode)', function() {
       return index === -1 ? null : { bounds: children[index].getBounds(), topmost: index === children.length - 1, contentSize: window.getContentSize() };
     });
 
+    // Every element in `selector` of the screen, and its attributes, must be
+    // what the screen's sanitizer allows (or the table it builds around them)
+    const foreignMarkup = (screen, selector) => screen.evaluate(where => {
+      const allowed = { TABLE: ['class'], COLGROUP: [], COL: ['class'], THEAD: [], TBODY: [], TR: [], TH: ['colspan'], TD: ['colspan', 'class'], DIV: ['class'], SPAN: ['class'], DEL: ['class'], INS: ['class'], BR: [] };
+      const found = [];
+      for (const node of document.querySelectorAll(`${where} *`)) {
+        if (!Object.prototype.hasOwnProperty.call(allowed, node.tagName) || node.namespaceURI !== 'http://www.w3.org/1999/xhtml') {
+          found.push(node.tagName);
+          continue;
+        }
+        for (const attribute of node.attributes) {
+          if (!allowed[node.tagName].includes(attribute.name)) {
+            found.push(`${node.tagName}[${attribute.name}]`);
+          }
+        }
+        for (const name of node.classList) {
+          if (!/^(diff|diffchange)[a-z-]*$/.test(name)) {
+            found.push(`${node.tagName}.${name}`);
+          }
+        }
+        const span = node.getAttribute('colspan');
+        if (span !== null && !/^[1-4]$/.test(span)) {
+          found.push(`${node.tagName}[colspan=${span}]`);
+        }
+      }
+      return found;
+    }, selector);
+
     async function openScreen() {
       await clickMenuItem('outbox');
       const screen = await panelPage('outbox.html');
@@ -554,6 +584,8 @@ describe('Application window (dev mode)', function() {
 
     async function saveScreenshot(name) {
       fs.mkdirSync(SCREENS, { recursive: true });
+      // Drawn: the last state update reached the page
+      await page.waitForTimeout(300);
       const png = await app.evaluate(async ({ BrowserWindow, WebContentsView }) => {
         const view = BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
           child.webContents.getURL().endsWith('/outbox.html'));
@@ -631,17 +663,28 @@ describe('Application window (dev mode)', function() {
       expect(await screen.isDisabled('#uploadBtn')).to.be.true;
       expect(await screen.textContent('#blockedText')).to.include('יש להתחבר');
 
+      // No Node.js in it: only the calls of its preload
+      expect(await screen.evaluate(() => [typeof require, typeof process, typeof window.outboxApi.upload, typeof window.outboxApi.send])).to.deep.equal(['undefined', 'undefined', 'function', 'undefined']);
+
       // The diff, from the local wiki, without anything else it held
       await screen.click(entry('ירושלים'));
       await screen.waitForSelector('table.diff td.diff-addedline');
       expect(await screen.textContent('table.diff')).to.include('במהלך ההיסטוריה נכבשה פעמים רבות').and.to.include('קישור זר');
-      expect(await screen.$$('table.diff img, table.diff script, table.diff a, table.diff style, img, script:not([src])')).to.have.lengthOf(0);
-      expect(await screen.evaluate(() => window.injected)).to.be.undefined;
+      expect(await foreignMarkup(screen, '#detailBody')).to.deep.equal([]);
+      expect(await screen.$$('script:not([src]), img, a, body style')).to.have.lengthOf(0);
 
       // Logged in from the screen
       await screen.click('#loginBtn');
       await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
       await screen.check(`${entry(EXPERIMENTS)} input`);
+      // Logged out and in again meanwhile: the choice stays, only the box is off
+      await clickMenuItem('account');
+      await screen.waitForSelector('#blockedNotice', { state: 'visible' });
+      expect(await screen.$eval(`${entry(EXPERIMENTS)} input`, box => [box.checked, box.disabled])).to.deep.equal([true, true]);
+      expect(await screen.isDisabled('#uploadBtn')).to.be.true;
+      await screen.click('#loginBtn');
+      await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
+      expect(await screen.$eval(`${entry(EXPERIMENTS)} input`, box => [box.checked, box.disabled])).to.deep.equal([true, false]);
       await screen.click('#uploadBtn');
       await screen.waitForFunction(() => /הועלתה/.test(document.getElementById('resultList').textContent));
       const asked = (await app.evaluate(() => global.messages)).find(message => message.title === 'העלאה לאתר המכלול');
@@ -680,7 +723,52 @@ describe('Application window (dev mode)', function() {
       }
     });
 
+    it('should rebuild a diff from its allowlist alone, whatever it holds', async function() {
+      await launch(env(), [RESOLVE]);
+      await startWithEdits();
+      const screen = await openScreen();
+      const hostile = [
+        '<tr><td class="diff-marker evil x-diff" data-marker="−" onclick="alert(1)" onmouseover="alert(2)" style="background:url(https://evil.example/)" id="a" title="t" tabindex="1">א</td>' +
+          '<td colspan="99" class="diff-deletedline"><div class="evil diff-x" style="position:fixed" id="b"><del class="diffchange" onclick="x()">ב</del></div></td>' +
+          '<td colspan="2" class="diff-addedline"><ins class="diffchange-inline" data-x="1">ג</ins><span class="mw-diff-movedpara-left">ד</span></td></tr>',
+        '<tr><td><svg onload="alert(1)"><a href="https://evil.example/"><text>ה</text></a></svg><math><mi>ו</mi></math>' +
+          '<form action="https://evil.example/"><input name="x" value="ז"><button>ח</button><select><option>ט</option></select><textarea>י</textarea></form>' +
+          '<iframe src="https://evil.example/"></iframe><object data="x"></object><embed src="x"><video src="x"></video>' +
+          '<a href="javascript:alert(1)">כ</a><base href="https://evil.example/"><link rel="stylesheet" href="https://evil.example/s.css"><meta http-equiv="refresh" content="0">' +
+          '<template><img src="x"></template><noscript><img src="x"></noscript><img src="x" onerror="alert(1)"></td>' +
+          '<td data-marker="<b>ל</b>" colspan="1">מ</td><td data-marker="+">נ</td></tr>'
+      ].join('');
+      const result = await screen.evaluate(html => {
+        const { table, rows } = window.OutboxDiff.diffTable(html);
+        const holder = document.createElement('div');
+        holder.id = 'sanitizerCheck';
+        holder.append(table);
+        document.body.append(holder);
+        const empty = window.OutboxDiff.diffTable('');
+        const broken = window.OutboxDiff.diffTable('<div>לא שורות</div><p>');
+        return { rows, text: table.tBodies[0].textContent, emptyRows: empty.rows, brokenRows: broken.rows, cells: [...table.tBodies[0].querySelectorAll('td')].map(cell => cell.outerHTML) };
+      }, hostile);
+      expect(await foreignMarkup(screen, '#sanitizerCheck')).to.deep.equal([]);
+      expect(result.rows).to.equal(2);
+      // Text stays text; the markup of a marker too; what the dropped elements held is gone
+      expect(result.text).to.include('א').and.to.include('ב').and.to.include('ג').and.to.include('ד').and.to.include('כ').and.to.include('מ');
+      expect(result.text).to.not.include('<b>');
+      expect(result.cells).to.include('<td>+נ</td>');
+      expect(result.cells[0]).to.equal('<td class="diff-marker">−א</td>');
+      expect(result.cells[1]).to.equal('<td class="diff-deletedline"><div class="diff-x"><del class="diffchange">ב</del></div></td>');
+      for (const gone of ['ה', 'ו', 'ז', 'ח', 'ט', 'י']) {
+        expect(result.text, gone).to.not.include(gone);
+      }
+      expect(await screen.$$('#sanitizerCheck svg, #sanitizerCheck math, #sanitizerCheck form, #sanitizerCheck iframe, #sanitizerCheck a, #sanitizerCheck img')).to.have.lengthOf(0);
+      // No rows: the screen says there is nothing to show, not an empty table
+      expect([result.emptyRows, result.brokenRows]).to.deep.equal([0, 0]);
+    });
+
     it('should take pictures of the screen for people to see', async function() {
+      if (!SCREENS) {
+        // Only when asked for, into the folder named
+        this.skip();
+      }
       // Sharper than the screen of the tests, and a window that fits it
       await launch(env(), [RESOLVE, '--force-device-scale-factor=1.5']);
       await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1060, 650));

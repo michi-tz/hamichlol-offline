@@ -30,7 +30,8 @@ class OverlayView {
   // `page`: the file of renderer/ it shows; `bounds({ width, height, top,
   // mirrored })`: where it goes in the window's content area; `mirrored()`:
   // whether the window is laid out right to left; `top()`: how much of the
-  // window's top it leaves free (the wiki bar)
+  // window's top it leaves free (the wiki bar); `webPreferences`: over the
+  // default (Node.js in the page, as the app's own page has it)
   constructor({ page, bounds = belowBarBounds, mirrored = () => false, top = () => 0, webPreferences = {} }) {
     this.page = page;
     this.bounds = bounds;
@@ -68,7 +69,9 @@ class OverlayView {
     this.view = view;
     this.window = window;
     const contents = view.webContents;
-    // Nothing opens inside it: what it links to opens in the system browser
+    // Nothing opens from it, in it or in a window of its own: a new window is
+    // denied, and a navigation away from its page is stopped. (What it sends
+    // to the system browser, it asks the main process for.)
     contents.setWindowOpenHandler(() => ({ action: 'deny' }));
     contents.on('will-navigate', event => event.preventDefault());
     view.setBackgroundColor(BACKGROUND);

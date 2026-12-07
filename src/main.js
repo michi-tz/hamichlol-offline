@@ -52,11 +52,19 @@ const notificationsPanel = new NotificationsPanel({
 
 // The screen of the local edits, laid over the whole window below the bar:
 // a diff needs the width
+// It shows what comes from the wiki (titles, texts, and the structure of its
+// diff): its page gets no Node.js, only the channels its preload passes on.
 const outboxView = new OverlayView({
   page: 'outbox.html',
   bounds: belowBarBounds,
   mirrored: () => isRightToLeft(app.isReady() ? app.getLocale() : 'he'),
-  top: () => (wikiView.isShown() ? WIKI_BAR_HEIGHT : 0)
+  top: () => (wikiView.isShown() ? WIKI_BAR_HEIGHT : 0),
+  webPreferences: {
+    nodeIntegration: false,
+    contextIsolation: true,
+    sandbox: true,
+    preload: path.join(__dirname, 'outbox-preload.js')
+  }
 });
 
 const wikiView = new WikiView({
@@ -327,6 +335,15 @@ function syncState() {
   } else {
     wikiView.hide();
   }
+  // The screen of the local edits goes with the wiki: over the app page it
+  // would hide the buttons that start the servers again
+  if (outboxScreen.open && !status.running) {
+    outboxScreen.open = false;
+    outboxView.hide();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.focus();
+    }
+  }
   // Kept above the wiki, and below the bar while the wiki is shown
   if (panel.open && notificationsPanel.isShown() && mainWindow && !mainWindow.isDestroyed()) {
     notificationsPanel.show(mainWindow);
@@ -348,8 +365,12 @@ function updateWindowTitle() {
   mainWindow.setTitle(title ? `${title} – ${APP_NAME}` : APP_NAME);
 }
 
-// The web page the view commands act on: the wiki while it is shown
+// The web page the view commands act on: the screen of the local edits while
+// it is open (it covers the wiki), else the wiki while it is shown
 function targetContents() {
+  if (outboxScreen.open && outboxView.webContents && !outboxView.webContents.isDestroyed()) {
+    return outboxView.webContents;
+  }
   if (wikiView.isShown()) {
     return wikiView.webContents;
   }
@@ -594,9 +615,9 @@ function sendOutbox() {
 }
 
 // Open the screen over the main window (closing the notifications panel), and
-// look for the edits again
+// look for the edits again. Only while the wiki runs (see syncState).
 function openOutbox() {
-  if (!mainWindow || mainWindow.isDestroyed()) {
+  if (!mainWindow || mainWindow.isDestroyed() || !getStatus().running) {
     return;
   }
   closeNotifications({ refocus: false });
@@ -633,18 +654,27 @@ function invalidTitle() {
   return { success: false, error: 'אין בדף הזה עריכה מקומית שממתינה להעלאה' };
 }
 
-// Upload the edits `titles` the user chose, after asking. Only edits that can
-// be uploaded, and may be, are taken: never a conflict.
-async function uploadFromScreen(titles) {
-  if (!Array.isArray(titles) || titles.length === 0 || titles.length > 500) {
+// Upload the edits the user chose, after asking: `chosen` is
+// [{ title, localRev }], the revisions the screen showed. Only edits that can
+// be uploaded, and may be, are taken (never a conflict), and only at the
+// revision chosen: the page may have been edited again since.
+async function uploadFromScreen(chosen) {
+  if (!Array.isArray(chosen) || chosen.length === 0 || chosen.length > 500) {
     return { success: false, error: 'לא נבחרו עריכות להעלאה' };
   }
   const entries = outbox.getStatus().entries;
-  const chosen = [...new Set(titles)];
-  for (const title of chosen) {
-    const entry = typeof title === 'string' ? entries.find(item => item.title === title) : null;
+  const items = [];
+  for (const item of chosen) {
+    const { title, localRev } = item && typeof item === 'object' && !Array.isArray(item) ? item : {};
+    const entry = typeof title === 'string' && Number.isInteger(localRev) ? entries.find(candidate => candidate.title === title) : null;
     if (!entry || !entry.uploadable || !entry.allowed) {
       return { success: false, error: entry ? `אי אפשר להעלות את העריכה בדף ${entry.title}` : 'אין בדף הזה עריכה מקומית שממתינה להעלאה' };
+    }
+    if (entry.localRev !== localRev) {
+      return { success: false, error: `העריכה בדף ${entry.title} השתנתה מאז שנבחרה. יש לעיין בה שוב` };
+    }
+    if (!items.some(other => other.title === title)) {
+      items.push({ title, localRev });
     }
   }
   if (outboxScreen.uploading) {
@@ -654,11 +684,24 @@ async function uploadFromScreen(titles) {
   if (!loggedIn) {
     return { success: false, error: 'יש להתחבר לאתר לפני העלאת עריכות' };
   }
+  // Taken before asking: a second request meanwhile is refused, not asked again
+  outboxScreen.uploading = true;
+  sendOutbox();
+  try {
+    return await confirmAndUpload(items, username);
+  } finally {
+    outboxScreen.uploading = false;
+    sendOutbox();
+  }
+}
+
+async function confirmAndUpload(items, username) {
+  const titles = items.map(item => item.title);
   const { response } = await showMessage({
     type: 'question',
     title: 'העלאה לאתר המכלול',
-    message: chosen.length === 1 ? 'להעלות עריכה אחת לאתר המכלול?' : `להעלות ${chosen.length} עריכות לאתר המכלול?`,
-    detail: `העריכות יעלו לאתר בשם המשתמש ${username}, ויופיעו בו מיד.\n\n${chosen.join('\n')}`,
+    message: titles.length === 1 ? 'להעלות עריכה אחת לאתר המכלול?' : `להעלות ${titles.length} עריכות לאתר המכלול?`,
+    detail: `העריכות יעלו לאתר בשם המשתמש ${username}, ויופיעו בו מיד.\n\n${titles.join('\n')}`,
     buttons: ['העלה', 'ביטול'],
     defaultId: 1,
     cancelId: 1,
@@ -667,12 +710,11 @@ async function uploadFromScreen(titles) {
   if (response !== 0) {
     return { success: false, cancelled: true };
   }
-  outboxScreen.uploading = true;
   outboxScreen.results = {};
   outboxScreen.error = null;
   sendOutbox();
   try {
-    const results = await outbox.upload(chosen, {
+    const results = await outbox.upload(items, {
       onProgress: result => {
         outboxScreen.results = { ...outboxScreen.results, [result.title]: result };
         sendOutbox();
@@ -682,9 +724,6 @@ async function uploadFromScreen(titles) {
   } catch (error) {
     outboxScreen.error = error.message;
     return { success: false, error: error.message };
-  } finally {
-    outboxScreen.uploading = false;
-    sendOutbox();
   }
 }
 
@@ -781,6 +820,11 @@ async function chooseAndImportFile() {
   return result;
 }
 
+function onWiki(command) {
+  closeOutbox({ refocus: false });
+  return command();
+}
+
 const menuActions = {
   start: () => operations.start(),
   stop: () => operations.stop(),
@@ -794,11 +838,13 @@ const menuActions = {
   showNotifications: () => (panel.open ? closeNotifications() : openNotifications()),
   showOutbox: () => (outboxScreen.open ? closeOutbox() : openOutbox()),
   quit: () => app.quit(),
-  wikiHome: () => wikiView.goHome(),
-  wikiBack: () => wikiView.goBack(),
-  wikiForward: () => wikiView.goForward(),
-  wikiReload: () => wikiView.reload(),
-  wikiOpenExternal: () => wikiView.openInBrowser(),
+  // The wiki's own commands: the screen of the local edits, which covers the
+  // wiki, closes first, so they never act on a page the user cannot see
+  wikiHome: () => onWiki(() => wikiView.goHome()),
+  wikiBack: () => onWiki(() => wikiView.goBack()),
+  wikiForward: () => onWiki(() => wikiView.goForward()),
+  wikiReload: () => onWiki(() => wikiView.reload()),
+  wikiOpenExternal: () => onWiki(() => wikiView.openInBrowser()),
   zoomIn: () => changeZoom(ZOOM_STEP),
   zoomOut: () => changeZoom(-ZOOM_STEP),
   zoomReset: () => changeZoom(null),
@@ -861,16 +907,32 @@ if (app.requestSingleInstanceLock()) {
 // IPC handlers for communication with renderer process
 ipcMain.handle('get-status', () => currentState());
 
+// Channels only some pages of the app may use: `handler` runs only for a
+// request from one of the web contents `senders()` gives; any other is refused
+function handleFrom(senders, channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    const sender = event && event.sender;
+    if (!sender || !senders().includes(sender)) {
+      throw new Error(`${channel}: not available to this page`);
+    }
+    return handler(event, ...args);
+  });
+}
+// The app's own page and the notifications panel
+const appPages = () => [mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null, notificationsPanel.webContents].filter(Boolean);
+// The screen of the local edits alone
+const outboxPage = () => [outboxView.webContents].filter(Boolean);
+
 // The side panel of the notifications, and the icons of the wiki bar
-ipcMain.handle('show-notifications', (event, tab) => openNotifications(tab === 'message' ? 'message' : 'alert'));
-ipcMain.handle('hide-notifications', () => closeNotifications());
-ipcMain.handle('notifications-state', () => notifications.getStatus());
-ipcMain.handle('panel-state', () => panelState());
-ipcMain.handle('notifications-check', () => notifications.checkNow().then(() => notifications.getStatus()));
-ipcMain.handle('notifications-mark-all-read', (event, section) => notifications.markAllRead(section === 'message' || section === 'alert' ? section : null));
+handleFrom(appPages, 'show-notifications', (event, tab) => openNotifications(tab === 'message' ? 'message' : 'alert'));
+handleFrom(appPages, 'hide-notifications', () => closeNotifications());
+handleFrom(appPages, 'notifications-state', () => notifications.getStatus());
+handleFrom(appPages, 'panel-state', () => panelState());
+handleFrom(appPages, 'notifications-check', () => notifications.checkNow().then(() => notifications.getStatus()));
+handleFrom(appPages, 'notifications-mark-all-read', (event, section) => notifications.markAllRead(section === 'message' || section === 'alert' ? section : null));
 // Open a notification in the system browser (only pages of the site; see
 // notifications.toItem) and mark it read
-ipcMain.handle('notifications-open', async (event, id) => {
+handleFrom(appPages, 'notifications-open', async (event, id) => {
   const item = notifications.find(id);
   if (!item) {
     return false;
@@ -910,17 +972,20 @@ ipcMain.handle('wiki-navigate', (event, where) => {
   if (Object.prototype.hasOwnProperty.call(commands, where)) {
     commands[where]();
   }
-  wikiView.focus();
+  // Not under the screen of the local edits (the commands close it)
+  if (!outboxScreen.open) {
+    wikiView.focus();
+  }
   return wikiView.describe();
 });
 
-// The screen of the local edits waiting to be uploaded. Titles from it must be
-// the titles of edits in the list.
-ipcMain.handle('show-outbox', () => openOutbox());
-ipcMain.handle('hide-outbox', () => closeOutbox());
-ipcMain.handle('outbox-state', () => outboxScreenState());
-ipcMain.handle('outbox-scan', () => outbox.scan().then(() => ({ success: true }), error => ({ success: false, error: error.message })));
-ipcMain.handle('outbox-describe', async (event, value) => {
+// The screen of the local edits waiting to be uploaded (opened from the menu).
+// Only its page may use these; titles from it must be the titles of edits in
+// the list. The channels without arguments ignore any they are given.
+handleFrom(outboxPage, 'hide-outbox', () => closeOutbox());
+handleFrom(outboxPage, 'outbox-state', () => outboxScreenState());
+handleFrom(outboxPage, 'outbox-scan', () => outbox.scan().then(() => ({ success: true }), error => ({ success: false, error: error.message })));
+handleFrom(outboxPage, 'outbox-describe', async (event, value) => {
   const title = entryTitle(value);
   if (!title) {
     return invalidTitle();
@@ -931,10 +996,10 @@ ipcMain.handle('outbox-describe', async (event, value) => {
     return { success: false, error: error.message };
   }
 });
-ipcMain.handle('outbox-upload', (event, titles) => uploadFromScreen(titles));
-ipcMain.handle('outbox-discard', (event, title) => discardFromScreen(title));
+handleFrom(outboxPage, 'outbox-upload', (event, chosen) => uploadFromScreen(chosen));
+handleFrom(outboxPage, 'outbox-discard', (event, title) => discardFromScreen(title));
 // The local text, for the user to merge by hand on the site
-ipcMain.handle('outbox-copy', async (event, value) => {
+handleFrom(outboxPage, 'outbox-copy', async (event, value) => {
   const title = entryTitle(value);
   if (!title) {
     return invalidTitle();
@@ -947,7 +1012,7 @@ ipcMain.handle('outbox-copy', async (event, value) => {
   }
 });
 // The page on the site, in the system browser (only an address of the site)
-ipcMain.handle('outbox-open-site', async (event, value) => {
+handleFrom(outboxPage, 'outbox-open-site', async (event, value) => {
   const title = entryTitle(value);
   const url = title ? site.pageUrl(title) : null;
   if (!url || !site.isSiteUrl(url)) {
@@ -956,4 +1021,4 @@ ipcMain.handle('outbox-open-site', async (event, value) => {
   await shell.openExternal(url);
   return { success: true };
 });
-ipcMain.handle('outbox-login', () => loginToSite());
+handleFrom(outboxPage, 'outbox-login', () => loginToSite());

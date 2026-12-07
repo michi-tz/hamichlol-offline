@@ -504,7 +504,8 @@ describe('Sync: local edits waiting to be uploaded', function() {
       await outbox.scan();
       await outbox.discard('ירושלים');
       expect(entries()).to.not.have.property('ירושלים');
-      expect(syncState.readOutbox(tempDir).dismissed).to.deep.equal({ 'ירושלים': { localRev: 101, pageId: 1 } });
+      // By its page, not its title
+      expect(syncState.readOutbox(tempDir).dismissed).to.deep.equal({ 1: [101] });
 
       await outbox.scan();
       expect(entries()).to.not.have.property('ירושלים');
@@ -532,8 +533,100 @@ describe('Sync: local edits waiting to be uploaded', function() {
         status: 'pending',
         includesDiscarded: true
       });
-      // The page moved on: the given-up edit is forgotten
+      // Still kept out: the page's current revision is still one made here
+      expect(syncState.readOutbox(tempDir).dismissed).to.deep.equal({ 1: [101] });
+    });
+
+    it('should not bring a given-up edit back when another page given up on under its title goes, and its own page comes back', async function() {
+      await outbox.scan();
+      // Page 1 deleted here; a new page made here takes its title
+      const first = page(1);
+      wiki.pages = wiki.pages.filter(entry => entry.id !== 1);
+      wiki.pages.push({ id: 9, ns: 0, title: 'ירושלים', latest: 900 });
+      wiki.revisions.push({ id: 900, page: 9, parent: 0, timestamp: '20261206100000', local: true, comment: 'דף אחר', text: 'אחר' });
+      writeWiki();
+      await outbox.scan();
+      expect(entries()['ירושלים']).to.deep.include({ localRev: 101, pageState: 'pageReplaced' });
+      await outbox.discard('ירושלים');
+      await outbox.scan();
+      expect(entries()['ירושלים']).to.deep.include({ localRev: 900, pageId: 9, base: null, includesDiscarded: false });
+      await outbox.discard('ירושלים');
+      expect(syncState.readOutbox(tempDir).dismissed).to.deep.equal({ 1: [101], 9: [900] });
+
+      // Page 9 deleted, page 1 undeleted: its edit was given up on
+      wiki.pages = wiki.pages.filter(entry => entry.id !== 9);
+      wiki.pages.push(first);
+      writeWiki();
+      await outbox.scan();
+      expect(entries()).to.not.have.property('ירושלים');
+    });
+
+    it('should say a later edit takes the given-up changes along when the page was moved away and back meanwhile', async function() {
+      await outbox.scan();
+      await outbox.discard('ירושלים');
+      // Moved away: a null revision made here, and a redirect made here left under the title
+      page(1).title = 'ירושלים_העתיקה';
+      addRevision(1, { id: 102, timestamp: '20261206100000', comment: 'העברה', text: 'עריכה מקומית' });
+      wiki.pages.push({ id: 10, ns: 0, title: 'ירושלים', latest: 1000 });
+      wiki.revisions.push({ id: 1000, page: 10, parent: 0, timestamp: '20261206100000', local: true, text: '#הפניה [[ירושלים העתיקה]]' });
+      writeWiki();
+      await outbox.scan();
+      expect(entries()['ירושלים העתיקה']).to.deep.include({ localRev: 102, includesDiscarded: true });
+      expect(entries()['ירושלים']).to.deep.include({ localRev: 1000, includesDiscarded: false });
+      // And back, over the redirect
+      wiki.pages = wiki.pages.filter(entry => entry.id !== 10);
+      page(1).title = 'ירושלים';
+      addRevision(1, { id: 103, timestamp: '20261206110000', comment: 'העברה חזרה', text: 'עריכה מקומית' });
+      await outbox.scan();
+      // The redirect's entry (a conflict: the site has a page by that title)
+      // holds the title until it is given up on too
+      expect(entries()['ירושלים']).to.deep.include({ pageId: 10, pageState: 'pageReplaced' });
+      await outbox.discard('ירושלים');
+      await outbox.scan();
+      expect(entries()['ירושלים']).to.deep.include({
+        pageId: 1,
+        localRev: 103,
+        base: { rev: 5000, timestamp: '2026-11-01T10:00:00Z' },
+        includesDiscarded: true
+      });
+    });
+
+    it('should give up on the edit the list showed, and take a newer one made since as a new edit that takes it along', async function() {
+      await outbox.scan();
+      // Edited again, not scanned yet: the list still shows 101
+      addRevision(1, { id: 102, timestamp: '20261206100000', comment: 'שוב', text: 'עוד' });
+      await outbox.discard('ירושלים');
+      expect(syncState.readOutbox(tempDir).dismissed).to.deep.equal({ 1: [101] });
+      await outbox.scan();
+      expect(entries()['ירושלים']).to.deep.include({ localRev: 102, base: { rev: 5000, timestamp: '2026-11-01T10:00:00Z' }, status: 'pending', includesDiscarded: true });
+    });
+
+    it('should forget an edit given up on once an imported revision is its page\'s current one, and take an edit on it as on that base', async function() {
+      await outbox.scan();
+      // A newer revision of the site imported over the edit
+      addRevision(1, { id: 105, timestamp: '20261206090000', local: false, text: 'מהאתר, חדש' });
+      syncState.recordPages(tempDir, [{ title: 'ירושלים', revId: 5005, timestamp: '2026-12-06T09:00:00Z', sha1: 'sha1of105' }]);
+      await outbox.scan();
+      expect(entries()['ירושלים']).to.deep.include({ status: 'conflict' });
+      await outbox.discard('ירושלים');
+      await outbox.scan();
       expect(syncState.readOutbox(tempDir).dismissed).to.deep.equal({});
+      addRevision(1, { id: 106, timestamp: '20261207100000', comment: 'על החדש', text: 'עוד' });
+      await outbox.scan();
+      expect(entries()['ירושלים']).to.deep.include({
+        localRev: 106,
+        base: { rev: 5005, timestamp: '2026-12-06T09:00:00Z' },
+        baseLocalRev: 105,
+        status: 'pending',
+        includesDiscarded: false
+      });
+    });
+
+    it('should read the first shape of the edits given up on (by title) by their pages', function() {
+      fs.writeFileSync(path.join(tempDir, syncState.OUTBOX_FILE), JSON.stringify({
+        entries: {}, anchors: {}, dismissed: { 'ירושלים': { localRev: 101, pageId: 1 }, 'אחר': { localRev: 'x', pageId: 2 } }
+      }));
+      expect(syncState.readOutbox(tempDir).dismissed).to.deep.equal({ 1: [101] });
     });
 
     it('should leave the base of a later edit unknown, never wrong, when an import changed the record after the edit was given up on', async function() {
@@ -582,11 +675,19 @@ describe('Sync: local edits waiting to be uploaded', function() {
       await outbox.scan();
       const file = syncState.readOutbox(tempDir);
       delete file.entries['ירושלים'].baseLocalRev;
+      // A conflict the site found: the fill leaves it, and the base, as they are
+      Object.assign(file.entries['ירושלים'], { status: 'conflict', conflict: 'changedOnSite' });
       file.entries[EXPERIMENTS].base = { rev: 6999, timestamp: '2026-10-01T00:00:00Z' };
       delete file.entries[EXPERIMENTS].baseLocalRev;
       syncState.writeOutbox(tempDir, file);
       await outbox.scan();
-      expect(entries()['ירושלים']).to.deep.include({ baseLocalRev: 100, base: { rev: 5000, timestamp: '2026-11-01T10:00:00Z' } });
+      expect(entries()['ירושלים']).to.deep.include({
+        baseLocalRev: 100,
+        base: { rev: 5000, timestamp: '2026-11-01T10:00:00Z' },
+        baseUnknown: false,
+        status: 'conflict',
+        conflict: 'changedOnSite'
+      });
       // Not the base fixed for it: nothing to show it against
       expect(entries()[EXPERIMENTS]).to.deep.include({ baseLocalRev: null, base: { rev: 6999, timestamp: '2026-10-01T00:00:00Z' } });
       expect(await outbox.describeEdit(EXPERIMENTS)).to.include({ kind: 'none' });
@@ -1030,6 +1131,22 @@ describe('Sync: local edits waiting to be uploaded', function() {
         ['בסיס לא ידוע', 'conflict'],
         [EXPERIMENTS, 'sending'], [EXPERIMENTS, 'uploaded']
       ]);
+    });
+
+    it('should send only the revision the user chose, and keep an edit made since pending', async function() {
+      await outbox.scan();
+      // Chosen at 101; edited again here before the upload
+      addRevision(1, { id: 102, timestamp: '20261206100000', comment: 'שוב', text: 'טקסט שלא נבחר' });
+      const results = await outbox.upload([{ title: 'ירושלים', localRev: 101 }, { title: EXPERIMENTS, localRev: 301 }]);
+      expect(results.map(result => [result.title, result.result])).to.deep.equal([['ירושלים', 'changed'], [EXPERIMENTS, 'uploaded']]);
+      expect(results[0].message).to.equal('העריכה השתנתה מאז שנבחרה. יש לעיין בה שוב');
+      expect(site.edits.map(edit => edit.title)).to.deep.equal([EXPERIMENTS]);
+      expect(entries()['ירושלים']).to.deep.include({ localRev: 102, status: 'pending', lastError: null });
+
+      // Chosen again, at the revision shown now
+      const again = await outbox.upload([{ title: 'ירושלים', localRev: 102 }]);
+      expect(again.map(result => result.result)).to.deep.equal(['uploaded']);
+      expect(site.edits.pop().text).to.equal('טקסט שלא נבחר');
     });
 
     it('should refuse to upload while it cannot', async function() {

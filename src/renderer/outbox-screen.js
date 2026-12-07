@@ -1,9 +1,11 @@
 // The screen of the local edits waiting to be uploaded (outbox.html): the
 // list, the diff of the edit chosen, and the upload. Everything it shows
-// comes from the main process ('outbox-state'); what comes from the wiki is
-// set as text, and the local wiki's diff is rebuilt from an allowlist.
+// comes from the main process (window.outboxApi, from outbox-preload.js);
+// what comes from the wiki is set as text, and the local wiki's diff is
+// rebuilt from an allowlist (diff-sanitizer.js).
 
-const { ipcRenderer } = require('electron');
+const api = window.outboxApi;
+const { diffTable } = window.OutboxDiff;
 
 // Why an edit cannot be uploaded, in plain Hebrew (outbox.js's reasons). The
 // main process gives its own text too; these are what the screen says.
@@ -23,6 +25,7 @@ const RESULTS = {
   uploaded: 'הועלתה',
   conflict: 'לא הועלתה: התנגשות',
   refused: 'לא הועלתה',
+  changed: 'לא הועלתה',
   failed: 'לא הועלתה',
   notTried: 'לא נשלחה'
 };
@@ -35,7 +38,10 @@ const uploadBtn = $('uploadBtn');
 
 let state = null;
 let selected = null;
-const checked = new Set();
+// The edits chosen for upload: title → the local revision shown when chosen
+const checked = new Map();
+// Why the screen's last upload request was refused before it started
+let refusal = null;
 // The diff shown: { key, shown } (key: title and local revision)
 let shownKey = null;
 
@@ -70,81 +76,6 @@ function entries() {
 }
 
 // ---------------------------------------------------------------------------
-// The local wiki's diff, rebuilt from an allowlist: only these elements, only
-// these attributes, never a link, a script, a style or an image. Whatever
-// else it holds is kept as its text.
-// ---------------------------------------------------------------------------
-
-const ALLOWED = { TR: [], TD: ['colspan', 'class', 'data-marker'], TH: ['colspan', 'class'], DIV: ['class'], SPAN: ['class'], DEL: ['class'], INS: ['class'], BR: [] };
-const DROPPED = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'IFRAME', 'OBJECT', 'EMBED', 'IMG', 'SVG', 'MATH', 'LINK', 'META', 'NOSCRIPT', 'TITLE']);
-
-function copyAllowed(source, target) {
-  for (const node of source.childNodes) {
-    if (node.nodeType === Node.TEXT_NODE) {
-      target.append(document.createTextNode(node.textContent));
-      continue;
-    }
-    if (node.nodeType !== Node.ELEMENT_NODE || DROPPED.has(node.tagName.toUpperCase())) {
-      continue;
-    }
-    const tag = node.tagName.toUpperCase();
-    if (!Object.prototype.hasOwnProperty.call(ALLOWED, tag)) {
-      // Its text only (a link to a moved paragraph, say)
-      copyAllowed(node, target);
-      continue;
-    }
-    const copy = document.createElement(tag.toLowerCase());
-    for (const name of ALLOWED[tag]) {
-      const value = node.getAttribute(name);
-      if (value === null) {
-        continue;
-      }
-      if (name === 'class') {
-        const classes = value.split(/\s+/).filter(item => /^(diff|diffchange)[a-z-]*$/.test(item));
-        if (classes.length) {
-          copy.className = classes.join(' ');
-        }
-      } else if (name === 'colspan') {
-        if (/^[1-4]$/.test(value)) {
-          copy.setAttribute('colspan', value);
-        }
-      } else if (name === 'data-marker' && value.length <= 2) {
-        // Shown as the cell's text
-        copy.textContent = value;
-      }
-    }
-    copyAllowed(node, copy);
-    target.append(copy);
-  }
-}
-
-function diffTable(html) {
-  // An inert document: nothing in it runs or loads
-  const parsed = new DOMParser().parseFromString(`<table><tbody>${html}</tbody></table>`, 'text/html');
-  const table = element('table', 'diff');
-  const columns = document.createElement('colgroup');
-  for (const name of ['diff-marker', 'diff-content', 'diff-marker', 'diff-content']) {
-    columns.append(element('col', name));
-  }
-  table.append(columns);
-  const head = document.createElement('thead');
-  const row = document.createElement('tr');
-  const before = element('th', null, 'הגרסה שעליה נעשתה העריכה');
-  before.colSpan = 2;
-  const after = element('th', null, 'הגרסה המקומית');
-  after.colSpan = 2;
-  row.append(before, after);
-  head.append(row);
-  const body = document.createElement('tbody');
-  const source = parsed.querySelector('tbody');
-  if (source) {
-    copyAllowed(source, body);
-  }
-  table.append(head, body);
-  return table;
-}
-
-// ---------------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------------
 
@@ -153,10 +84,13 @@ function render() {
     return;
   }
   const { status, blocked } = state;
-  // What can no longer be chosen is no longer chosen
-  for (const title of [...checked]) {
+  // An edit that is gone, edited again since it was chosen, or no longer
+  // uploadable is no longer chosen. While nothing can be uploaded for a while
+  // (an upload runs, a login is missing) the choice stays; only the controls
+  // are off.
+  for (const [title, localRev] of [...checked]) {
     const entry = entries().find(item => item.title === title);
-    if (!entry || !choosable(entry)) {
+    if (!entry || entry.localRev !== localRev || !entry.uploadable || !entry.allowed) {
       checked.delete(title);
     }
   }
@@ -167,7 +101,7 @@ function render() {
   $('blockedNotice').hidden = !blocked;
   $('blockedText').textContent = blocked ? blocked.message : '';
   $('loginBtn').hidden = !(blocked && blocked.login);
-  const problem = state.error || status.problem;
+  const problem = refusal || state.error || status.problem;
   $('problemNotice').hidden = !problem;
   $('problemNotice').textContent = problem || '';
   $('refreshBtn').disabled = Boolean(status.busy) || state.uploading;
@@ -195,7 +129,7 @@ function render() {
       box.addEventListener('click', event => event.stopPropagation());
       box.addEventListener('change', () => {
         if (box.checked) {
-          checked.add(entry.title);
+          checked.set(entry.title, entry.localRev);
         } else {
           checked.delete(entry.title);
         }
@@ -319,7 +253,7 @@ function renderDetail() {
   const body = $('detailBody');
   body.textContent = '';
   body.append(element('div', 'placeholder', 'טוען את ההבדלים...'));
-  ipcRenderer.invoke('outbox-describe', entry.title).then(shown => {
+  api.describe(entry.title).then(shown => {
     if (shownKey !== key) {
       return;
     }
@@ -327,7 +261,15 @@ function renderDetail() {
     if (!shown.success) {
       body.append(element('div', 'line error', shown.error));
     } else if (shown.kind === 'diff') {
-      body.append(diffTable(shown.html));
+      const { table, rows } = diffTable(shown.html);
+      if (rows > 0) {
+        body.append(table);
+      } else {
+        // MediaWiki gives no rows for two revisions of the same text
+        body.append(element('div', 'placeholder', shown.html.trim() === ''
+          ? 'אין הבדלים בין הגרסאות'
+          : 'לא ניתן להציג את ההבדלים בין הגרסאות'));
+      }
     } else if (shown.kind === 'new') {
       body.append(element('div', 'line muted', 'דף חדש: כל הטקסט נוסף בוויקי המקומי'));
       body.append(element('pre', 'new-page', shown.text));
@@ -344,56 +286,57 @@ function renderDetail() {
 selectAll.addEventListener('change', () => {
   const available = entries().filter(choosable);
   if (selectAll.checked) {
-    available.forEach(entry => checked.add(entry.title));
+    available.forEach(entry => checked.set(entry.title, entry.localRev));
   } else {
     checked.clear();
   }
   render();
 });
 
+// The edits chosen, at the revisions shown when they were chosen. What was
+// uploaded leaves the list (and the choice) by itself; what was not stays chosen.
 uploadBtn.addEventListener('click', async () => {
-  const titles = entries().filter(entry => checked.has(entry.title)).map(entry => entry.title);
-  if (titles.length === 0) {
+  const chosen = entries().filter(entry => checked.has(entry.title)).map(entry => ({ title: entry.title, localRev: checked.get(entry.title) }));
+  if (chosen.length === 0) {
     return;
   }
-  const outcome = await ipcRenderer.invoke('outbox-upload', titles);
-  if (outcome.success) {
-    checked.clear();
-    render();
-  }
+  refusal = null;
+  const outcome = await api.upload(chosen);
+  refusal = !outcome.success && !outcome.cancelled && !state.error ? outcome.error : null;
+  render();
 });
 
-$('refreshBtn').addEventListener('click', () => ipcRenderer.invoke('outbox-scan'));
-$('closeBtn').addEventListener('click', () => ipcRenderer.invoke('hide-outbox'));
-$('loginBtn').addEventListener('click', () => ipcRenderer.invoke('outbox-login'));
-$('openSiteBtn').addEventListener('click', () => selected && ipcRenderer.invoke('outbox-open-site', selected));
+$('refreshBtn').addEventListener('click', () => api.scan());
+$('closeBtn').addEventListener('click', () => api.close());
+$('loginBtn').addEventListener('click', () => api.login());
+$('openSiteBtn').addEventListener('click', () => selected && api.openSite(selected));
 $('copyBtn').addEventListener('click', async () => {
   if (!selected) {
     return;
   }
-  const outcome = await ipcRenderer.invoke('outbox-copy', selected);
+  const outcome = await api.copy(selected);
   $('actionStatus').textContent = outcome.success ? 'הטקסט המקומי הועתק. אפשר להדביק אותו בעריכה של הדף באתר' : outcome.error;
 });
 $('discardBtn').addEventListener('click', async () => {
   if (!selected) {
     return;
   }
-  const outcome = await ipcRenderer.invoke('outbox-discard', selected);
+  const outcome = await api.discard(selected);
   if (!outcome.success && !outcome.cancelled) {
     $('actionStatus').textContent = outcome.error;
   }
 });
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape') {
-    ipcRenderer.invoke('hide-outbox');
+    api.close();
   }
 });
 
-ipcRenderer.on('outbox-state', (event, next) => {
+api.onState(next => {
   state = next;
   render();
 });
-ipcRenderer.invoke('outbox-state').then(next => {
+api.state().then(next => {
   state = next;
   render();
   $('outboxScreen').focus();

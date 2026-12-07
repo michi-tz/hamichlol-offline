@@ -10,7 +10,9 @@
     The local edits waiting to be uploaded to the site. The main process shows
     it in a view of its own, laid over the whole window below the wiki bar.
     What comes from the wiki (titles, summaries, texts) is set as text only;
-    the local wiki's diff is rebuilt from an allowlist (outbox-screen.js).
+    the local wiki's diff is rebuilt from an allowlist (diff-sanitizer.js).
+    The page has no Node.js: it talks to the main process through
+    window.outboxApi alone (outbox-preload.js).
   -->
   <style>
     :root {
@@ -89,7 +91,7 @@
     .results ul { margin: 0; padding: 0 16px 0 0; font-size: 13px; }
     .result-uploaded { color: var(--success); }
     .result-sending { color: var(--primary); }
-    .result-conflict { color: var(--warning); }
+    .result-conflict, .result-changed { color: var(--warning); }
     .result-failed, .result-refused { color: var(--danger); }
     .result-notTried { color: var(--text-muted); }
     .list-actions { padding: 8px 10px; border-top: 1px solid var(--border); display: flex; gap: 8px; align-items: center; }
@@ -160,6 +162,7 @@
       </section>
     </main>
   </section>
+  <script src="diff-sanitizer.js"></script>
   <script src="outbox-screen.js"></script>
 </body>
 </html>

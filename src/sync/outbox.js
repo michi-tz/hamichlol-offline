@@ -351,15 +351,17 @@ async function runScan() {
   }
 
   const recorded = Object.values(outbox.entries);
-  const dismissed = outbox.dismissed || {};
+  const dismissed = outbox.dismissed;
+  // Given up on, by page: { pageId: [localRev] }
+  const givenUp = pageId => dismissed[String(Number(pageId))] || [];
   // Neither those uploaded as they are, nor those the user gave up on
-  const skippedRevs = [...Object.values(outbox.anchors), ...Object.values(dismissed)].map(item => item.localRev);
-  const pageIds = [...recorded, ...Object.values(dismissed)].map(item => item.pageId);
+  const skippedRevs = [...Object.values(outbox.anchors).map(anchor => anchor.localRev), ...Object.values(dismissed).flat()];
+  const pageIds = [...recorded.map(entry => entry.pageId), ...Object.keys(dismissed).map(Number)];
   const rows = localWiki.parseRows(await localWiki.runSql([SCAN_MARKER, scanStatement([...new Set(pageIds)], skippedRevs)]));
   const tops = rows.filter(row => row.kind === 'top');
   const pages = new Map(rows.filter(row => row.kind === 'page').map(row => [Number(row.page_id), row]));
   if (tops.length === 0 && recorded.length === 0) {
-    forgetDismissed(outbox, pages);
+    forgetDismissed(outbox, pages, known, null);
     if (JSON.stringify(outbox) !== before) {
       syncState.writeOutbox(folder, outbox);
     }
@@ -378,8 +380,7 @@ async function runScan() {
   for (const top of tops) {
     const title = titleOf(top);
     const anchor = outbox.anchors[title];
-    const given = dismissed[title];
-    if ((anchor && anchor.localRev === Number(top.rev_id)) || (given && given.localRev === Number(top.rev_id)) ||
+    if ((anchor && anchor.localRev === Number(top.rev_id)) || givenUp(top.page_id).includes(Number(top.rev_id)) ||
       isRecorded(top.rev_timestamp, top.sha1, known[title])) {
       continue;
     }
@@ -479,8 +480,8 @@ async function runScan() {
       default: {
         const found = findBase(top, chain, anchor, record);
         const baseUnknown = !found.base && found.baseUnknown !== false;
-        // Made on an edit the user gave up on: its changes go up with this one
-        const given = dismissed[title];
+        // Made on an edit the user gave up on, of this page: its changes go
+        // up with this one
         entry = {
           title,
           pageId: Number(top.page_id),
@@ -491,7 +492,7 @@ async function runScan() {
           status: baseUnknown ? 'conflict' : 'pending',
           conflict: baseUnknown ? 'baseUnknown' : null,
           pageState: null,
-          includesDiscarded: Boolean(given && given.pageId === Number(top.page_id) && reaches(top, chain, given.localRev)),
+          includesDiscarded: givenUp(top.page_id).some(rev => reaches(top, chain, rev)),
           lastError: null,
           firstSeen: now
         };
@@ -532,20 +533,28 @@ async function runScan() {
     markConflict(entry, 'newerImported');
   }
 
-  forgetDismissed(outbox, pages);
+  forgetDismissed(outbox, pages, known, titleOf);
   if (JSON.stringify(outbox) !== before) {
     syncState.writeOutbox(folder, outbox);
   }
 }
 
-// An edit the user gave up on is kept out while it is its page's current
-// revision, also while the page is gone (it could be undeleted); once the
-// page has another current revision, it is forgotten
-function forgetDismissed(outbox, pages) {
-  for (const [title, given] of Object.entries(outbox.dismissed || {})) {
-    const page = pages.get(given.pageId);
-    if (page && Number(page.rev_id) !== given.localRev) {
-      delete outbox.dismissed[title];
+// The local revisions the user gave up on are kept out of every scan, by
+// their page, whatever its title and also while it is gone (it could be
+// undeleted, or moved back): any of them could be its current revision
+// again. They are forgotten once a revision not made here is the page's
+// current one (an import, say), which none of them can be again without a
+// newer local edit.
+function forgetDismissed(outbox, pages, known, titleOf) {
+  for (const pageId of Object.keys(outbox.dismissed)) {
+    const page = pages.get(Number(pageId));
+    if (!page) {
+      continue;
+    }
+    const imported = Number(page.is_local) !== 1 ||
+      (titleOf !== null && isRecorded(page.rev_timestamp, page.sha1, known[titleOf(page)]));
+    if (imported) {
+      delete outbox.dismissed[pageId];
     }
   }
 }
@@ -719,14 +728,18 @@ async function uploadEntry(entry, session) {
   return { title, result: 'uploaded', siteRev, nochange: unchanged };
 }
 
-// Upload the pending edits of `titles`, as the user asked. Rejects (Hebrew)
-// when nothing can be uploaded now; otherwise resolves with a result for each
-// title: { title, result, message } where result is
+// Upload the pending edits of `items`, as the user asked: titles, or
+// { title, localRev }, the local revision the user chose (the list shows):
+// should the page have been edited again since, that title is not sent. Rejects
+// (Hebrew) when nothing can be uploaded now; otherwise resolves with a result
+// for each title: { title, result, message } where result is
 //   'uploaded'  sent (siteRev: the site's revision now; nochange: the site
 //               already had the text)
 //   'conflict'  not sent, or merged by the site: the edit must be resolved
 //               first (reason)
 //   'refused'   not sent: not allowed (the experiments page only, for now)
+//   'changed'   not sent: the edit is no longer at the revision chosen; it
+//               stays pending, to be looked at again
 //   'failed'    not sent, or not known to be saved: the site refused it
 //               (protected page, edit filter, ...) or it could not be read
 //               here; it stays pending, with the reason (lastError)
@@ -734,7 +747,7 @@ async function uploadEntry(entry, session) {
 //               not be reached, refused the account, is read-only, ...)
 // `onProgress(result)` is told as it goes: { title, result: 'sending' } before
 // an edit is sent, and each title's result.
-function upload(titles, { onProgress = () => {} } = {}) {
+function upload(items, { onProgress = () => {} } = {}) {
   return serial('upload', async () => {
     const status = serverManager.getStatus();
     if (status.devMode) {
@@ -759,7 +772,14 @@ function upload(titles, { onProgress = () => {} } = {}) {
     };
     const session = { token: null };
     let stopped = null;
-    for (const title of [...new Set(titles)]) {
+    const chosen = new Map();
+    for (const item of items) {
+      const [title, localRev] = typeof item === 'string' ? [item, null] : [item && item.title, item && item.localRev];
+      if (typeof title === 'string' && !chosen.has(title)) {
+        chosen.set(title, Number.isInteger(localRev) ? localRev : null);
+      }
+    }
+    for (const [title, chosenRev] of chosen) {
       if (stopped) {
         report({ title, result: 'notTried', message: stopped });
         continue;
@@ -775,6 +795,10 @@ function upload(titles, { onProgress = () => {} } = {}) {
       }
       if (!uploadable(entry)) {
         report({ title, result: 'conflict', reason: reasonOf(entry), message: CONFLICTS[reasonOf(entry)] || reasonOf(entry) });
+        continue;
+      }
+      if (chosenRev !== null && entry.localRev !== chosenRev) {
+        report({ title, result: 'changed', message: 'העריכה השתנתה מאז שנבחרה. יש לעיין בה שוב' });
         continue;
       }
       tell(onProgress, { title, result: 'sending' });
@@ -819,7 +843,8 @@ function discard(title) {
       throw new Error('אין בדף הזה עריכה מקומית שממתינה להעלאה');
     }
     delete outbox.entries[title];
-    outbox.dismissed = { ...(outbox.dismissed || {}), [title]: { localRev: entry.localRev, pageId: entry.pageId } };
+    const key = String(entry.pageId);
+    outbox.dismissed[key] = [...new Set([...(outbox.dismissed[key] || []), entry.localRev])];
     syncState.writeOutbox(dataPath(), outbox);
     return true;
   });

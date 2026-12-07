@@ -28,8 +28,9 @@
 //                          the edit is shown against), includesDiscarded,
 //                        lastError, firstSeen } },
 //                      anchors: { "<title>": { localRev, siteRev, siteTimestamp } },
-//                      dismissed: { "<title>": { localRev, pageId } } (edits
-//                        the user gave up on, while still the page's current) }
+//                      dismissed: { "<pageId>": [localRev, ...] } (local
+//                        revisions the user gave up on, by page, until a
+//                        revision not made here is the page's current) }
 //
 // All are written aside and renamed, so a crash never leaves half a file.
 
@@ -143,7 +144,24 @@ function emptyOutbox() {
 }
 
 function readOutbox(dataPath) {
-  return { ...emptyOutbox(), ...readJson(path.join(dataPath, OUTBOX_FILE), emptyOutbox) };
+  const outbox = { ...emptyOutbox(), ...readJson(path.join(dataPath, OUTBOX_FILE), emptyOutbox) };
+  outbox.dismissed = dismissedByPage(outbox.dismissed);
+  return outbox;
+}
+
+// The edits given up on, by page. The first shape kept one by title
+// ({ "<title>": { localRev, pageId } }): a second edit given up on under the
+// same title took the first one's place.
+function dismissedByPage(dismissed) {
+  const byPage = {};
+  for (const [key, value] of Object.entries(dismissed && typeof dismissed === 'object' ? dismissed : {})) {
+    const [pageId, revs] = Array.isArray(value) ? [key, value] : [value && value.pageId, [value && value.localRev]];
+    const valid = revs.map(Number).filter(rev => Number.isInteger(rev) && rev > 0);
+    if (Number.isInteger(Number(pageId)) && Number(pageId) > 0 && valid.length > 0) {
+      byPage[String(Number(pageId))] = [...new Set([...(byPage[String(Number(pageId))] || []), ...valid])];
+    }
+  }
+  return byPage;
 }
 
 function writeOutbox(dataPath, outbox) {
