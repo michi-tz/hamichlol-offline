@@ -9,16 +9,21 @@ const path = require('path');
 const serverManager = require('../server-manager');
 
 // Run `statements` (SQL, one per line, with /*_*/ for the table prefix) with
-// sql.php --json, through `runScript(script, args)` (by default
+// sql.php --json, through `runScript(script, args, options)` (by default
 // serverManager.runMaintenance; background.js passes its own, which it can
 // stop). sql.php adds the prefix only to statements read from a file: they
 // are written to a file of their own in the data folder, so that two callers
-// never share one. Resolves with sql.php's output.
-async function runSql(statements, { runScript = (script, args) => serverManager.runMaintenance(script, args, { label: `${script}.php` }) } = {}) {
+// never share one. Resolves with sql.php's whole output: what a script's run
+// resolves with is only the end of it (the last 64 KiB), which a long result
+// would not fit in.
+async function runSql(statements, { runScript = (script, args, options) => serverManager.runMaintenance(script, args, { label: `${script}.php`, ...options }) } = {}) {
   const file = path.join(serverManager.getPaths().dataPath, `sync-statements-${crypto.randomBytes(6).toString('hex')}.sql`);
   fs.writeFileSync(file, `${statements.join('\n')}\n`);
+  const pieces = [];
   try {
-    return await runScript('sql', ['--json', file]);
+    // Its standard output only: a warning on the other could fall inside the JSON
+    await runScript('sql', ['--json', file], { onOutput: (text, stream) => stream !== 'stderr' && pieces.push(text) });
+    return pieces.join('');
   } finally {
     fs.rmSync(file, { force: true });
   }

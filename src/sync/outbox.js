@@ -3,30 +3,40 @@
 //
 // Finding them (scan): a page is edited locally when its current revision was
 // made here, by a user of the local wiki or by an anonymous user of it (the
-// wiki listens on 127.0.0.1 only). Imported revisions never are: importDump.php
+// wiki listens on 127.0.0.1 only). Imported revisions are not: importDump.php
 // --no-local-users gives every named author of the site an external actor
 // ("imported>name", with no local user), and an anonymous author of the site
-// keeps the site's address, which is never the local wiki's own. Revisions of
-// MediaWiki's own users (the main page the installer wrote) are not the user's.
+// keeps the site's address, which has no local user either. A revision whose
+// time and SHA-1 are those sync-pages.json records for the page is the
+// imported one, whoever its author (also a site's author shown as 127.0.0.1).
+// Revisions of MediaWiki's own users (system users: the main page the
+// installer wrote, the double redirect fixer, ...) are not the user's.
 //
 // The base of an edit is the site's revision it was made on: the nearest
 // revision before it (by rev_parent_id) that was not made here. Its id on the
 // site is known from sync-pages.json only, while it is still the revision
-// recorded there: the timestamps must match. A page made here has no such
-// revision (a new page); any other mismatch leaves the base unknown, which
-// counts as a conflict and is never sent.
+// recorded there: the time, and the SHA-1 where the record has one, must
+// match. A page made here has no such revision (a new page); any other
+// mismatch leaves the base unknown, which counts as a conflict and is never
+// sent.
 //
 // The base is fixed when the edit is first seen, and never read again from
 // sync-pages.json: a later import changes what is recorded there (see the
 // sketch, "עריכה ממתינה מול ייבוא חוזר"). Imports scan before they start
 // (packages.js), so every edit is seen before an import can change the record.
-// Later local edits of the page keep the base of the first one.
+// Later local edits of the page keep the base of the first one. The one
+// exception: an edit whose base was never known gets it once the record
+// matches its nearest imported revision by time and SHA-1 both (an import cut
+// off before it recorded its pages leaves such edits).
 //
 // Conflicts are marked by every scan, and kept until they are resolved:
 //   - the site's revision recorded for the page is no longer the base (an
 //     import brought another revision of the site, older or newer than the edit)
 //   - the page's current revision is an imported one, newer than the edit,
 //     which no longer shows
+// An edit that has a base, or a conflict, is never dropped: when its page is
+// deleted or moved away here (pageGone), or another page took its title
+// (pageReplaced), it is kept, not uploadable, until its page is back.
 //
 // Uploading (upload) is only ever asked for by the user. While it is being
 // developed, the real site only takes it for UPLOAD_ALLOWED_TITLES. Each edit
@@ -45,18 +55,23 @@ const site = require('./site');
 const remote = require('./remote-api');
 const account = require('./account');
 
-// While uploading is in development, the real site (no HAMICHLOL_SITE_URL)
-// takes uploads to these pages only: the page the owner set aside for tests
-// (see docs/sync-sketch.md, "דף לניסויים ברטוב"). Any other title is refused
-// before anything is asked of the site.
+// While uploading is in development, the real site takes uploads to these
+// pages only: the page the owner set aside for tests (see
+// docs/sync-sketch.md, "דף לניסויים ברטוב"). Any other title is refused
+// before anything is asked of the site. Only a site on this computer (the
+// tests' fake site) takes any title: see uploadAllowed().
 const UPLOAD_ALLOWED_TITLES = ['משתמש:מוטי בוט/ניסויים'];
+const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '[::1]'];
 
 // The change tag uploaded edits carry: none until the site defines one (an
 // edit with a tag the site does not know fails)
 const EDIT_TAG = null;
 
-// The local wiki's own users, whose revisions are not the user's edits
-// (MediaWiki's $wgReservedUsernames that write pages)
+// MediaWiki marks its system users (User::newSystemUser) with this token,
+// whatever their names (some are messages, in the wiki's language)
+const SYSTEM_USER_TOKEN = '*** INVALID ***';
+// And those of $wgReservedUsernames that write pages, also when they have no
+// user of their own
 const SYSTEM_USERS = [
   'MediaWiki default', 'Maintenance script', 'Conversion script', 'Template namespace initialisation script',
   'Delete page script', 'Move page script', 'Command line script', 'ScriptImporter', 'Unknown user'
@@ -65,9 +80,10 @@ const SYSTEM_USERS = [
 // MediaWiki writes it, in case a request ever comes that way.)
 const LOCAL_ADDRESSES = ['127.0.0.1', '0:0:0:0:0:0:0:1'];
 
-// The first line of the scan's SQL file (sql.php skips lines that start with
-// "--"); the fake PHP of the tests knows the query by it
+// The first line of the scan's SQL files (sql.php skips lines that start with
+// "--"); the fake PHP of the tests knows the queries by them
 const SCAN_MARKER = '-- outbox: local edits';
+const CHAIN_MARKER = '-- outbox: earlier local edits';
 
 // Why an edit cannot be uploaded as it is
 const CONFLICTS = {
@@ -76,7 +92,10 @@ const CONFLICTS = {
   newerImported: 'גרסה חדשה יותר של הדף יובאה מהאתר אחרי העריכה, והיא מוצגת במקומה',
   changedOnSite: 'הדף השתנה באתר מאז הגרסה שעליה נעשתה העריכה',
   existsOnSite: 'כבר יש באתר דף בשם הזה',
-  deletedOnSite: 'הדף נמחק מהאתר'
+  deletedOnSite: 'הדף נמחק מהאתר',
+  mergedOnSite: 'האתר מיזג את העריכה עם שינוי אחר שנעשה בו בינתיים. יש לייבא את הדף מחדש לפני העלאה נוספת',
+  pageGone: 'הדף נמחק או הועבר בוויקי המקומי',
+  pageReplaced: 'בשם הדף יש עכשיו דף אחר בוויקי המקומי (למשל הפניה שנשארה אחרי העברה)'
 };
 
 // The site's errors of an edit that mean a conflict
@@ -86,6 +105,8 @@ const CONFLICT_ERRORS = {
   missingtitle: 'deletedOnSite',
   articleexists: 'existsOnSite'
 };
+// The site's errors that every following edit would get too: the batch stops
+const STOP_ERRORS = ['assertuserfailed', 'readonly', 'ratelimited', 'blocked', 'autoblocked'];
 
 // Emits 'change' when the list changes, or a scan or an upload starts or ends
 const events = new EventEmitter();
@@ -121,17 +142,27 @@ function serial(name, task) {
   return run;
 }
 
-// Whether `title` may be uploaded: any title of a test site (the tests' fake
-// site, HAMICHLOL_SITE_URL), only UPLOAD_ALLOWED_TITLES of the real site,
-// whatever address it is reached at
+// Whether `title` may be uploaded: any title of a site on this computer (the
+// tests' fake site, HAMICHLOL_SITE_URL), and only UPLOAD_ALLOWED_TITLES of
+// any other, whatever its address (the real site under another name, an IP
+// address, a trailing dot)
 function uploadAllowed(title) {
   let host = null;
   try {
     host = new URL(site.siteUrl()).hostname;
   } catch (error) {
-    // Not an address: taken as the real site
+    // Not an address: as any other site
   }
-  return (host !== null && !site.SITE_HOSTS.includes(host)) || UPLOAD_ALLOWED_TITLES.includes(title);
+  return LOOPBACK_HOSTS.includes(host) || UPLOAD_ALLOWED_TITLES.includes(title);
+}
+
+// Whether `entry` may be sent now
+function uploadable(entry) {
+  return entry.status === 'pending' && !entry.pageState;
+}
+
+function reasonOf(entry) {
+  return entry.pageState || entry.conflict;
 }
 
 // What the page and the menu show: { pending, conflicts, entries, busy, problem }
@@ -139,10 +170,10 @@ function getStatus() {
   const { entries } = syncState.readOutbox(dataPath());
   const list = Object.values(entries)
     .sort((a, b) => String(a.firstSeen).localeCompare(String(b.firstSeen)) || a.title.localeCompare(b.title))
-    .map(entry => ({ ...entry, conflictMessage: entry.conflict ? CONFLICTS[entry.conflict] || entry.conflict : null }));
+    .map(entry => ({ ...entry, conflictMessage: reasonOf(entry) ? CONFLICTS[reasonOf(entry)] || reasonOf(entry) : null }));
   return {
-    pending: list.filter(entry => entry.status === 'pending').length,
-    conflicts: list.filter(entry => entry.status === 'conflict').length,
+    pending: list.filter(uploadable).length,
+    conflicts: list.filter(entry => !uploadable(entry)).length,
     entries: list,
     busy,
     problem: scanProblem
@@ -153,38 +184,81 @@ function getStatus() {
 // Finding the local edits
 // ---------------------------------------------------------------------------
 
-// Whether the actor `alias` is the user's, here
-function localActor(alias) {
-  const list = values => values.map(localWiki.sqlString).join(', ');
-  return `(${alias}.actor_user IS NOT NULL OR ${alias}.actor_name IN (${list(LOCAL_ADDRESSES)})) ` +
-    `AND ${alias}.actor_name NOT IN (${list(SYSTEM_USERS)})`;
+const list = values => values.map(localWiki.sqlString).join(', ');
+
+// Whether the actor `a` (with its user `u`, if any) is the user's, here.
+// user_token is BINARY(32), padded with zero bytes.
+function localActor(a, u) {
+  return `((${a}.actor_user IS NOT NULL AND COALESCE(TRIM(TRAILING X'00' FROM ${u}.user_token), X'') <> ${localWiki.sqlString(SYSTEM_USER_TOKEN)}) ` +
+    `OR ${a}.actor_name IN (${list(LOCAL_ADDRESSES)})) AND ${a}.actor_name NOT IN (${list(SYSTEM_USERS)})`;
 }
 
-// One statement: every revision made here, with its page and the time of the
-// revision before it ('local' rows); and the current revision of the pages in
-// `pageIds`, those with edits recorded ('page' rows). Texts as HEX(): sql.php
-// cannot print text that is not valid UTF-8 as JSON.
-function scanStatement(pageIds) {
-  const local = "SELECT 'local' AS kind, r.rev_id, r.rev_parent_id, r.rev_timestamp, p.page_id, p.page_namespace, " +
-    'HEX(p.page_title) AS title, p.page_latest, HEX(c.comment_text) AS summary, pr.rev_timestamp AS parent_timestamp ' +
-    'FROM /*_*/actor a JOIN /*_*/revision r ON r.rev_actor = a.actor_id JOIN /*_*/page p ON p.page_id = r.rev_page ' +
+// The SHA-1 of revision `r` as exports give it: its main slot's (the
+// revision's own, for a revision of one slot; MediaWiki 1.46 keeps no
+// rev_sha1)
+function sha1Of(r) {
+  return '(SELECT ct.content_sha1 FROM /*_*/slots s JOIN /*_*/slot_roles sr ON sr.role_id = s.slot_role_id ' +
+    `JOIN /*_*/content ct ON ct.content_id = s.slot_content_id WHERE s.slot_revision_id = ${r}.rev_id AND sr.role_name = ${localWiki.sqlString('main')})`;
+}
+
+// The columns of a revision `r` made here (rows of the kind `kind`): its page,
+// its summary, and the revision before it: its time, SHA-1, and whether it
+// was made here too. Texts as HEX(): sql.php cannot print text that is not
+// valid UTF-8 as JSON.
+function localRows(kind) {
+  return `SELECT '${kind}' AS kind, r.rev_id, r.rev_parent_id, r.rev_timestamp, ${sha1Of('r')} AS sha1, p.page_id, p.page_namespace, ` +
+    'HEX(p.page_title) AS title, p.page_latest, HEX(c.comment_text) AS summary, pr.rev_timestamp AS parent_timestamp, ' +
+    `${sha1Of('pr')} AS parent_sha1, CASE WHEN pa.actor_id IS NOT NULL AND ${localActor('pa', 'pu')} THEN 1 ELSE 0 END AS parent_local, 1 AS is_local ` +
+    'FROM /*_*/actor a JOIN /*_*/revision r ON r.rev_actor = a.actor_id LEFT JOIN /*_*/user u ON u.user_id = a.actor_user ' +
+    `JOIN /*_*/page p ON p.page_id = r.rev_page${kind === 'top' ? ' AND p.page_latest = r.rev_id' : ''} ` +
     'LEFT JOIN /*_*/comment c ON c.comment_id = r.rev_comment_id LEFT JOIN /*_*/revision pr ON pr.rev_id = r.rev_parent_id ' +
-    `WHERE ${localActor('a')}`;
-  const ids = pageIds.map(Number).filter(Number.isInteger);
-  const pages = ids.length === 0 ? '' :
-    " UNION ALL SELECT 'page', r.rev_id, r.rev_parent_id, r.rev_timestamp, p.page_id, p.page_namespace, HEX(p.page_title), " +
-    'p.page_latest, NULL, NULL FROM /*_*/page p JOIN /*_*/revision r ON r.rev_id = p.page_latest ' +
-    `WHERE p.page_id IN (${ids.join(', ')})`;
-  return `${local}${pages};`;
+    'LEFT JOIN /*_*/actor pa ON pa.actor_id = pr.rev_actor LEFT JOIN /*_*/user pu ON pu.user_id = pa.actor_user ' +
+    `WHERE ${localActor('a', 'u')}`;
 }
 
-// The base of the local revision `top` (a 'local' row): { base, baseUnknown }.
-// `local`: the local revisions by id; `anchor`: the page's last upload;
-// `record`: what sync-pages.json records for the page.
-function findBase(top, local, anchor, record) {
+const ids = values => values.map(Number).filter(Number.isInteger);
+
+// The first statement of a scan: every page whose current revision was made
+// here ('top' rows), but those uploaded as they are (`anchored`: their local
+// revisions); and the current revision of the pages in `pageIds`, those with
+// edits recorded ('page' rows). Only what the scan needs: the result must not
+// grow with every edit ever made.
+function scanStatement(pageIds, anchored = []) {
+  const skip = ids(anchored);
+  const tops = `${localRows('top')}${skip.length ? ` AND r.rev_id NOT IN (${skip.join(', ')})` : ''}`;
+  const pages = ids(pageIds);
+  const recorded = pages.length === 0 ? '' :
+    ` UNION ALL SELECT 'page', r.rev_id, r.rev_parent_id, r.rev_timestamp, ${sha1Of('r')}, p.page_id, p.page_namespace, HEX(p.page_title), ` +
+    `p.page_latest, NULL, NULL, NULL, NULL, CASE WHEN ${localActor('a', 'u')} THEN 1 ELSE 0 END ` +
+    'FROM /*_*/page p JOIN /*_*/revision r ON r.rev_id = p.page_latest JOIN /*_*/actor a ON a.actor_id = r.rev_actor ' +
+    `LEFT JOIN /*_*/user u ON u.user_id = a.actor_user WHERE p.page_id IN (${pages.join(', ')})`;
+  return `${tops}${recorded};`;
+}
+
+// The second statement, where it is needed: the revisions made here of each
+// page of `pages` ([[pageId, fromRevId]]) from the given revision on ('chain'
+// rows), to walk an edit back to its base. Local revision ids only grow, so
+// none before the page's last upload is needed.
+function chainStatement(pages) {
+  const conditions = pages.map(([pageId, from]) => `(r.rev_page = ${Number(pageId)} AND r.rev_id >= ${Number(from) || 0})`);
+  return `${localRows('chain')} AND (${conditions.join(' OR ')});`;
+}
+
+// Whether `revision` (a row) is the revision `record` (of sync-pages.json)
+// names: by its time, and its SHA-1, which the record must have
+function isRecorded(timestamp, sha1, record) {
+  return Boolean(record && record.sha1 && localWiki.isoTimestamp(timestamp) === record.timestamp && sha1 === record.sha1);
+}
+
+// The base of the local revision `top`: { base, baseUnknown }, or
+// { needsChain: true } when a local revision before it is not in `chain` (the
+// 'chain' rows, by id). `anchor`: the page's last upload; `record`: what
+// sync-pages.json records for the page. `strict`: the record must have a
+// SHA-1, and it must match (for an edit whose base was unknown).
+function findBase(top, chain, anchor, record, { strict = false } = {}) {
   let revision = top;
   // Each local revision at most once, so a loop in the data cannot hang it
-  for (let step = 0; step <= local.size; step++) {
+  for (let step = 0; step <= chain.size; step++) {
     const parentId = Number(revision.rev_parent_id);
     if (anchor && parentId === anchor.localRev) {
       return { base: { rev: anchor.siteRev, timestamp: anchor.siteTimestamp }, baseUnknown: false };
@@ -193,14 +267,19 @@ function findBase(top, local, anchor, record) {
       // Made here: a new page
       return { base: null, baseUnknown: false };
     }
-    const parent = local.get(parentId);
-    if (parent) {
+    const recorded = isRecorded(revision.parent_timestamp, revision.parent_sha1, record);
+    if (Number(revision.parent_local) === 1 && !recorded) {
+      const parent = chain.get(parentId);
+      if (!parent) {
+        return { needsChain: true };
+      }
       revision = parent;
       continue;
     }
     // The nearest revision not made here, which came from the site
-    const timestamp = localWiki.isoTimestamp(revision.parent_timestamp);
-    if (record && timestamp && record.timestamp === timestamp) {
+    const matches = record && localWiki.isoTimestamp(revision.parent_timestamp) === record.timestamp &&
+      (record.sha1 ? revision.parent_sha1 === record.sha1 : !strict);
+    if (matches) {
       return { base: { rev: record.rev, timestamp: record.timestamp }, baseUnknown: false };
     }
     return { base: null, baseUnknown: true };
@@ -208,11 +287,31 @@ function findBase(top, local, anchor, record) {
   return { base: null, baseUnknown: true };
 }
 
+// Whether the local revision `revId` is `top` or before it, through local
+// revisions of `chain`
+function reaches(top, chain, revId) {
+  let revision = top;
+  for (let step = 0; revision && step <= chain.size; step++) {
+    if (Number(revision.rev_id) === revId) {
+      return true;
+    }
+    revision = chain.get(Number(revision.rev_parent_id));
+  }
+  return false;
+}
+
 function markConflict(entry, reason) {
   if (entry.status !== 'conflict') {
     entry.status = 'conflict';
     entry.conflict = reason;
   }
+}
+
+// Whether `entry` must be kept when its page is gone: it holds what cannot be
+// found again (a base, or a conflict to resolve). Only a page made here,
+// still pending, goes with its page.
+function worthKeeping(entry) {
+  return Boolean(entry.base) || entry.status === 'conflict';
 }
 
 async function runScan() {
@@ -224,18 +323,23 @@ async function runScan() {
   const folder = dataPath();
   const outbox = syncState.readOutbox(folder);
   const before = JSON.stringify(outbox);
-  const recorded = Object.values(outbox.entries);
-  const rows = localWiki.parseRows(await localWiki.runSql([SCAN_MARKER, scanStatement(recorded.map(entry => entry.pageId))]));
-  const local = new Map();
-  const pages = new Map();
-  for (const row of rows) {
-    if (row.kind === 'local') {
-      local.set(Number(row.rev_id), row);
-    } else {
-      pages.set(Number(row.page_id), row);
+  const known = syncState.readPages(folder);
+
+  // An upload keeps its anchor before the page's record: should the app have
+  // stopped between the two, the record is brought up to the anchor
+  for (const [title, anchor] of Object.entries(outbox.anchors)) {
+    const record = known[title];
+    if (!record || (record.timestamp || '') < (anchor.siteTimestamp || '')) {
+      known[title] = { rev: anchor.siteRev, timestamp: anchor.siteTimestamp };
+      syncState.setPageRevision(folder, title, anchor.siteRev, anchor.siteTimestamp);
     }
   }
-  const tops = [...local.values()].filter(row => Number(row.rev_id) === Number(row.page_latest));
+
+  const recorded = Object.values(outbox.entries);
+  const anchoredRevs = Object.values(outbox.anchors).map(anchor => anchor.localRev);
+  const rows = localWiki.parseRows(await localWiki.runSql([SCAN_MARKER, scanStatement(recorded.map(entry => entry.pageId), anchoredRevs)]));
+  const tops = rows.filter(row => row.kind === 'top');
+  const pages = new Map(rows.filter(row => row.kind === 'page').map(row => [Number(row.page_id), row]));
   if (tops.length === 0 && recorded.length === 0) {
     return;
   }
@@ -245,46 +349,112 @@ async function runScan() {
     const title = localWiki.fromHex(row.title).replace(/_/g, ' ');
     return name ? `${name}:${title}` : title;
   };
-  const known = syncState.readPages(folder);
-  const now = new Date().toISOString();
-  const seen = new Set();
 
-  // Pages whose current revision was made here
+  // The local edits: pages whose current revision was made here, and not
+  // uploaded as it is, nor the revision of the site the record names
+  const edits = [];
   for (const top of tops) {
     const title = titleOf(top);
-    const localRev = Number(top.rev_id);
     const anchor = outbox.anchors[title];
-    if (anchor && anchor.localRev === localRev) {
-      // Uploaded as it is
+    if ((anchor && anchor.localRev === Number(top.rev_id)) || isRecorded(top.rev_timestamp, top.sha1, known[title])) {
       continue;
     }
+    edits.push({ top, title, anchor, record: known[title], entry: outbox.entries[title] });
+  }
+
+  // What each needs walked back: a new edit to its base; an edit whose base
+  // was never known, once more (strictly); an edit whose page went, to see
+  // whether its revision is back
+  const walk = edit => {
+    const { entry, top } = edit;
+    if (!entry) {
+      return { kind: 'new' };
+    }
+    if (entry.pageId !== Number(top.page_id)) {
+      return worthKeeping(entry) ? { kind: 'replaced' } : { kind: 'new' };
+    }
+    if (entry.pageState) {
+      return { kind: 'back', from: entry.localRev };
+    }
+    if (entry.baseUnknown && !entry.base && entry.conflict === 'baseUnknown') {
+      return { kind: 'repair' };
+    }
+    return { kind: 'same' };
+  };
+  for (const edit of edits) {
+    edit.walk = walk(edit);
+  }
+  const fromOf = edit => (edit.walk.kind === 'back' ? edit.walk.from : edit.anchor ? edit.anchor.localRev : 0);
+  const needed = edits.filter(edit => edit.walk.kind === 'back' ||
+    (['new', 'repair'].includes(edit.walk.kind) &&
+      findBase(edit.top, new Map(), edit.anchor, edit.record, { strict: edit.walk.kind === 'repair' }).needsChain));
+  const chain = new Map();
+  if (needed.length > 0) {
+    const more = localWiki.parseRows(await localWiki.runSql([CHAIN_MARKER, chainStatement(needed.map(edit => [edit.top.page_id, fromOf(edit)]))]));
+    for (const row of more) {
+      chain.set(Number(row.rev_id), row);
+    }
+  }
+
+  const now = new Date().toISOString();
+  const seen = new Set();
+  for (const edit of edits) {
+    const { top, title, anchor, record } = edit;
+    let entry = edit.entry;
+    const localRev = Number(top.rev_id);
+    const latest = {
+      ns: Number(top.page_namespace),
+      localRev,
+      localTimestamp: localWiki.isoTimestamp(top.rev_timestamp),
+      summary: localWiki.fromHex(top.summary) || ''
+    };
     seen.add(title);
-    const summary = localWiki.fromHex(top.summary) || '';
-    const localTimestamp = localWiki.isoTimestamp(top.rev_timestamp);
-    let entry = outbox.entries[title];
-    if (entry && entry.pageId === Number(top.page_id)) {
-      // Edited again: the newest text goes up, on the base of the first edit
-      Object.assign(entry, { ns: Number(top.page_namespace), localRev, localTimestamp, summary });
-    } else {
-      const { base, baseUnknown } = findBase(top, local, anchor, known[title]);
-      entry = {
-        title,
-        ns: Number(top.page_namespace),
-        pageId: Number(top.page_id),
-        localRev,
-        localTimestamp,
-        summary,
-        base,
-        baseUnknown,
-        status: baseUnknown ? 'conflict' : 'pending',
-        conflict: baseUnknown ? 'baseUnknown' : null,
-        lastError: null,
-        firstSeen: now
-      };
-      outbox.entries[title] = entry;
+    switch (edit.walk.kind) {
+      case 'replaced':
+        // Another page has the title (a redirect left by a move, say): the
+        // edit is kept, on its base, and this page is not taken for it
+        entry.pageState = 'pageReplaced';
+        continue;
+      case 'back':
+        if (reaches(top, chain, entry.localRev)) {
+          entry.pageState = null;
+          Object.assign(entry, latest);
+        } else {
+          entry.pageState = 'pageReplaced';
+          continue;
+        }
+        break;
+      case 'repair': {
+        Object.assign(entry, latest);
+        const found = findBase(top, chain, anchor, record, { strict: true });
+        if (found.base) {
+          Object.assign(entry, { base: found.base, baseUnknown: false, status: 'pending', conflict: null });
+        }
+        break;
+      }
+      case 'same':
+        // Edited again: the newest text goes up, on the base of the first edit
+        Object.assign(entry, latest);
+        break;
+      default: {
+        const found = findBase(top, chain, anchor, record);
+        const baseUnknown = !found.base && found.baseUnknown !== false;
+        entry = {
+          title,
+          pageId: Number(top.page_id),
+          ...latest,
+          base: found.base || null,
+          baseUnknown,
+          status: baseUnknown ? 'conflict' : 'pending',
+          conflict: baseUnknown ? 'baseUnknown' : null,
+          pageState: null,
+          lastError: null,
+          firstSeen: now
+        };
+        outbox.entries[title] = entry;
+      }
     }
     // An import since brought another revision of the site
-    const record = known[title];
     if (record && (!entry.base || record.rev !== entry.base.rev)) {
       markConflict(entry, 'siteRevisionImported');
     }
@@ -297,13 +467,24 @@ async function runScan() {
     }
     const page = pages.get(entry.pageId);
     const anchor = outbox.anchors[title];
-    if (!page || titleOf(page) !== title || (anchor && anchor.localRev === Number(page.rev_id))) {
-      // Deleted (or moved away) here, or uploaded
+    if (page && titleOf(page) === title && anchor && anchor.localRev === Number(page.rev_id)) {
+      // Uploaded
       delete outbox.entries[title];
       continue;
     }
-    // An imported revision, newer than the edit, is current: the edit stays
-    // in the page's history (localRev)
+    if (!page || titleOf(page) !== title) {
+      // Deleted here, or moved away
+      if (worthKeeping(entry)) {
+        entry.pageState = 'pageGone';
+      } else {
+        delete outbox.entries[title];
+      }
+      continue;
+    }
+    // Its page is back under the title (or never left), and an imported
+    // revision, newer than the edit, is current: the edit stays in the page's
+    // history (localRev)
+    entry.pageState = null;
     markConflict(entry, 'newerImported');
   }
 
@@ -350,17 +531,18 @@ function conflictResult(title, reason) {
 }
 
 // The site's current revision of `title`: { revid, timestamp }, or null when
-// there is no such page
+// there is no such page; and the site's time now (`now`)
 async function siteRevision(title) {
-  const answer = await account.apiGet({ action: 'query', prop: 'revisions', titles: title, rvprop: 'ids|timestamp' });
+  const answer = await account.apiGet({ action: 'query', prop: 'revisions', titles: title, rvprop: 'ids|timestamp', curtimestamp: '1' });
   const page = answer.query && answer.query.pages && answer.query.pages[0];
   if (!page || page.invalid) {
-    throw new remote.ApiError('invalidtitle', `האתר לא קיבל את שם הדף ${title}`);
+    throw new remote.ApiError('invalidtitle', `האתר לא קיבל את שם הדף ${title}${page && page.invalidreason ? `: ${page.invalidreason}` : ''}`);
   }
+  const now = answer.curtimestamp || null;
   if (page.missing || !page.revisions || page.revisions.length === 0) {
-    return null;
+    return { current: null, now };
   }
-  return { revid: page.revisions[0].revid, timestamp: page.revisions[0].timestamp };
+  return { current: { revid: page.revisions[0].revid, timestamp: page.revisions[0].timestamp }, now };
 }
 
 async function csrfToken() {
@@ -368,13 +550,28 @@ async function csrfToken() {
   return answer.query.tokens.csrftoken;
 }
 
-// Upload the edit `entry` (its status is pending). `session.token` holds the
-// edit token of the batch. Resolves with the result of the title; throws what
-// stops the batch (the site cannot be reached, the account was refused).
+// An error that every following edit would get too (the batch stops)
+function stopsBatch(error) {
+  return error instanceof remote.SiteUnreachableError || error instanceof remote.AuthError ||
+    (error instanceof remote.ApiError && (STOP_ERRORS.includes(error.code) || /^internal_api_error/.test(error.code || '') ||
+      (error.status !== null && error.status >= 500)));
+}
+
+// What went wrong, as the user is told it
+function describeError(error) {
+  if (error instanceof remote.AuthError || (error instanceof remote.ApiError && error.code === 'assertuserfailed')) {
+    return `האתר לא קיבל את ההתחברות: ${error.message}`;
+  }
+  return error.message;
+}
+
+// Upload the edit `entry` (uploadable). `session.token` holds the edit token
+// of the batch. Resolves with the result of the title; throws what keeps it
+// pending (see upload()).
 async function uploadEntry(entry, session) {
   const { title } = entry;
   const { text } = await localWiki.revisionText(entry.localRev);
-  const current = await siteRevision(title);
+  const { current, now } = await siteRevision(title);
   if (!entry.base && current) {
     return conflictResult(title, 'existsOnSite');
   }
@@ -387,10 +584,17 @@ async function uploadEntry(entry, session) {
 
   const params = { action: 'edit', title, text, summary: entry.summary || '', assert: 'user' };
   if (entry.base) {
-    // The site checks again, should the page change in the meantime
-    Object.assign(params, { baserevid: String(entry.base.rev), basetimestamp: entry.base.timestamp, nocreate: '1' });
+    // The site checks again, should the page change in the meantime. Not
+    // basetimestamp: with it, MediaWiki takes a change by the same account
+    // since then for no conflict (EditPage, userWasLastToEdit), and the edit
+    // would overwrite it.
+    Object.assign(params, { baserevid: String(entry.base.rev), nocreate: '1' });
   } else {
     params.createonly = '1';
+  }
+  if (now) {
+    // A page deleted on the site after this time is not created again
+    params.starttimestamp = now;
   }
   if (config.editTag) {
     params.tags = config.editTag;
@@ -418,21 +622,40 @@ async function uploadEntry(entry, session) {
   const edit = answer.edit || {};
   if (edit.result !== 'Success') {
     // Stopped by an extension of the site (a captcha, an edit filter)
-    throw new remote.ApiError(edit.result || 'unknown', `האתר לא שמר את העריכה${edit.info ? `: ${edit.info}` : ''}`);
+    throw new Error(`האתר לא שמר את העריכה (${edit.result || 'אין תשובה'}). כדאי לבדוק את הדף באתר`);
+  }
+  const unchanged = Boolean(edit.nochange) && current !== null;
+  if (unchanged) {
+    // No new revision: the site's text was already the edit's. Only while the
+    // page is still at the base: otherwise the site merged it into a newer
+    // revision, which happened to have it already
+    const after = await siteRevision(title);
+    if (!after.current || after.current.revid !== current.revid) {
+      return conflictResult(title, 'mergedOnSite');
+    }
+  }
+  if (!unchanged && (!Number.isInteger(edit.newrevid) || typeof edit.newtimestamp !== 'string' || !edit.newtimestamp)) {
+    throw new Error('האתר ענה שהעריכה נשמרה, אבל לא מסר את הגרסה החדשה. יש לבדוק את הדף באתר לפני שמנסים שוב');
+  }
+  // The page the site saved the edit on must be the base: when the page
+  // changed meanwhile, MediaWiki merges changes that do not overlap, and the
+  // revision it saves is not the local text
+  if (!unchanged && Number(edit.oldrevid || 0) !== (entry.base ? entry.base.rev : 0)) {
+    return conflictResult(title, 'mergedOnSite');
   }
   // The text the site has now: the new revision, or the base when the edit
   // changed nothing (the text was already there)
-  const unchanged = Boolean(edit.nochange) && current !== null;
   const siteRev = unchanged ? current.revid : edit.newrevid;
   const siteTimestamp = unchanged ? current.timestamp : edit.newtimestamp;
-  // The anchor first: once it is kept, the edit is not pending, whatever
-  // happens next. (Should the app stop before it is kept, the edit is still
-  // pending on a base the site has moved on from: a conflict, never a second
-  // upload.)
-  updateEntry(title, (unused, outbox) => {
-    delete outbox.entries[title];
-    outbox.anchors[title] = { localRev: entry.localRev, siteRev, siteTimestamp };
-  });
+  // The anchor first, whatever became of the entry meanwhile: once it is
+  // kept, the edit is not pending. (Should the app stop before it is kept,
+  // the edit is still pending on a base the site has moved on from: a
+  // conflict, never a second upload. Should it stop after, the next scan
+  // brings the record up to the anchor.)
+  const outbox = syncState.readOutbox(dataPath());
+  delete outbox.entries[title];
+  outbox.anchors[title] = { localRev: entry.localRev, siteRev, siteTimestamp };
+  syncState.writeOutbox(dataPath(), outbox);
   if (!unchanged) {
     syncState.setPageRevision(dataPath(), title, siteRev, siteTimestamp);
   }
@@ -444,12 +667,14 @@ async function uploadEntry(entry, session) {
 // title: { title, result, message } where result is
 //   'uploaded'  sent (siteRev: the site's revision now; nochange: the site
 //               already had the text)
-//   'conflict'  not sent: the edit must be resolved first (reason)
+//   'conflict'  not sent, or merged by the site: the edit must be resolved
+//               first (reason)
 //   'refused'   not sent: not allowed (the experiments page only, for now)
-//   'failed'    not sent: the site refused it (protected page, blocked user,
-//               ...) or it could not be read here; it stays pending
+//   'failed'    not sent, or not known to be saved: the site refused it
+//               (protected page, edit filter, ...) or it could not be read
+//               here; it stays pending, with the reason (lastError)
 //   'notTried'  not sent: an earlier title stopped the batch (the site could
-//               not be reached, or refused the account)
+//               not be reached, refused the account, is read-only, ...)
 function upload(titles) {
   return serial('upload', async () => {
     const status = serverManager.getStatus();
@@ -485,19 +710,19 @@ function upload(titles) {
         results.push({ title, result: 'failed', message: 'אין בדף הזה עריכה מקומית שממתינה להעלאה' });
         continue;
       }
-      if (entry.status === 'conflict') {
-        results.push({ title, result: 'conflict', reason: entry.conflict, message: CONFLICTS[entry.conflict] || entry.conflict });
+      if (!uploadable(entry)) {
+        results.push({ title, result: 'conflict', reason: reasonOf(entry), message: CONFLICTS[reasonOf(entry)] || reasonOf(entry) });
         continue;
       }
       try {
         results.push(await uploadEntry(entry, session));
       } catch (error) {
-        const message = error instanceof remote.AuthError ? `האתר לא קיבל את ההתחברות: ${error.message}` : error.message;
+        const message = describeError(error);
         updateEntry(title, current => {
           current.lastError = { at: new Date().toISOString(), message };
         });
         results.push({ title, result: 'failed', message });
-        if (error instanceof remote.SiteUnreachableError || error instanceof remote.AuthError) {
+        if (stopsBatch(error)) {
           stopped = message;
         }
       }
@@ -508,5 +733,5 @@ function upload(titles) {
 
 module.exports = {
   events, configure, scan, upload, getStatus, UPLOAD_ALLOWED_TITLES, EDIT_TAG, CONFLICTS,
-  _internal: { scanStatement, findBase, uploadAllowed, SCAN_MARKER, LOCAL_ADDRESSES, SYSTEM_USERS }
+  _internal: { scanStatement, chainStatement, findBase, reaches, uploadAllowed, SCAN_MARKER, CHAIN_MARKER, LOCAL_ADDRESSES, SYSTEM_USERS }
 };

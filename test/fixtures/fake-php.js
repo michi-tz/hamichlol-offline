@@ -46,9 +46,12 @@
 //                            { pages: [{ id, ns, title (as the database has it:
 //                                underscores), latest }],
 //                              revisions: [{ id, page, parent, timestamp
-//                                (20261120100000), local (made here, not
+//                                (20261120100000), sha1 (default
+//                                'sha1of<id>'), local (made here, not
 //                                imported), comment, text }],
-//                              failScan (sql.php fails the outbox's query) }
+//                              failScan (sql.php fails the outbox's query),
+//                              scanLog (a file: each scan's first query
+//                                appends how many rows it answered) }
 
 const fs = require('fs');
 const http = require('http');
@@ -65,6 +68,7 @@ const updater = args.find(arg => path.basename(arg) === 'update.php') || mainten
 const SYNC_SCRIPTS = ['importDump', 'initSiteStats', 'rebuildrecentchanges', 'sql', 'refreshLinks', 'rebuildtextindex'];
 // The first line of outbox.js's query (its SCAN_MARKER)
 const OUTBOX_SCAN = '-- outbox: local edits';
+const OUTBOX_CHAIN = '-- outbox: earlier local edits';
 // The local wiki's namespaces, as MediaWiki names them in Hebrew
 const NAMESPACES = { 0: '', 1: 'שיחה', 2: 'משתמש', 4: 'המכלול', 10: 'תבנית', 14: 'קטגוריה', 828: 'יחידה' };
 
@@ -75,33 +79,65 @@ function readWiki() {
 
 const hex = text => (text === null || text === undefined ? null : Buffer.from(text, 'utf8').toString('hex').toUpperCase());
 
-// What sql.php --json prints for outbox.js's query: every revision made here,
-// with its page and the time of its parent; and the current revision of the
-// pages the query names (every value a string, as MySQL's client gives them)
+// What sql.php --json prints for outbox.js's queries (every value a string,
+// as MySQL's client gives them). The first ('top' rows): each page whose
+// current revision was made here, but those the query leaves out (rev_id NOT
+// IN); and the current revision of the pages it names ('page' rows). The
+// second ('chain' rows): the revisions made here of the pages it names, from
+// the given revision on.
 function outboxRows(sql) {
   const wiki = readWiki();
   const pageOf = id => wiki.pages.find(page => page.id === id);
   const revisionOf = id => wiki.revisions.find(revision => revision.id === id);
-  const row = (kind, revision, page) => ({
-    kind,
-    rev_id: String(revision.id),
-    rev_parent_id: String(revision.parent || 0),
-    rev_timestamp: revision.timestamp,
-    page_id: String(page.id),
-    page_namespace: String(page.ns),
-    title: hex(page.title),
-    page_latest: String(page.latest),
-    summary: kind === 'local' ? hex(revision.comment || '') : null,
-    parent_timestamp: kind === 'local' && revisionOf(revision.parent) ? revisionOf(revision.parent).timestamp : null
-  });
-  const rows = wiki.revisions.filter(revision => revision.local && pageOf(revision.page))
-    .map(revision => row('local', revision, pageOf(revision.page)));
+  const sha1Of = revision => (revision ? revision.sha1 || `sha1of${revision.id}` : null);
+  const row = (kind, revision, page) => {
+    const parent = revisionOf(revision.parent);
+    const local = kind !== 'page';
+    return {
+      kind,
+      rev_id: String(revision.id),
+      rev_parent_id: String(revision.parent || 0),
+      rev_timestamp: revision.timestamp,
+      sha1: sha1Of(revision),
+      page_id: String(page.id),
+      page_namespace: String(page.ns),
+      title: hex(page.title),
+      page_latest: String(page.latest),
+      summary: local ? hex(revision.comment || '') : null,
+      parent_timestamp: local && parent ? parent.timestamp : null,
+      parent_sha1: local && parent ? sha1Of(parent) : null,
+      parent_local: local ? (parent && parent.local ? '1' : '0') : null,
+      is_local: revision.local ? '1' : '0'
+    };
+  };
+  const rows = [];
+  if (sql.startsWith(OUTBOX_CHAIN)) {
+    const asked = [...sql.matchAll(/r\.rev_page = (\d+) AND r\.rev_id >= (\d+)/g)].map(match => [Number(match[1]), Number(match[2])]);
+    for (const revision of wiki.revisions) {
+      const page = pageOf(revision.page);
+      if (revision.local && page && asked.some(([id, from]) => id === page.id && revision.id >= from)) {
+        rows.push(row('chain', revision, page));
+      }
+    }
+    return { wiki, rows };
+  }
+  const skipped = /rev_id NOT IN \(([\d, ]+)\)/.exec(sql);
+  const skip = skipped ? skipped[1].split(',').map(Number) : [];
+  for (const page of wiki.pages) {
+    const revision = revisionOf(page.latest);
+    if (revision && revision.local && !skip.includes(revision.id)) {
+      rows.push(row('top', revision, page));
+    }
+  }
   const asked = /page_id IN \(([\d, ]+)\)/.exec(sql);
   for (const id of asked ? asked[1].split(',').map(Number) : []) {
     const page = pageOf(id);
     if (page) {
       rows.push(row('page', revisionOf(page.latest), page));
     }
+  }
+  if (wiki.scanLog) {
+    fs.appendFileSync(wiki.scanLog, `${JSON.stringify({ rows: rows.length })}\n`);
   }
   return { wiki, rows };
 }
@@ -157,7 +193,7 @@ function runSyncScript(script, scriptArgs) {
       console.error(`Fake ${script} error: something broke`);
       process.exit(1);
     }
-    if (script === 'sql' && entry.file && entry.file.startsWith(OUTBOX_SCAN)) {
+    if (script === 'sql' && entry.file && (entry.file.startsWith(OUTBOX_SCAN) || entry.file.startsWith(OUTBOX_CHAIN))) {
       const { wiki, rows } = outboxRows(entry.file);
       if (wiki.failScan) {
         console.error('Fake sql error: Table \'mw_actor\' is broken');
@@ -165,6 +201,8 @@ function runSyncScript(script, scriptArgs) {
       }
       // As PHP may: a notice before the result
       console.log('PHP Deprecated:  something old in Fake.php on line 1');
+      // And a warning on the other stream: [ and ] that are not the result's
+      console.error('PHP Warning:  Undefined array key [0] in Fake.php on line 2');
       console.log(JSON.stringify(rows, null, 4));
     } else if (script === 'sql') {
       const max = process.env.FAKE_PHP_MAX_PAGE_ID || '10';

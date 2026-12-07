@@ -292,7 +292,8 @@ ${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיוב
 
     const result = await syncPackages.importExportFile(file);
     expect(result).to.include({ pages: 2, added: 2 });
-    expect(syncState.readPages(dataDir)['ערך מיובא']).to.deep.equal({ rev: 90002, timestamp: '2026-11-20T10:00:00Z' });
+    // With the export's SHA-1, which tells the revision apart in the wiki
+    expect(syncState.readPages(dataDir)['ערך מיובא']).to.deep.equal({ rev: 90002, timestamp: '2026-11-20T10:00:00Z', sha1: sha1Base36('צפרדעון {{בדיקת ייבוא|פרמטר}} [[קטגוריה:ייבוא בדיקה]]') });
 
     // Readable at once, the template included
     const { parse } = await api(`action=parse&prop=text&formatversion=2&page=${encodeURIComponent('ערך מיובא')}`);
@@ -495,6 +496,127 @@ ${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיוב
     const current = await api(`action=query&prop=revisions&rvprop=content&rvslots=main&formatversion=2&titles=${encodeURIComponent('תבנית:בדיקת ייבוא')}`);
     expect(current.query.pages[0].revisions[0].slots.main.content).to.equal(text);
     expect(await waitFor(() => !syncBackground.isRunning(), 240000)).to.be.true;
+  });
+
+  // The scan's queries on what the real wiki holds: many local revisions of
+  // a page, an edit by a system user, revisions imported from the site's
+  // anonymous authors (127.0.0.1 among them), a move and a move back, a
+  // deletion and an undeletion, and an upload in the middle of a chain
+  it('should find the local edits in a wiki of many revisions, moves and deletions', async function() {
+    const outbox = require('../../src/sync/outbox');
+    const syncState = require('../../src/sync/state');
+    const syncPackages = require('../../src/sync/packages');
+    const syncBackground = require('../../src/sync/background');
+    const localWiki = require('../../src/sync/local-wiki');
+    const version = getStatus().tools.mediawiki.version;
+    const mediaWikiPath = getPaths().mediaWikiPath;
+    const entries = () => syncState.readOutbox(dataDir).entries;
+    const maintenance = (args, input = '') => execFileSync(systemTools.findSystemPhp().exe, [path.join(mediaWikiPath, 'maintenance', 'run.php'), ...args], {
+      cwd: mediaWikiPath,
+      input,
+      env: { ...process.env, HAMICHLOL_DB_PORT: String(ports.mysqlPort) }
+    }).toString();
+    const latest = async title => (await api(`action=query&prop=revisions&rvprop=ids|user&formatversion=2&titles=${encodeURIComponent(title)}`)).query.pages[0];
+
+    const page = (title, id, revId, contributor, text) => `  <page>
+    <title>${title}</title>
+    <ns>0</ns>
+    <id>${id}</id>
+    <revision>
+      <id>${revId}</id>
+      <timestamp>2026-11-25T10:00:00Z</timestamp>
+      <contributor>${contributor}</contributor>
+      <model>wikitext</model>
+      <format>text/x-wiki</format>
+      <text xml:space="preserve">${text}</text>
+      <sha1>${sha1Base36(text)}</sha1>
+    </revision>
+  </page>
+`;
+    const editor = '<username>עורך באתר</username><id>77</id>';
+    const file = path.join(dataDir, 'ייצוא שני.xml');
+    fs.writeFileSync(file, `<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0.11" xml:lang="he">
+  <siteinfo>
+    <sitename>המכלול</sitename>
+    <base>https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99</base>
+    <generator>MediaWiki ${version}</generator>
+  </siteinfo>
+${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוגן באמצע', 6002, 90041, editor, 'בסיס')}${page('עריכת מערכת', 6003, 90042, editor, 'בסיס')}${page('ערך מכתובת', 6004, 90043, '<ip>10.1.2.3</ip>', 'מאלמוני')}${page('ערך מכתובת מקומית', 6005, 90044, '<ip>127.0.0.1</ip>', 'מאלמוני')}</mediawiki>
+`);
+    await syncPackages.importExportFile(file);
+    expect(await waitFor(() => !syncBackground.isRunning(), 240000), 'background work').to.be.true;
+    // The site's anonymous authors keep their addresses, 127.0.0.1 too: as
+    // the local wiki's anonymous users. Imported all the same (by time and SHA-1).
+    expect((await latest('ערך מכתובת')).revisions[0].user).to.equal('10.1.2.3');
+    expect((await latest('ערך מכתובת מקומית')).revisions[0].user).to.equal('127.0.0.1');
+    expect(entries()).to.not.have.property('ערך מכתובת');
+    expect(entries()).to.not.have.property('ערך מכתובת מקומית');
+
+    // 160 local edits of one page, 10 of another, and one by a system user
+    // (MediaWiki's mark, not its name, tells it apart)
+    const services = 'use MediaWiki\\MediaWikiServices; use MediaWiki\\Title\\Title; use MediaWiki\\Revision\\SlotRecord; use MediaWiki\\Content\\WikitextContent; use MediaWiki\\CommentStore\\CommentStoreComment;';
+    const edits = (user, title, count) => `$u = ${user}; for ($i = 1; $i <= ${count}; $i++) { $p = MediaWikiServices::getInstance()->getWikiPageFactory()->newFromTitle(Title::newFromText('${title}')); ` +
+      `$up = $p->newPageUpdater($u); $up->setContent(SlotRecord::MAIN, new WikitextContent("גרסה מקומית $i")); $up->saveRevision(CommentStoreComment::newUnsavedComment("עריכה $i")); if (!$up->wasSuccessful()) { echo "FAILED\\n"; } }`;
+    const admin = `MediaWikiServices::getInstance()->getUserFactory()->newFromName('${CONFIG.adminUser}')`;
+    // (eval.php runs each line apart: each with its own `use`)
+    const output = maintenance(['eval'], [
+      edits(admin, 'עריכות רבות', 160),
+      edits(admin, 'עוגן באמצע', 10),
+      edits("\\MediaWiki\\User\\User::newSystemUser('Hamichlol system test', ['steal' => true])", 'עריכת מערכת', 1)
+    ].map(line => `${services} ${line}\n`).join(''));
+    expect(output).to.not.include('FAILED');
+    const many = await latest('עריכות רבות');
+    expect(many.revisions[0].user).to.equal(CONFIG.adminUser);
+    expect((await latest('עריכת מערכת')).revisions[0].user).to.equal('Hamichlol system test');
+
+    // The 5th local edit of the second page was uploaded (as the site's 95005)
+    const { query } = await api(`action=query&prop=revisions&rvprop=ids&rvlimit=20&rvdir=newer&formatversion=2&titles=${encodeURIComponent('עוגן באמצע')}`);
+    const chain = query.pages[0].revisions.map(revision => revision.revid);
+    expect(chain).to.have.lengthOf(11);
+    const outboxFile = syncState.readOutbox(dataDir);
+    outboxFile.anchors['עוגן באמצע'] = { localRev: chain[5], siteRev: 95005, siteTimestamp: '2026-11-26T10:00:00Z' };
+    syncState.writeOutbox(dataDir, outboxFile);
+
+    await outbox.scan();
+
+    expect(entries()['עריכות רבות']).to.deep.include({
+      localRev: many.revisions[0].revid,
+      base: { rev: 90040, timestamp: '2026-11-25T10:00:00Z' },
+      status: 'pending',
+      conflict: null
+    });
+    expect((await localWiki.revisionText(entries()['עריכות רבות'].localRev)).text).to.equal('גרסה מקומית 160');
+    expect(entries()['עוגן באמצע']).to.deep.include({ localRev: chain[10], base: { rev: 95005, timestamp: '2026-11-26T10:00:00Z' }, status: 'pending' });
+    expect(syncState.readPages(dataDir)['עוגן באמצע']).to.include({ rev: 95005 });
+    expect(entries()).to.not.have.property('עריכת מערכת');
+    expect(entries()).to.not.have.property('ערך מכתובת מקומית');
+    // Seen again: still so
+    await outbox.scan();
+    expect(entries()['עריכות רבות']).to.deep.include({ base: { rev: 90040, timestamp: '2026-11-25T10:00:00Z' }, status: 'pending' });
+
+    // Moved, leaving a redirect: the edit is kept, not uploadable
+    const moves = path.join(dataDir, 'moves.txt');
+    fs.writeFileSync(moves, 'עריכות רבות|עריכות רבות (הועבר)\n');
+    maintenance(['moveBatch', '-u', CONFIG.adminUser, moves]);
+    await outbox.scan();
+    expect(entries()['עריכות רבות']).to.deep.include({ pageState: 'pageReplaced', base: { rev: 90040, timestamp: '2026-11-25T10:00:00Z' } });
+    expect(outbox.getStatus().entries.find(entry => entry.title === 'עריכות רבות').conflictMessage).to.equal(outbox.CONFLICTS.pageReplaced);
+    // And moved back over the redirect
+    fs.writeFileSync(moves, 'עריכות רבות (הועבר)|עריכות רבות\n');
+    maintenance(['moveBatch', '-u', CONFIG.adminUser, moves]);
+    expect((await latest('עריכות רבות')).pageid).to.equal(many.pageid);
+    await outbox.scan();
+    expect(entries()['עריכות רבות']).to.deep.include({ pageId: many.pageid, pageState: null, status: 'pending', base: { rev: 90040, timestamp: '2026-11-25T10:00:00Z' } });
+
+    // Deleted, and undeleted
+    const deletions = path.join(dataDir, 'deletions.txt');
+    fs.writeFileSync(deletions, 'עוגן באמצע\n');
+    maintenance(['deleteBatch', '-u', CONFIG.adminUser, deletions]);
+    await outbox.scan();
+    expect(entries()['עוגן באמצע']).to.deep.include({ pageState: 'pageGone', base: { rev: 95005, timestamp: '2026-11-26T10:00:00Z' } });
+    maintenance(['undelete', '-u', CONFIG.adminUser, 'עוגן באמצע']);
+    await outbox.scan();
+    expect(entries()['עוגן באמצע']).to.deep.include({ pageState: null, status: 'pending', base: { rev: 95005, timestamp: '2026-11-26T10:00:00Z' } });
   });
 
   it('should listen on the loopback interface only', async function() {

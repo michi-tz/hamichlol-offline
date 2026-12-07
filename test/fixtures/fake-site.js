@@ -31,15 +31,27 @@
 //   delayMs    every answer of the token endpoint and the API waits this long
 //   tokenEndpointStatus  the token endpoint answers this HTTP status with a
 //              JSON error that is not an OAuth refusal (e.g. 404, 500)
-//   pages      the site's pages: { "<title>": { revid, timestamp, text } }
+//   pages      the site's pages: { "<title>": { revid, timestamp, text, user } }
 //   protected  titles only administrators may edit (protectedpage)
 //   definedTags  the change tags edits may carry
 //   badTokenOnce  the next edit is refused with badtoken (as after the
 //              session behind the token ended), and a new token is issued
+//   badTokenTimes  as badTokenOnce, for this many edits
 //   unreachableOnEdit  the next edits are cut off (no answer at all) before
 //              they are saved
+//   cutAfterSave  the next edit is saved, and then cut off (no answer)
 //   changeBeforeEdit  a title someone else edits on the site between the
-//              app's look at the page and its edit
+//              app's look at the page and its edit; or { title, self: true }:
+//              this account edits it (as from another device)
+//   mergeOnConflict  a conflict is merged (as merge3 does when the changes do
+//              not overlap) and saved on the page's current revision
+//   editAnswer  the next edit is saved, and answered with this `edit` object
+//   editError  the next edit (every edit, with editErrorStays) is refused with
+//              this { code, text, status (HTTP, default 200) }
+//   onEdit     a function each edit request calls first, with its parameters
+//   curtimestamp  the site's time, for requests with curtimestamp
+// Titles holding [ ] { } | # < > are invalid. Edits with basetimestamp are
+// checked as MediaWiki does: a change since by this account is no conflict.
 // `requests` lists what was asked: { method, path, params, auth }; `edits`,
 // the edits saved: the parameters they were sent with.
 
@@ -66,6 +78,14 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
     protected: [],
     definedTags: [],
     badTokenOnce: false,
+    badTokenTimes: 0,
+    mergeOnConflict: false,
+    cutAfterSave: false,
+    editAnswer: null,
+    editError: null,
+    editErrorStays: false,
+    onEdit: null,
+    curtimestamp: '2026-12-07T08:00:00Z',
     unreachableOnEdit: false,
     changeBeforeEdit: null,
     edits: [],
@@ -98,7 +118,7 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
 
   const fail = (res, code, text) => json(res, 200, { errors: [{ code, text, module: 'edit' }], docref: 'See the API help' });
 
-  // action=edit, as MediaWiki's ApiEditPage answers it
+  // action=edit, as MediaWiki's ApiEditPage and EditPage answer it
   function edit(req, res, params) {
     if (site.unreachableOnEdit) {
       // Cut off without an answer
@@ -109,14 +129,27 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
       fail(res, 'permissiondenied', 'You do not have permission to edit this page.');
       return;
     }
+    if (site.onEdit) {
+      site.onEdit(params);
+    }
     if (site.badTokenOnce) {
       site.badTokenOnce = false;
-      site.csrfToken = `csrf-token-${site.edits.length + 2}+\\`;
+      site.badTokenTimes = Math.max(site.badTokenTimes, 1);
+    }
+    if (site.badTokenTimes > 0) {
+      site.badTokenTimes -= 1;
+      site.csrfToken = `csrf-token-${site.requests.length}+\\`;
       fail(res, 'badtoken', 'Invalid CSRF token.');
       return;
     }
     if (params.token !== site.csrfToken) {
       fail(res, 'badtoken', 'Invalid CSRF token.');
+      return;
+    }
+    if (site.editError) {
+      const { code, text, status = 200 } = site.editError;
+      site.editError = site.editErrorStays ? site.editError : null;
+      json(res, status, { errors: [{ code, text, module: 'edit' }], docref: 'See the API help' });
       return;
     }
     for (const tag of (params.tags || '').split('|').filter(Boolean)) {
@@ -125,10 +158,13 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
         return;
       }
     }
-    if (site.changeBeforeEdit === params.title && site.pages[params.title]) {
+    const change = site.changeBeforeEdit && (site.changeBeforeEdit.title || site.changeBeforeEdit);
+    if (change === params.title && site.pages[params.title]) {
+      // Someone (or this account, with `self`) edits the page meanwhile
+      const self = Boolean(site.changeBeforeEdit.self);
       site.changeBeforeEdit = null;
       const page = site.pages[params.title];
-      site.pages[params.title] = { revid: site.nextRevId++, timestamp: '2026-12-07T09:00:00Z', text: `${page.text} (someone else)` };
+      site.pages[params.title] = { revid: site.nextRevId++, timestamp: '2026-12-07T09:00:00Z', text: `${page.text} (someone else)`, user: self ? site.username : 'someone' };
     }
     const page = site.pages[params.title];
     if (params.createonly && page) {
@@ -143,27 +179,47 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
       fail(res, 'protectedpage', 'This page has been protected to prevent editing or other actions.');
       return;
     }
-    // Without merging: any change since the base is a conflict
-    if (page && params.baserevid && Number(params.baserevid) !== page.revid) {
-      fail(res, 'editconflict', 'Edit conflict.');
-      return;
+    let text = params.text;
+    if (page) {
+      // EditPage: wpEdittime is basetimestamp when it is sent, and only
+      // without baserevid the page's own time (no conflict then)
+      const edittime = params.basetimestamp || (params.baserevid ? null : page.timestamp);
+      const conflict = (edittime !== null && edittime !== page.timestamp) ||
+        (params.baserevid !== undefined && Number(params.baserevid) !== page.revid);
+      // With edittime, a change by the same account since is no conflict
+      // (userWasLastToEdit): the edit overwrites it
+      const suppressed = conflict && edittime && page.user === site.username;
+      if (conflict && !suppressed) {
+        if (!site.mergeOnConflict) {
+          fail(res, 'editconflict', 'Edit conflict.');
+          return;
+        }
+        // merge3 succeeded: saved on the current revision
+        text = `${params.text}\n${page.text}`;
+      }
     }
-    if (page && page.text === params.text) {
+    if (page && page.text === text) {
       site.edits.push(params);
       json(res, 200, { edit: { result: 'Success', pageid: 1, title: params.title, contentmodel: 'wikitext', nochange: true } });
       return;
     }
     const revid = site.nextRevId++;
     const timestamp = new Date(Date.UTC(2026, 11, 7, 10, 0, site.edits.length)).toISOString().replace(/\.\d+Z$/, 'Z');
-    site.pages[params.title] = { revid, timestamp, text: params.text };
+    site.pages[params.title] = { revid, timestamp, text, user: site.username };
     site.edits.push(params);
-    json(res, 200, {
-      edit: {
-        ...(page ? {} : { new: true }),
-        result: 'Success', pageid: 1, title: params.title, contentmodel: 'wikitext',
-        oldrevid: page ? page.revid : 0, newrevid: revid, newtimestamp: timestamp
-      }
-    });
+    if (site.cutAfterSave) {
+      // Saved, but the answer never comes
+      site.cutAfterSave = false;
+      req.socket.destroy();
+      return;
+    }
+    const answer = site.editAnswer ? site.editAnswer : {
+      ...(page ? {} : { new: true }),
+      result: 'Success', pageid: 1, title: params.title, contentmodel: 'wikitext',
+      oldrevid: page ? page.revid : 0, newrevid: revid, newtimestamp: timestamp
+    };
+    site.editAnswer = null;
+    json(res, 200, { edit: answer });
   }
 
   const server = http.createServer(async (req, res) => {
@@ -291,12 +347,15 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
       }
       if (params.prop === 'revisions' && params.titles) {
         const pages = params.titles.split('|').map(title => {
+          if (/[[\]{}|#<>]/.test(title)) {
+            return { title, invalidreason: 'The requested page title contains invalid characters.', invalid: true };
+          }
           const page = site.pages[title];
           return page
             ? { pageid: 1, ns: 0, title, revisions: [{ revid: page.revid, parentid: 0, timestamp: page.timestamp }] }
             : { ns: 0, title, missing: true };
         });
-        json(res, 200, { batchcomplete: true, query: { pages } });
+        json(res, 200, { batchcomplete: true, ...(params.curtimestamp ? { curtimestamp: site.curtimestamp } : {}), query: { pages } });
         return;
       }
       if (params.action === 'edit' && req.method === 'POST') {

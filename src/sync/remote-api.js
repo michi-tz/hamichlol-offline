@@ -29,9 +29,11 @@ class SiteUnreachableError extends Error {
 class AuthError extends Error {}
 
 class ApiError extends Error {
-  constructor(code, info) {
+  // `status`: the HTTP status of the answer, where there was one
+  constructor(code, info, status = null) {
     super(`האתר החזיר שגיאה: ${info || code}`);
     this.code = code;
+    this.status = status;
   }
 }
 
@@ -117,10 +119,14 @@ function apiAnswer(response) {
     if (response.status === 401 || /^mwoauth-invalid-authorization/.test(code || '')) {
       throw new AuthError(text || info || code);
     }
-    throw new ApiError(code, text || info);
+    throw new ApiError(code, text || info, response.status);
   }
   if (response.status === 401) {
     throw new AuthError('האתר לא קיבל את פרטי ההתחברות');
+  }
+  if (response.status >= 500) {
+    // A server error, in JSON but without the API's error
+    throw new ApiError(`http-${response.status}`, `שגיאת שרת (קוד ${response.status})`, response.status);
   }
   return response.json;
 }

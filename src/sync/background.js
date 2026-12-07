@@ -121,11 +121,11 @@ function lowerPriority(child) {
   }
 }
 
-async function runScript(job, script, args) {
+async function runScript(job, script, args, options = {}) {
   if (job.stopping) {
     throw Object.assign(new Error('stopped'), { stopped: true });
   }
-  const { child, done } = serverManager.startMaintenance(script, args, { label: `${script}.php` });
+  const { child, done } = serverManager.startMaintenance(script, args, { label: `${script}.php`, ...options });
   // Below the wiki's own server: reading the wiki comes first
   lowerPriority(child);
   job.children.add(child);
@@ -138,7 +138,7 @@ async function runScript(job, script, args) {
 
 // Run `statements` with sql.php (see localWiki.runSql), as a script of `job`
 function runSql(job, statements) {
-  return localWiki.runSql(statements, { runScript: (script, args) => runScript(job, script, args) });
+  return localWiki.runSql(statements, { runScript: (script, args, options) => runScript(job, script, args, options) });
 }
 
 // The highest page id of the wiki, or 0 for a wiki without pages

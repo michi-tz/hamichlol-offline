@@ -2171,7 +2171,8 @@ function outputTail(output, lines = 6) {
 // 'importDump') with `args` on the wiki. The database server must run.
 // Returns { child, done }: `done` resolves with the script's output, or
 // rejects with a message that names `label` (Hebrew) and ends with the end of
-// its output. `onOutput` receives each piece of output as it comes; `input`, a
+// its output. `onOutput(text, stream)` receives each piece of output as it
+// comes ('stdout' or 'stderr'); `input`, a
 // readable stream, is piped to the script's standard input.
 function startMaintenance(script, args, { label = script, onOutput, input } = {}) {
   if (!mysqlProcess && !isDevMode()) {
@@ -2204,15 +2205,17 @@ function startMaintenance(script, args, { label = script, onOutput, input } = {}
     writeRunState();
   });
   let output = '';
-  const collect = chunk => {
-    const text = chunk.toString();
+  const collect = stream => text => {
     output = (output + text).slice(-MAINTENANCE_OUTPUT_TAIL);
     if (onOutput) {
-      onOutput(text);
+      onOutput(text, stream);
     }
   };
-  child.stdout.on('data', collect);
-  child.stderr.on('data', collect);
+  // Decoded as a stream: a character split between two pieces stays whole
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', collect('stdout'));
+  child.stderr.on('data', collect('stderr'));
   const done = new Promise((resolve, reject) => {
     child.once('error', error => {
       reject(new Error(`${label} נכשל.\n${error.code === 'ENOENT' ? 'PHP לא נמצא' : error.message}`));

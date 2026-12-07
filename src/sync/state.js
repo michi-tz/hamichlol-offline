@@ -7,7 +7,9 @@
 //                      pending: { refreshLinks, searchIndex, since } | null,
 //                      lastBackgroundError: { at, message } | null }
 //   sync-pages.json  for every imported page, the site's revision it was
-//                    imported at: { "<title>": { rev, timestamp } }. Uploading
+//                    imported at: { "<title>": { rev, timestamp, sha1 } } (sha1:
+//                    base 36, as the export has it; not in records written
+//                    before it was kept, nor in those an upload wrote). Uploading
 //                    a local edit sends it as the base revision, so the site
 //                    can tell whether the page changed there in the meantime.
 //                    Kept apart from sync-state.json: it holds an entry for
@@ -21,6 +23,7 @@
 //                    { entries: { "<title>": { title, ns, pageId, localRev,
 //                        localTimestamp, summary, base: { rev, timestamp } | null,
 //                        baseUnknown, status: 'pending' | 'conflict', conflict,
+//                        pageState: null | 'pageGone' | 'pageReplaced',
 //                        lastError, firstSeen } },
 //                      anchors: { "<title>": { localRev, siteRev, siteTimestamp } } }
 //
@@ -87,15 +90,19 @@ function readPages(dataPath) {
   return readJson(path.join(dataPath, PAGES_FILE), () => ({}));
 }
 
-// Record the site's revisions of imported pages ([{ title, revId, timestamp }]).
-// A page keeps the newest revision recorded for it: a file exported earlier,
-// imported after a newer one, does not move it back (importDump.php does not
-// make the older revision the page's current one either).
-// Returns { added, updated }.
+// Record the site's revisions of imported pages ([{ title, revId, timestamp,
+// sha1 }]). A page keeps the newest revision recorded for it: a file exported
+// earlier, imported after a newer one, does not move it back (importDump.php
+// does not make the older revision the page's current one either). The
+// revision's SHA-1 (base 36, as the export has it) is kept where the export
+// gave one: with the timestamp, it tells the imported revision in the local
+// wiki apart (outbox.js). Returns { added, updated }.
 function recordPages(dataPath, pages) {
   const known = readPages(dataPath);
   let added = 0;
   let updated = 0;
+  let changed = false;
+  const recordOf = page => ({ rev: page.revId, timestamp: page.timestamp, ...(page.sha1 ? { sha1: page.sha1 } : {}) });
   for (const page of pages) {
     const entry = known[page.title];
     if (!entry) {
@@ -104,11 +111,16 @@ function recordPages(dataPath, pages) {
       ((page.timestamp || '') === (entry.timestamp || '') && page.revId > entry.rev)) {
       updated++;
     } else {
+      if (page.revId === entry.rev && page.sha1 && !entry.sha1) {
+        // The same revision, recorded before its SHA-1 was kept
+        entry.sha1 = page.sha1;
+        changed = true;
+      }
       continue;
     }
-    known[page.title] = { rev: page.revId, timestamp: page.timestamp };
+    known[page.title] = recordOf(page);
   }
-  if (added || updated) {
+  if (added || updated || changed) {
     writeJson(path.join(dataPath, PAGES_FILE), known);
   }
   return { added, updated };
