@@ -723,6 +723,45 @@ describe('Application window (dev mode)', function() {
       }
     });
 
+    it('should say when the site merged an upload, and import the page again from the site, at once or when asked', async function() {
+      // Two lines: the local edit changes the first, someone on the site the second
+      const wiki = sampleWiki();
+      wiki.revisions.find(item => item.id === 300).text = 'ניסוי באתר\nשורה שנייה';
+      wiki.revisions.find(item => item.id === 301).text = 'ניסוי מקומי\nשורה שנייה';
+      fs.writeFileSync(wikiFile, JSON.stringify(wiki));
+      site.pages[EXPERIMENTS].text = 'ניסוי באתר\nשורה שנייה';
+      site.changeBeforeEdit = EXPERIMENTS;
+      // The first import of the page from the site fails
+      site.exportFails = 1;
+      await launch(env(), [RESOLVE]);
+      await startWithEdits();
+      const screen = await openScreen();
+      await screen.click('#loginBtn');
+      await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
+      await screen.check(`.entry[data-title="${EXPERIMENTS}"] input`);
+      await screen.click('#uploadBtn');
+      await screen.waitForSelector('#resultList button.refresh-page');
+      const said = await screen.textContent('#resultList');
+      expect(said).to.include('העריכה עלתה ומוזגה באתר. לא הצלחתי לעדכן את הדף המקומי:');
+      expect(said).to.include('אפשר לייבא אותו מחדש');
+      expect(site.pages[EXPERIMENTS].text).to.equal('ניסוי מקומי\nשורה שנייה (someone else)');
+      // Not in the list any more: uploaded
+      await screen.waitForFunction(title => !document.querySelector(`.entry[data-title="${title}"]`), EXPERIMENTS);
+      if (SCREENS) {
+        await saveScreenshot('5-merged-not-refreshed');
+      }
+
+      await screen.click('#resultList button.refresh-page');
+      await screen.waitForFunction(() => /הדף המקומי עודכן לגרסה שבאתר/.test(document.getElementById('resultList').textContent));
+      expect(await screen.$('#resultList button.refresh-page')).to.be.null;
+      // The site's revision is the page's in the local wiki now
+      const local = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
+      const top = local.revisions.find(item => item.id === local.pages.find(item => item.id === 3).latest);
+      expect(top).to.include({ local: false, text: 'ניסוי מקומי\nשורה שנייה (someone else)' });
+      expect(JSON.parse(fs.readFileSync(path.join(dataDir, 'sync-pages.json'), 'utf8'))[EXPERIMENTS].rev).to.equal(site.pages[EXPERIMENTS].revid);
+      expect(await screen.$(`.entry[data-title="${EXPERIMENTS}"]`)).to.be.null;
+    });
+
     it('should rebuild a diff from its allowlist alone, whatever it holds', async function() {
       await launch(env(), [RESOLVE]);
       await startWithEdits();

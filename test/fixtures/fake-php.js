@@ -192,6 +192,46 @@ function localApi(url) {
   return null;
 }
 
+// What importDump.php does to the wiki in $FAKE_PHP_WIKI, if there is one:
+// each page of the export (its last revision) becomes a revision of the
+// page of that title (a new page if there is none), not made here, and the
+// page's current revision if it is newer than the current one. As
+// importDump.php, a revision it has already (by SHA-1 and time) is skipped.
+function importIntoWiki(xml) {
+  const file = process.env.FAKE_PHP_WIKI;
+  if (!file || !fs.existsSync(file)) {
+    return;
+  }
+  const wiki = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const unescape = text => text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+  const field = (text, name) => {
+    const match = new RegExp(`<${name}[^>]*>([\\s\\S]*?)</${name}>`).exec(text);
+    return match ? unescape(match[1]) : null;
+  };
+  for (const [, page] of xml.matchAll(/<page>([\s\S]*?)<\/page>/g)) {
+    const ns = Number(field(page, 'ns') || 0);
+    const fullTitle = field(page, 'title');
+    const title = (ns === 0 ? fullTitle : fullTitle.slice(fullTitle.indexOf(':') + 1)).replace(/ /g, '_');
+    const timestamp = field(page, 'timestamp').replace(/[-:TZ]/g, '');
+    const sha1 = field(page, 'sha1');
+    let target = wiki.pages.find(candidate => candidate.ns === ns && candidate.title === title);
+    if (target && wiki.revisions.some(revision => revision.page === target.id && revision.timestamp === timestamp && revision.sha1 === sha1)) {
+      continue;
+    }
+    const id = Math.max(0, ...wiki.revisions.map(revision => revision.id)) + 1;
+    if (!target) {
+      target = { id: Math.max(0, ...wiki.pages.map(candidate => candidate.id)) + 1, ns, title, latest: id };
+      wiki.pages.push(target);
+    }
+    const latest = wiki.revisions.find(revision => revision.id === target.latest);
+    wiki.revisions.push({ id, page: target.id, parent: target.latest === id ? 0 : target.latest, timestamp, local: false, sha1, text: field(page, 'text') });
+    if (!latest || latest.timestamp < timestamp) {
+      target.latest = id;
+    }
+  }
+  fs.writeFileSync(file, JSON.stringify(wiki));
+}
+
 function runSyncScript(script, scriptArgs) {
   const chunks = [];
   const finish = () => {
@@ -206,6 +246,9 @@ function runSyncScript(script, scriptArgs) {
       input: chunks.length ? Buffer.concat(chunks).toString('utf8') : null
     };
     fs.appendFileSync('maintenance.log', `${JSON.stringify(entry)}\n`);
+    if (script === 'importDump' && entry.input && process.env.FAKE_PHP_FAIL_SCRIPT !== script) {
+      importIntoWiki(entry.input);
+    }
     if (process.env.FAKE_PHP_HANG_SCRIPT === script) {
       setInterval(() => {}, 1000);
       return;

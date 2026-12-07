@@ -792,10 +792,12 @@ describe('Sync: local edits waiting to be uploaded', function() {
         baserevid: '5000',
         nocreate: '1',
         assert: 'user',
-        // The site's time when the app looked at the page
-        starttimestamp: site.curtimestamp,
         token: site.csrfToken
       });
+      // Sent at once: nothing asked of the site about the page before
+      expect(site.requests.filter(request => request.params.prop === 'revisions')).to.deep.equal([]);
+      // Nor starttimestamp: the site's own (the time of the request) is enough
+      expect(site.edits[0]).to.not.have.property('starttimestamp');
       // Not basetimestamp: with it, the site would let the edit overwrite a
       // change this account made since on the site (userWasLastToEdit)
       expect(site.edits[0]).to.not.have.property('basetimestamp');
@@ -839,7 +841,8 @@ describe('Sync: local edits waiting to be uploaded', function() {
       expect(entries()['עוד דף']).to.include({ status: 'conflict', conflict: 'existsOnSite' });
     });
 
-    it('should not send an edit whose page changed on the site, nor one already in conflict', async function() {
+    it('should send an edit whose page changed on the site, and take the site\'s answer that the changes overlap as a conflict; not send one already in conflict', async function() {
+      site.history[5000] = 'מהאתר';
       site.pages['ירושלים'] = { revid: 5004, timestamp: '2026-12-04T10:00:00Z', text: 'שינוי באתר' };
       const results = await outbox.upload(['ירושלים', 'בסיס לא ידוע']);
       expect(results).to.deep.equal([
@@ -847,12 +850,15 @@ describe('Sync: local edits waiting to be uploaded', function() {
         { title: 'בסיס לא ידוע', result: 'conflict', reason: 'baseUnknown', message: outbox.CONFLICTS.baseUnknown }
       ]);
       expect(site.edits).to.deep.equal([]);
-      expect(site.requests.filter(request => request.method === 'POST' && request.path === '/w/api.php')).to.deep.equal([]);
+      const posts = site.requests.filter(request => request.method === 'POST' && request.path === '/w/api.php');
+      expect(posts.map(request => [request.params.title, request.params.baserevid])).to.deep.equal([['ירושלים', '5000']]);
       expect(entries()['ירושלים']).to.include({ status: 'conflict', conflict: 'changedOnSite' });
+      expect(site.pages['ירושלים'].text).to.equal('שינוי באתר');
 
-      // Deleted on the site
+      // Deleted on the site: nocreate, and the site's missingtitle
       delete site.pages[EXPERIMENTS];
       expect((await outbox.upload([EXPERIMENTS]))[0]).to.include({ result: 'conflict', reason: 'deletedOnSite' });
+      expect(site.pages).to.not.have.property(EXPERIMENTS);
     });
 
     it('should take the site\'s own conflict check as a conflict', async function() {
@@ -949,23 +955,147 @@ describe('Sync: local edits waiting to be uploaded', function() {
       expect(entries()['ירושלים']).to.include({ status: 'pending' });
     });
 
-    it('should take an edit the site merged with a change made there meanwhile as a conflict, not as uploaded', async function() {
-      // The page changes on the site after the app's look at it, and the site
-      // merges the edit into the change (its edits do not overlap)
-      site.mergeOnConflict = true;
+    // Texts of two lines, where the site's merge (the fake's, line by line)
+    // can take the change of each side: the local edit changes the first line,
+    // someone on the site (changeBeforeEdit) the last
+    function twoLines() {
+      revision(100).text = 'שורה א\nשורה ב';
+      revision(101).text = 'שורה א מקומית\nשורה ב';
+      revision(300).text = 'ניסוי א\nניסוי ב';
+      revision(301).text = 'ניסוי א מקומי\nניסוי ב';
+      writeWiki();
+      site.pages['ירושלים'].text = 'שורה א\nשורה ב';
+      site.pages[EXPERIMENTS].text = 'ניסוי א\nניסוי ב';
+    }
+
+    it('should take an edit the site merged with a change made there meanwhile as uploaded, and import the page again from the site', async function() {
+      twoLines();
       site.changeBeforeEdit = 'ירושלים';
+      const told = [];
+      const results = await outbox.upload(['ירושלים'], { onProgress: result => told.push({ ...result }) });
+
+      expect(results).to.deep.equal([{ title: 'ירושלים', result: 'uploaded', merged: true, siteRev: 1001, nochange: false, refreshed: true }]);
+      expect(site.edits).to.have.lengthOf(1);
+      expect(site.pages['ירושלים']).to.include({ revid: 1001, text: 'שורה א מקומית\nשורה ב (someone else)' });
+      expect(told.map(result => [result.result, Boolean(result.refreshing), result.refreshed])).to.deep.equal([
+        ['sending', false, undefined], ['uploaded', false, undefined], ['uploaded', true, undefined], ['uploaded', false, true]
+      ]);
+      // No anchor: the site's text is not the local one
+      expect(syncState.readOutbox(tempDir).anchors).to.deep.equal({});
+      expect(entries()).to.not.have.property('ירושלים');
+
+      // Imported again: the site's export, asked as the user
+      const exported = site.requests.find(request => request.params.export === '1');
+      expect(exported.params.titles).to.equal('ירושלים');
+      expect(site.accessTokens.has(exported.auth)).to.be.true;
+      const imports = maintenanceLog().filter(entry => entry.script === 'importDump');
+      expect(imports).to.have.lengthOf(1);
+      expect(imports[0].input).to.include('<id>1001</id>');
+      expect(imports[0].input).to.include('שורה א מקומית');
+      expect(fs.readdirSync(tempDir).filter(name => name.startsWith('sync-refresh-'))).to.deep.equal([]);
+      // The site's revision is the page's here now, and is recorded
+      wiki = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
+      const top = revision(page(1).latest);
+      expect(top).to.include({ local: false, text: 'שורה א מקומית\nשורה ב (someone else)' });
+      expect(syncState.readPages(tempDir)['ירושלים']).to.include({ rev: 1001, timestamp: site.pages['ירושלים'].timestamp });
+      // The merged upload is forgotten: the page's top is the site's now
+      await outbox.scan();
+      expect(syncState.readOutbox(tempDir).merged).to.deep.equal({});
+      expect(entries()).to.not.have.property('ירושלים');
+    });
+
+    it('should keep a merged upload out of the list when the page could not be imported again, and say why', async function() {
+      twoLines();
+      site.changeBeforeEdit = 'ירושלים';
+      remote.setFetch(async (url, options) => {
+        if (String(url).includes('export=1')) {
+          return new Response('{}', { status: 502, headers: { 'Content-Type': 'application/json' } });
+        }
+        return fetch(url, options);
+      });
       const [result] = await outbox.upload(['ירושלים']);
 
-      expect(site.edits).to.have.lengthOf(1);
-      expect(result).to.include({ result: 'conflict', reason: 'mergedOnSite' });
-      // Neither the upload nor the site's revision is remembered: the site's
-      // text is not the local one
+      // Uploaded all the same
+      expect(result).to.include({ result: 'uploaded', merged: true, siteRev: 1001, refreshed: false });
+      expect(result.refreshError).to.include('502');
+      expect(maintenanceLog().filter(entry => entry.script === 'importDump')).to.deep.equal([]);
+      expect(syncState.readOutbox(tempDir).merged).to.deep.equal({ 1: [101] });
+      await outbox.scan();
+      expect(entries()).to.not.have.property('ירושלים');
+
+      // Edited again here, before the page is imported: on the same base, with
+      // a note that the site has the earlier edit already (merged)
+      addRevision(1, { id: 102, timestamp: '20261206100000', comment: 'שוב', text: 'שורה א מקומית\nשורה ב מקומית' });
+      await outbox.scan();
+      expect(entries()['ירושלים']).to.deep.include({ localRev: 102, base: { rev: 5000, timestamp: '2026-11-01T10:00:00Z' }, status: 'pending', afterMerge: true });
+      // The site's merge keeps the change made there (the third side of the
+      // merge), and the first line the site has already
+      remote.setFetch((...args) => fetch(...args));
+      const [again] = await outbox.upload(['ירושלים']);
+      expect(again).to.include({ result: 'conflict', reason: 'changedOnSite' });
+      expect(site.pages['ירושלים'].text).to.equal('שורה א מקומית\nשורה ב (someone else)');
+
+      // Imported again, as the user asks from the list: the local edit made
+      // since is not on the site's revision, a conflict to resolve
+      await outbox.refreshFromSite('ירושלים');
+      expect(syncState.readPages(tempDir)['ירושלים'].rev).to.equal(1001);
+      expect(entries()['ירושלים']).to.include({ localRev: 102, status: 'conflict', conflict: 'changedOnSite' });
+    });
+
+    it('should take a local edit made after a merged upload, before the page was imported again, for a conflict once it is', async function() {
+      twoLines();
+      site.changeBeforeEdit = 'ירושלים';
+      site.exportFails = 1;
+      const [result] = await outbox.upload(['ירושלים']);
+      expect(result).to.include({ merged: true, refreshed: false });
+      addRevision(1, { id: 102, timestamp: '20261208100000', comment: 'שוב', text: 'שורה א מקומית\nשורה ב' });
+      await outbox.scan();
+      expect(entries()['ירושלים']).to.include({ localRev: 102, status: 'pending', afterMerge: true });
+
+      await outbox.refreshFromSite('ירושלים');
+      // The site's revision is older than the local edit: imported under it,
+      // another revision of the site than the edit's base
+      wiki = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
+      expect(page(1).latest).to.equal(102);
+      expect(syncState.readPages(tempDir)['ירושלים'].rev).to.equal(1001);
+      expect(entries()['ירושלים']).to.include({ localRev: 102, status: 'conflict', conflict: 'siteRevisionImported' });
+      expect(outbox.getStatus().entries.find(entry => entry.title === 'ירושלים').uploadable).to.be.false;
+    });
+
+    it('should import the pages of all the merged uploads of a batch again at once, after it', async function() {
+      twoLines();
+      site.changeBeforeEdit = 'ירושלים';
+      site.onEdit = params => {
+        if (params.title === EXPERIMENTS) {
+          const current = site.pages[EXPERIMENTS];
+          site.history[current.revid] = current.text;
+          site.pages[EXPERIMENTS] = { revid: site.nextRevId++, timestamp: '2026-12-07T09:30:00Z', text: 'ניסוי א\nניסוי ב באתר', user: 'someone' };
+        }
+      };
+      const results = await outbox.upload(['ירושלים', EXPERIMENTS]);
+      expect(results.map(result => [result.title, result.result, result.merged, result.refreshed])).to.deep.equal([
+        ['ירושלים', 'uploaded', true, true], [EXPERIMENTS, 'uploaded', true, true]
+      ]);
+      const exports = site.requests.filter(request => request.params.export === '1');
+      expect(exports.map(request => request.params.titles)).to.deep.equal([`ירושלים|${EXPERIMENTS}`]);
+      expect(maintenanceLog().filter(entry => entry.script === 'importDump')).to.have.lengthOf(1);
+      expect(syncState.readPages(tempDir)[EXPERIMENTS].rev).to.equal(site.pages[EXPERIMENTS].revid);
+    });
+
+    it('should take a null edit as uploaded only where the site\'s current text is the local one', async function() {
+      // The page changed on the site after the edit, before the app asked
+      // which revision has the text
+      site.pages['ירושלים'].text = 'עריכה מקומית';
+      remote.setFetch(async (url, options) => {
+        if (String(url).includes('rvprop=ids%7Ctimestamp%7Csha1')) {
+          site.pages['ירושלים'] = { revid: 5010, timestamp: '2026-12-07T11:00:00Z', text: 'עוד שינוי', user: 'someone' };
+        }
+        return fetch(url, options);
+      });
+      const [result] = await outbox.upload(['ירושלים']);
+      expect(result).to.include({ result: 'uploaded', merged: true, siteRev: 5010, nochange: true });
       expect(syncState.readOutbox(tempDir).anchors).to.deep.equal({});
-      expect(syncState.readPages(tempDir)['ירושלים'].rev).to.equal(5000);
-      expect(entries()['ירושלים']).to.include({ status: 'conflict', conflict: 'mergedOnSite' });
-      // And not sent again
-      expect((await outbox.upload(['ירושלים']))[0]).to.include({ result: 'conflict', reason: 'mergedOnSite' });
-      expect(site.edits).to.have.lengthOf(1);
+      expect(syncState.readPages(tempDir)['ירושלים'].rev).to.equal(5010);
     });
 
     it('should not let the edit overwrite a change this account made on the site since', async function() {
@@ -1052,17 +1182,24 @@ describe('Sync: local edits waiting to be uploaded', function() {
       }
     });
 
-    it('should not send an edit twice when the answer of the first was cut off after the site saved it', async function() {
+    it('should not make a second revision when the answer of the first was cut off after the site saved it', async function() {
       site.cutAfterSave = true;
       const [first] = await outbox.upload(['ירושלים']);
       expect(first.result).to.equal('failed');
       expect(site.edits).to.have.lengthOf(1);
       expect(entries()['ירושלים']).to.include({ status: 'pending' });
 
-      // The site has the edit's revision now, not the base
+      // Sent again on the old base: the site has the edit's text already. In
+      // MediaWiki (read in its source, not tried on the site) merge3 gives the
+      // current text when it is the edit's, and the edit is a null edit
+      // (nochange), as the fake has it. The app asks which revision has the
+      // text, and keeps that revision as the upload's.
       const [second] = await outbox.upload(['ירושלים']);
-      expect(second).to.include({ result: 'conflict', reason: 'changedOnSite' });
+      expect(second).to.deep.equal({ title: 'ירושלים', result: 'uploaded', siteRev: 1000, nochange: true });
       expect(site.edits).to.have.lengthOf(1);
+      expect(site.pages['ירושלים'].revid).to.equal(1000);
+      expect(syncState.readOutbox(tempDir).anchors['ירושלים']).to.include({ localRev: 101, siteRev: 1000 });
+      expect(syncState.readPages(tempDir)['ירושלים'].rev).to.equal(1000);
     });
 
     it('should upload the text it read, and keep a local edit made meanwhile pending on it', async function() {

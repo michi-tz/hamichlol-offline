@@ -12,13 +12,21 @@
 //   GET  /w/api.php                      meta=notifications (the list in
 //        `notifications`, each with its `section`: 'alert' (the default) or
 //        'message'; grouped by section with notgroupbysection); meta=tokens
-//        (type=csrf); prop=revisions with titles (the pages in `pages`);
-//        anything else answers an error
+//        (type=csrf); prop=revisions with titles (the pages in `pages`; with
+//        rvprop sha1, the SHA-1 of the text); export with titles (the XML of
+//        Special:Export of their current revisions, as the site's action API
+//        gives it in query.export); anything else answers an error
 //   POST /w/api.php                      action=edit, as the site checks it:
-//        the edit token, baserevid against the page's current revision
-//        (editconflict), nocreate (missingtitle), createonly (articleexists),
-//        protected pages and change tags; a saved edit becomes the page's
-//        current revision, and is listed in `edits`
+//        the edit token, nocreate (missingtitle), createonly
+//        (articleexists), invalid titles (invalidtitle), protected pages and
+//        change tags; and baserevid against the page's current revision, as
+//        MediaWiki's EditPage: the edit is merged into the page (merge3) when
+//        the changes do not overlap, else editconflict. The fake's merge3 is
+//        line by line, for texts of the same number of lines (others
+//        conflict), and gives the current text when it is the edit's (no
+//        change: a null edit, answered nochange and not listed in `edits`).
+//        A saved edit becomes the page's current revision, and is listed in
+//        `edits`.
 //
 // Switches (properties of the returned object):
 //   blocked    every answer is Cloudflare's HTML challenge (403)
@@ -40,16 +48,18 @@
 //   unreachableOnEdit  the next edits are cut off (no answer at all) before
 //              they are saved
 //   cutAfterSave  the next edit is saved, and then cut off (no answer)
-//   changeBeforeEdit  a title someone else edits on the site between the
-//              app's look at the page and its edit; or { title, self: true }:
-//              this account edits it (as from another device)
-//   mergeOnConflict  a conflict is merged (as merge3 does when the changes do
-//              not overlap) and saved on the page's current revision
+//   history    the texts of earlier revisions of the site, by revid (the
+//              base of a merge); saved and replaced revisions are added
+//   changeBeforeEdit  a title someone else edits on the site just before the
+//              app's edit (" (someone else)" added to its last line); or
+//              { title, self: true }: this account edits it (as from another
+//              device)
 //   editAnswer  the next edit is saved, and answered with this `edit` object
 //   editError  the next edit (every edit, with editErrorStays) is refused with
 //              this { code, text, status (HTTP, default 200) }
 //   onEdit     a function each edit request calls first, with its parameters
-//   curtimestamp  the site's time, for requests with curtimestamp
+//   generator  the <generator> of exports
+//   exportFails  the next this many exports answer a database error
 // Titles holding [ ] { } | # < > are invalid. Edits with basetimestamp are
 // checked as MediaWiki does: a change since by this account is no conflict.
 // `requests` lists what was asked: { method, path, params, auth }; `edits`,
@@ -79,13 +89,14 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
     definedTags: [],
     badTokenOnce: false,
     badTokenTimes: 0,
-    mergeOnConflict: false,
+    history: {},
+    generator: 'MediaWiki 1.46.0',
+    exportFails: 0,
     cutAfterSave: false,
     editAnswer: null,
     editError: null,
     editErrorStays: false,
     onEdit: null,
-    curtimestamp: '2026-12-07T08:00:00Z',
     unreachableOnEdit: false,
     changeBeforeEdit: null,
     edits: [],
@@ -117,6 +128,85 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
   const tokenOk = req => !site.revoked && site.accessTokens.has(bearer(req));
 
   const fail = (res, code, text) => json(res, 200, { errors: [{ code, text, module: 'edit' }], docref: 'See the API help' });
+
+  // The text of the site's revision `revid`, if it is known
+  const textOf = revid => {
+    if (Object.prototype.hasOwnProperty.call(site.history, revid)) {
+      return site.history[revid];
+    }
+    const page = Object.values(site.pages).find(candidate => candidate.revid === revid);
+    return page ? page.text : null;
+  };
+  // Replace the page `title` with `page`, keeping the text of the one it replaces
+  const replace = (title, page) => {
+    const before = site.pages[title];
+    if (before) {
+      site.history[before.revid] = before.text;
+    }
+    site.pages[title] = page;
+  };
+  // merge3 of `mine` and `yours`, both made on `base`: line by line, for texts
+  // of as many lines; null when they conflict
+  function merge3(base, mine, yours) {
+    if (mine === yours) {
+      return yours;
+    }
+    if (base === yours) {
+      return mine;
+    }
+    if (base === null) {
+      return null;
+    }
+    const [b, m, y] = [base, mine, yours].map(text => text.split('\n'));
+    if (m.length !== b.length || y.length !== b.length) {
+      return null;
+    }
+    const merged = [];
+    for (let i = 0; i < b.length; i++) {
+      if (m[i] === b[i] || m[i] === y[i]) {
+        merged.push(y[i]);
+      } else if (y[i] === b[i]) {
+        merged.push(m[i]);
+      } else {
+        return null;
+      }
+    }
+    return merged.join('\n');
+  }
+  const sha1 = text => crypto.createHash('sha1').update(text, 'utf8').digest('hex');
+  // As exports write it: base 36, 31 characters
+  const sha1Base36 = text => BigInt(`0x${sha1(text)}`).toString(36).padStart(31, '0');
+  const escapeXml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const NAMESPACES = { 'משתמש': 2, 'תבנית': 10, 'יחידה': 828, 'קטגוריה': 14, 'המכלול': 4 };
+  function exportXml(titles) {
+    const pages = titles.filter(title => site.pages[title]).map(title => {
+      const page = site.pages[title];
+      const prefix = title.includes(':') ? title.slice(0, title.indexOf(':')) : '';
+      return `  <page>
+    <title>${escapeXml(title)}</title>
+    <ns>${NAMESPACES[prefix] || 0}</ns>
+    <id>1</id>
+    <revision>
+      <id>${page.revid}</id>
+      <timestamp>${page.timestamp}</timestamp>
+      <contributor><username>${escapeXml(page.user || 'someone')}</username><id>5</id></contributor>
+      <model>wikitext</model>
+      <format>text/x-wiki</format>
+      <text bytes="${Buffer.byteLength(page.text)}" xml:space="preserve">${escapeXml(page.text)}</text>
+      <sha1>${sha1Base36(page.text)}</sha1>
+    </revision>
+  </page>
+`;
+    });
+    return `<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0.11" xml:lang="he">
+  <siteinfo>
+    <sitename>המכלול</sitename>
+    <base>https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99</base>
+    <generator>${site.generator}</generator>
+  </siteinfo>
+${pages.join('')}</mediawiki>
+`;
+  }
 
   // action=edit, as MediaWiki's ApiEditPage and EditPage answer it
   function edit(req, res, params) {
@@ -164,7 +254,11 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
       const self = Boolean(site.changeBeforeEdit.self);
       site.changeBeforeEdit = null;
       const page = site.pages[params.title];
-      site.pages[params.title] = { revid: site.nextRevId++, timestamp: '2026-12-07T09:00:00Z', text: `${page.text} (someone else)`, user: self ? site.username : 'someone' };
+      replace(params.title, { revid: site.nextRevId++, timestamp: '2026-12-07T09:00:00Z', text: `${page.text} (someone else)`, user: self ? site.username : 'someone' });
+    }
+    if (/[[\]{}|#<>]/.test(params.title)) {
+      fail(res, 'invalidtitle', `Bad title "${params.title}".`);
+      return;
     }
     const page = site.pages[params.title];
     if (params.createonly && page) {
@@ -190,22 +284,24 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
       // (userWasLastToEdit): the edit overwrites it
       const suppressed = conflict && edittime && page.user === site.username;
       if (conflict && !suppressed) {
-        if (!site.mergeOnConflict) {
+        // EditPage::mergeChangesIntoContent: the edit and the current text,
+        // both from the base (editRevId)
+        const merged = merge3(textOf(Number(params.baserevid)), params.text, page.text);
+        if (merged === null) {
           fail(res, 'editconflict', 'Edit conflict.');
           return;
         }
-        // merge3 succeeded: saved on the current revision
-        text = `${params.text}\n${page.text}`;
+        text = merged;
       }
     }
     if (page && page.text === text) {
-      site.edits.push(params);
+      // A null edit: nothing saved, not listed in `edits`
       json(res, 200, { edit: { result: 'Success', pageid: 1, title: params.title, contentmodel: 'wikitext', nochange: true } });
       return;
     }
     const revid = site.nextRevId++;
     const timestamp = new Date(Date.UTC(2026, 11, 7, 10, 0, site.edits.length)).toISOString().replace(/\.\d+Z$/, 'Z');
-    site.pages[params.title] = { revid, timestamp, text, user: site.username };
+    replace(params.title, { revid, timestamp, text, user: site.username });
     site.edits.push(params);
     if (site.cutAfterSave) {
       // Saved, but the answer never comes
@@ -351,11 +447,21 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
             return { title, invalidreason: 'The requested page title contains invalid characters.', invalid: true };
           }
           const page = site.pages[title];
+          const wanted = (params.rvprop || 'ids|timestamp').split('|');
           return page
-            ? { pageid: 1, ns: 0, title, revisions: [{ revid: page.revid, parentid: 0, timestamp: page.timestamp }] }
+            ? { pageid: 1, ns: 0, title, revisions: [{ revid: page.revid, parentid: 0, timestamp: page.timestamp, ...(wanted.includes('sha1') ? { sha1: sha1(page.text) } : {}) }] }
             : { ns: 0, title, missing: true };
         });
-        json(res, 200, { batchcomplete: true, ...(params.curtimestamp ? { curtimestamp: site.curtimestamp } : {}), query: { pages } });
+        json(res, 200, { batchcomplete: true, query: { pages } });
+        return;
+      }
+      if (params.export && params.titles && params.action === 'query') {
+        if (site.exportFails > 0) {
+          site.exportFails -= 1;
+          json(res, 200, { errors: [{ code: 'internal_api_error_DBQueryError', text: 'A database query error has occurred.', module: 'query' }] });
+          return;
+        }
+        json(res, 200, { batchcomplete: true, query: { pages: [], export: exportXml(params.titles.split('|')) } });
         return;
       }
       if (params.action === 'edit' && req.method === 'POST') {

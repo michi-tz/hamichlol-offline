@@ -12,6 +12,8 @@ contextBridge.exposeInMainWorld('outboxApi', {
   // [{ title, localRev }]: the revisions the screen showed
   upload: chosen => ipcRenderer.invoke('outbox-upload', chosen),
   discard: title => ipcRenderer.invoke('outbox-discard', title),
+  // Import again from the site a page whose merged upload it could not be
+  refresh: title => ipcRenderer.invoke('outbox-refresh', title),
   copy: title => ipcRenderer.invoke('outbox-copy', title),
   openSite: title => ipcRenderer.invoke('outbox-open-site', title),
   login: () => ipcRenderer.invoke('outbox-login'),

@@ -38,7 +38,7 @@ const panel = { open: false, tab: 'alert' };
 // The screen of the local edits waiting to be uploaded: whether it is open,
 // whether an upload it started runs, and how the last one went
 // ({ "<title>": result }, see outbox.upload; error: why it did not start)
-const outboxScreen = { open: false, uploading: false, results: null, error: null };
+const outboxScreen = { open: false, uploading: false, refreshing: false, results: null, error: null };
 // Whether the servers were running at the last update, to notice a crash
 let serversWereRunning = false;
 
@@ -602,6 +602,7 @@ function outboxScreenState() {
     username: user.loggedIn ? user.username : null,
     allowedTitles: outbox.UPLOAD_ALLOWED_TITLES,
     uploading: outboxScreen.uploading,
+    refreshing: outboxScreen.refreshing,
     results: outboxScreen.results,
     error: outboxScreen.error
   };
@@ -677,7 +678,7 @@ async function uploadFromScreen(chosen) {
       items.push({ title, localRev });
     }
   }
-  if (outboxScreen.uploading) {
+  if (outboxScreen.uploading || outboxScreen.refreshing) {
     return { success: false, error: 'העלאה אחרת עדיין מתבצעת' };
   }
   const { username, loggedIn } = account.getStatus();
@@ -724,6 +725,38 @@ async function confirmAndUpload(items, username) {
   } catch (error) {
     outboxScreen.error = error.message;
     return { success: false, error: error.message };
+  }
+}
+
+// Import a page again from the site, as the user asks after an upload the
+// site merged whose page could not be imported then (a result of the screen's
+// last upload with refreshError). Its result is updated as it goes.
+async function refreshFromScreen(value) {
+  const result = typeof value === 'string' && outboxScreen.results && Object.prototype.hasOwnProperty.call(outboxScreen.results, value)
+    ? outboxScreen.results[value] : null;
+  if (!result || !result.merged || !result.refreshError) {
+    return { success: false, error: 'אין צורך לייבא את הדף הזה מחדש' };
+  }
+  if (outboxScreen.uploading || outboxScreen.refreshing) {
+    return { success: false, error: 'העלאה אחרת עדיין מתבצעת' };
+  }
+  const { title } = result;
+  const update = fields => {
+    outboxScreen.results = { ...outboxScreen.results, [title]: { ...outboxScreen.results[title], ...fields } };
+    sendOutbox();
+  };
+  outboxScreen.refreshing = true;
+  update({ refreshing: true });
+  try {
+    await outbox.refreshFromSite(title);
+    update({ refreshing: false, refreshed: true, refreshError: null });
+    return { success: true };
+  } catch (error) {
+    update({ refreshing: false, refreshed: false, refreshError: error.message });
+    return { success: false, error: error.message };
+  } finally {
+    outboxScreen.refreshing = false;
+    sendOutbox();
   }
 }
 
@@ -998,6 +1031,7 @@ handleFrom(outboxPage, 'outbox-describe', async (event, value) => {
 });
 handleFrom(outboxPage, 'outbox-upload', (event, chosen) => uploadFromScreen(chosen));
 handleFrom(outboxPage, 'outbox-discard', (event, title) => discardFromScreen(title));
+handleFrom(outboxPage, 'outbox-refresh', (event, title) => refreshFromScreen(title));
 // The local text, for the user to merge by hand on the site
 handleFrom(outboxPage, 'outbox-copy', async (event, value) => {
   const title = entryTitle(value);

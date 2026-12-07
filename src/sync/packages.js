@@ -16,6 +16,7 @@
 // changes what sync-pages.json says; and again after it, which marks those
 // the import brought another revision of the site for as conflicts.
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
@@ -25,6 +26,7 @@ const { readExport } = require('./export-reader');
 const syncState = require('./state');
 const background = require('./background');
 const outbox = require('./outbox');
+const account = require('./account');
 const { SITE_HOSTS } = require('./site');
 
 // "1.46.4" from "MediaWiki 1.46.4" (the export's <generator>), else null
@@ -98,7 +100,16 @@ function transcludedTitles(pages) {
 // `onProgress(text)` hears what is being done. Resolves with
 // { pages, added, updated, version }: the pages in the file, those recorded
 // for the first time and those recorded at a newer revision.
-async function importExportFile(file, { onProgress = () => {} } = {}) {
+// Imports run one at a time: the user's, and those after an upload
+let importQueue = Promise.resolve();
+
+function importExportFile(file, options = {}) {
+  const run = importQueue.then(() => runImport(file, options));
+  importQueue = run.catch(() => {});
+  return run;
+}
+
+async function runImport(file, { onProgress = () => {} } = {}) {
   const status = serverManager.getStatus();
   if (status.devMode) {
     throw new Error('במצב פיתוח אין ויקי אמיתי לייבא אליו');
@@ -171,4 +182,55 @@ async function importExportFile(file, { onProgress = () => {} } = {}) {
   return { pages: pages.length, ...recorded, version };
 }
 
-module.exports = { importExportFile, checkSource, generatorVersion, transcludedTitles };
+// The most titles the action API takes in one request (for a user without
+// the apihighlimits right)
+const TITLES_PER_REQUEST = 50;
+
+// Import the current revision of the pages `titles` from the site again, as
+// the logged-in user: after an upload the site merged with a change made
+// there, so that the local page is the site's (see outbox.upload). The site's
+// own export (action=query&export, the XML of Special:Export: siteinfo with
+// <base> and <generator>, and <sha1> for each revision), through the same
+// import as a file the user chose: the scans around it, the record of the
+// revisions, the cache, the background work. Only those pages, at their
+// current revision: not the templates they use. Rejects (Hebrew) when it
+// cannot be done now, or the site cannot give the pages.
+async function refreshFromSite(titles) {
+  const status = serverManager.getStatus();
+  if (status.devMode) {
+    throw new Error('במצב פיתוח אין ויקי אמיתי לייבא אליו');
+  }
+  if (status.syncBlocked) {
+    throw new Error(status.syncBlocked.message);
+  }
+  if (!status.running) {
+    throw new Error('יש להפעיל את השרתים לפני הייבוא');
+  }
+  const wanted = [...new Set(titles.filter(title => typeof title === 'string' && title))];
+  if (wanted.length === 0) {
+    throw new Error('לא נבחרו דפים לייבא');
+  }
+  const { dataPath } = serverManager.getPaths();
+  for (let start = 0; start < wanted.length; start += TITLES_PER_REQUEST) {
+    const batch = wanted.slice(start, start + TITLES_PER_REQUEST);
+    // As the user: the site's answers to the logged-in app pass where
+    // anonymous ones may be challenged (Cloudflare)
+    const answer = await account.apiGet({ action: 'query', titles: batch.join('|'), export: '1' });
+    const xml = answer.query && answer.query.export;
+    if (typeof xml !== 'string' || !xml.includes('<page>')) {
+      throw new Error('האתר לא החזיר את הדף');
+    }
+    const file = path.join(dataPath, `sync-refresh-${crypto.randomBytes(6).toString('hex')}.xml`);
+    fs.writeFileSync(file, xml);
+    try {
+      await importExportFile(file);
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+  }
+}
+
+// The outbox imports the pages of merged uploads through this
+outbox.setRefresher(refreshFromSite);
+
+module.exports = { importExportFile, refreshFromSite, checkSource, generatorVersion, transcludedTitles };

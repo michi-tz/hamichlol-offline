@@ -26,11 +26,15 @@
 //                        pageState: null | 'pageGone' | 'pageReplaced',
 //                        baseLocalRev (the local revision the base is: what
 //                          the edit is shown against), includesDiscarded,
+//                        afterMerge,
 //                        lastError, firstSeen } },
 //                      anchors: { "<title>": { localRev, siteRev, siteTimestamp } },
 //                      dismissed: { "<pageId>": [localRev, ...] } (local
 //                        revisions the user gave up on, by page, until a
-//                        revision not made here is the page's current) }
+//                        revision not made here is the page's current),
+//                      merged: { "<pageId>": [localRev, ...] } (local
+//                        revisions the site took into a merge with a change
+//                        made there, likewise until the page is imported again) }
 //
 // All are written aside and renamed, so a crash never leaves half a file.
 
@@ -140,12 +144,13 @@ function setPageRevision(dataPath, title, rev, timestamp) {
 }
 
 function emptyOutbox() {
-  return { entries: {}, anchors: {}, dismissed: {} };
+  return { entries: {}, anchors: {}, dismissed: {}, merged: {} };
 }
 
 function readOutbox(dataPath) {
   const outbox = { ...emptyOutbox(), ...readJson(path.join(dataPath, OUTBOX_FILE), emptyOutbox) };
   outbox.dismissed = dismissedByPage(outbox.dismissed);
+  outbox.merged = dismissedByPage(outbox.merged);
   return outbox;
 }
 

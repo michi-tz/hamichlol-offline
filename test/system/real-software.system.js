@@ -509,6 +509,40 @@ ${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיוב
     expect(await waitFor(() => !syncBackground.isRunning(), 240000)).to.be.true;
   });
 
+  // A page imported again from the site after an upload the site merged
+  // (packages.refreshFromSite): the site's answer is the real action API's
+  // export, here the local wiki's own (formatversion 2, query.export), of a
+  // page under another title, and with the site's address
+  it('should import a page again from the action API\'s export', async function() {
+    const account = require('../../src/sync/account');
+    const syncPackages = require('../../src/sync/packages');
+    const syncState = require('../../src/sync/state');
+    const asked = [];
+    const original = account.apiGet;
+    account.apiGet = async params => {
+      asked.push(params);
+      const answer = await api(new URLSearchParams({ formatversion: '2', ...params, titles: 'תבנית:בדיקת ייבוא' }).toString());
+      answer.query.export = answer.query.export
+        .replace(/<base>[^<]*<\/base>/, '<base>https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99</base>')
+        .replace('<title>תבנית:בדיקת ייבוא</title>', '<title>תבנית:רענון מהאתר</title>');
+      return answer;
+    };
+    try {
+      await syncPackages.refreshFromSite(['תבנית:רענון מהאתר']);
+    } finally {
+      account.apiGet = original;
+    }
+    expect(asked).to.deep.equal([{ action: 'query', titles: 'תבנית:רענון מהאתר', export: '1' }]);
+    const current = await api(`action=query&prop=revisions&rvprop=content|ids&rvslots=main&formatversion=2&titles=${encodeURIComponent('תבנית:רענון מהאתר')}`);
+    expect(current.query.pages[0].revisions[0].slots.main.content).to.equal('תבנית מהאתר, אחרי העריכה {{{1}}}');
+    // Recorded as the export has it, with the revision's SHA-1
+    const record = syncState.readPages(dataDir)['תבנית:רענון מהאתר'];
+    expect(record).to.include({ timestamp: '2030-01-01T10:00:00Z' });
+    expect(record.sha1).to.match(/^[0-9a-z]{31}$/);
+    expect(fs.readdirSync(dataDir).filter(name => name.startsWith('sync-refresh-'))).to.deep.equal([]);
+    expect(await waitFor(() => !require('../../src/sync/background').isRunning(), 240000)).to.be.true;
+  });
+
   // The scan's queries on what the real wiki holds: many local revisions of
   // a page, an edit by a system user, revisions imported from the site's
   // anonymous authors (127.0.0.1 among them), a move and a move back, a

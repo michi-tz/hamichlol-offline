@@ -13,7 +13,7 @@ const REASONS = {
   baseUnknown: 'לא ידוע על איזו גרסה של הדף באתר נעשתה העריכה, ולכן אי אפשר לבדוק אם היא דורסת שינוי של מישהו אחר',
   siteRevisionImported: 'אחרי העריכה יובאה מהאתר גרסה אחרת של הדף',
   newerImported: 'אחרי העריכה יובאה מהאתר גרסה חדשה יותר של הדף, והיא מוצגת עכשיו במקום העריכה',
-  changedOnSite: 'הדף השתנה באתר מאז הגרסה שעליה נעשתה העריכה',
+  changedOnSite: 'הדף השתנה באתר מאז הגרסה שעליה נעשתה העריכה, והשינויים שם חופפים לשינויים של העריכה. האתר לא שמר אותה',
   existsOnSite: 'כבר יש באתר דף בשם הזה',
   deletedOnSite: 'הדף נמחק מהאתר',
   mergedOnSite: 'האתר מיזג את העריכה עם שינוי שנעשה בו בינתיים, ולכן מה שנשמר באתר אינו בדיוק העריכה. כדאי לבדוק את הדף באתר',
@@ -68,7 +68,7 @@ function reasonOf(entry) {
 
 // Whether the user may choose `entry` for upload now
 function choosable(entry) {
-  return Boolean(state) && !state.blocked && !state.uploading && entry.uploadable && entry.allowed;
+  return Boolean(state) && !state.blocked && !state.uploading && !state.refreshing && entry.uploadable && entry.allowed;
 }
 
 function entries() {
@@ -178,20 +178,43 @@ function render() {
 }
 
 function describeResult(result) {
+  if (result.result === 'uploaded' && result.merged) {
+    return describeMerged(result);
+  }
   const label = RESULTS[result.result] || result.result;
   const reason = result.result === 'conflict' ? (REASONS[result.reason] || result.message) : result.message;
   return reason && result.result !== 'uploaded' && result.result !== 'sending' ? `${label}: ${reason}` : label;
 }
 
+// An upload the site merged with a change made there, and the import of its
+// page from the site that follows it
+function describeMerged(result) {
+  if (result.refreshError) {
+    return `העריכה עלתה ומוזגה באתר. לא הצלחתי לעדכן את הדף המקומי: ${String(result.refreshError).replace(/[.\s]+$/, '')}. אפשר לייבא אותו מחדש`;
+  }
+  const label = 'הועלתה ומוזגה באתר עם שינוי שנעשה בו בינתיים';
+  if (result.refreshing) {
+    return `${label}. מעדכן את הדף המקומי מהאתר...`;
+  }
+  return result.refreshed ? `${label}. הדף המקומי עודכן לגרסה שבאתר` : label;
+}
+
 function renderResults() {
   const results = state.results ? Object.values(state.results) : [];
   $('results').hidden = results.length === 0;
-  $('resultsTitle').textContent = state.uploading ? 'מעלה...' : 'ההעלאה האחרונה';
+  $('resultsTitle').textContent = state.uploading ? 'מעלה...' : state.refreshing ? 'מייבא מהאתר...' : 'ההעלאה האחרונה';
   const list = $('resultList');
   list.textContent = '';
   for (const result of results) {
-    const item = element('li', `result-${result.result}`);
+    const item = element('li', `result-${result.result}${result.refreshError ? ' refresh-failed' : ''}`);
     item.append(element('strong', null, result.title), document.createTextNode(` – ${describeResult(result)}`));
+    if (result.merged && result.refreshError) {
+      const retry = element('button', 'refresh-page', 'ייבא מחדש');
+      retry.type = 'button';
+      retry.disabled = state.uploading || state.refreshing || Boolean(state.blocked);
+      retry.addEventListener('click', () => api.refresh(result.title));
+      item.append(document.createTextNode(' '), retry);
+    }
     list.append(item);
   }
 }
@@ -201,7 +224,7 @@ function renderSelection() {
   selectAll.disabled = available.length === 0;
   selectAll.checked = available.length > 0 && available.every(entry => checked.has(entry.title));
   selectAll.indeterminate = checked.size > 0 && !selectAll.checked;
-  uploadBtn.disabled = checked.size === 0 || !state || Boolean(state.blocked) || state.uploading;
+  uploadBtn.disabled = checked.size === 0 || !state || Boolean(state.blocked) || state.uploading || state.refreshing;
   $('selectionCount').textContent = checked.size ? `נבחרו ${checked.size}` : '';
 }
 
@@ -232,6 +255,9 @@ function renderDetail() {
     lines.append(element('div', 'line muted', RESTRICTED));
   } else {
     lines.append(element('div', 'line muted', entry.base ? 'ממתינה להעלאה' : 'דף חדש: יעלה רק אם אין באתר דף בשם הזה'));
+  }
+  if (entry.afterMerge) {
+    lines.append(element('div', 'line muted', 'העריכה נעשתה אחרי עריכה שכבר עלתה ומוזגה באתר, לפני שהדף עודכן מהאתר. ההבדלים מוצגים מול הגרסה שלפניהן, ולכן כוללים גם את העריכה שכבר עלתה'));
   }
   if (entry.includesDiscarded) {
     lines.append(element('div', 'line conflict', 'העריכה נעשתה אחרי עריכה שוויתרתם עליה, ולכן כוללת גם את השינויים שלה'));

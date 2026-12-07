@@ -1146,7 +1146,7 @@ describe('Electron main process', function() {
 
     it('should take requests on its channels from its own page alone', async function() {
       const strangers = [fake.windows[0].webContents, wikiContents(), new FakeWebContents({}), undefined];
-      for (const channel of ['hide-outbox', 'outbox-state', 'outbox-scan', 'outbox-describe', 'outbox-upload', 'outbox-discard', 'outbox-copy', 'outbox-open-site', 'outbox-login']) {
+      for (const channel of ['hide-outbox', 'outbox-state', 'outbox-scan', 'outbox-describe', 'outbox-upload', 'outbox-discard', 'outbox-refresh', 'outbox-copy', 'outbox-open-site', 'outbox-login']) {
         for (const sender of strangers) {
           const error = await Promise.resolve().then(() => fake.handlers[channel]({ sender }, 'בהתנגשות')).then(() => null, e => e);
           expect(error, channel).to.be.an('error');
@@ -1278,6 +1278,47 @@ describe('Electron main process', function() {
       expect(await invoke('outbox-state')).to.include({ uploading: false, error: 'השרתים אינם פועלים' });
       expect(await invoke('outbox-upload', [{ title: EXPERIMENTS, localRev: 301 }])).to.include({ success: false, error: 'השרתים אינם פועלים' });
       expect(uploads).to.have.lengthOf(2);
+    });
+
+    it('should import again only a page of the last upload whose merge it could not import, and say how it went', async function() {
+      const merged = { title: EXPERIMENTS, result: 'uploaded', merged: true, siteRev: 7002, nochange: false };
+      loggedInWith(async (items, { onProgress }) => {
+        const result = { ...merged, refreshed: false, refreshError: 'אין חיבור' };
+        onProgress(result);
+        return [result];
+      });
+      answerDialogs(0);
+      await invoke('outbox-upload', [{ title: EXPERIMENTS, localRev: 301 }]);
+      expect((await invoke('outbox-state')).results[EXPERIMENTS]).to.include({ refreshError: 'אין חיבור' });
+
+      const outbox = require('../src/sync/outbox');
+      const refreshed = [];
+      let fail = true;
+      outbox.refreshFromSite = async title => {
+        refreshed.push(title);
+        expect((await invoke('outbox-state')).refreshing).to.be.true;
+        if (fail) {
+          throw new Error('עדיין אין חיבור');
+        }
+      };
+      // Not a page of the last upload's merges
+      for (const value of [undefined, null, 7, ['x'], 'ירושלים', 'לא קיים', '__proto__', 'constructor']) {
+        expect(await invoke('outbox-refresh', value), JSON.stringify(value)).to.include({ success: false });
+      }
+      expect(refreshed).to.deep.equal([]);
+
+      expect(await invoke('outbox-refresh', EXPERIMENTS)).to.deep.equal({ success: false, error: 'עדיין אין חיבור' });
+      let state = await invoke('outbox-state');
+      expect(state.refreshing).to.be.false;
+      expect(state.results[EXPERIMENTS]).to.include({ refreshing: false, refreshed: false, refreshError: 'עדיין אין חיבור' });
+      fail = false;
+      expect(await invoke('outbox-refresh', EXPERIMENTS)).to.deep.equal({ success: true });
+      state = await invoke('outbox-state');
+      expect(state.results[EXPERIMENTS]).to.include({ refreshed: true, refreshError: null });
+      expect(refreshed).to.deep.equal([EXPERIMENTS, EXPERIMENTS]);
+      // Done: nothing more to import
+      expect(await invoke('outbox-refresh', EXPERIMENTS)).to.include({ success: false });
+      expect(refreshed).to.have.lengthOf(2);
     });
 
     it('should open the page on the site in the system browser', async function() {
