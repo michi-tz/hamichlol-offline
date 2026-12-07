@@ -98,13 +98,13 @@ function notTheSite(response) {
   return new SiteUnreachableError(`תשובה לא צפויה מהאתר (קוד ${response.status})`);
 }
 
-// Call the action API with `params` (GET), as the holder of `accessToken`
-// (OAuth 2.0), and return its answer
-async function apiGet(params, { accessToken } = {}) {
-  const query = new URLSearchParams({ format: 'json', formatversion: '2', errorformat: 'plaintext', uselang: 'he', ...params });
-  const response = await request(`${site.apiUrl()}?${query}`, {
-    headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {}
-  });
+// The parameters every call of the action API carries
+function apiParams(params) {
+  return { format: 'json', formatversion: '2', errorformat: 'plaintext', uselang: 'he', ...params };
+}
+
+// The answer of the action API, or the error it stands for
+function apiAnswer(response) {
   const unreachable = notTheSite(response);
   if (unreachable) {
     throw unreachable;
@@ -123,6 +123,31 @@ async function apiGet(params, { accessToken } = {}) {
     throw new AuthError('האתר לא קיבל את פרטי ההתחברות');
   }
   return response.json;
+}
+
+// Call the action API with `params` (GET), as the holder of `accessToken`
+// (OAuth 2.0), and return its answer
+async function apiGet(params, { accessToken } = {}) {
+  const response = await request(`${site.apiUrl()}?${new URLSearchParams(apiParams(params))}`, {
+    headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {}
+  });
+  return apiAnswer(response);
+}
+
+// Call the action API with `params` as a form (POST), as the holder of
+// `accessToken`: for what writes to the site (an edit), whose text can be
+// longer than an address may be. Errors as apiGet's. A request that was cut
+// off (SiteUnreachableError) may still have been done by the site.
+async function apiPost(params, { accessToken } = {}) {
+  const response = await request(site.apiUrl(), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {})
+    },
+    body: new URLSearchParams(apiParams(params)).toString()
+  });
+  return apiAnswer(response);
 }
 
 // POST a form to the REST API's `path` (the OAuth token endpoint). Returns
@@ -158,4 +183,4 @@ async function restGet(path, { accessToken } = {}) {
   return response.json;
 }
 
-module.exports = { setFetch, setUserAgent, apiGet, restPost, restGet, SiteUnreachableError, AuthError, ApiError, REQUEST_TIMEOUT_MS };
+module.exports = { setFetch, setUserAgent, apiGet, apiPost, restPost, restGet, SiteUnreachableError, AuthError, ApiError, REQUEST_TIMEOUT_MS };

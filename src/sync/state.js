@@ -11,15 +11,27 @@
 //                    a local edit sends it as the base revision, so the site
 //                    can tell whether the page changed there in the meantime.
 //                    Kept apart from sync-state.json: it holds an entry for
-//                    every page, hundreds of thousands of them.
+//                    every page, hundreds of thousands of them. An upload
+//                    moves a page to the revision it made on the site.
+//   sync-outbox.json the local edits waiting to be uploaded, each with the
+//                    site's revision it was made on (its base), fixed when the
+//                    edit is first seen; and, for every page uploaded, which
+//                    local revision became which revision of the site (see
+//                    outbox.js):
+//                    { entries: { "<title>": { title, ns, pageId, localRev,
+//                        localTimestamp, summary, base: { rev, timestamp } | null,
+//                        baseUnknown, status: 'pending' | 'conflict', conflict,
+//                        lastError, firstSeen } },
+//                      anchors: { "<title>": { localRev, siteRev, siteTimestamp } } }
 //
-// Both are written aside and renamed, so a crash never leaves half a file.
+// All are written aside and renamed, so a crash never leaves half a file.
 
 const fs = require('fs');
 const path = require('path');
 
 const STATE_FILE = 'sync-state.json';
 const PAGES_FILE = 'sync-pages.json';
+const OUTBOX_FILE = 'sync-outbox.json';
 // The imports listed in the state; older ones are dropped
 const MAX_IMPORTS_KEPT = 50;
 
@@ -102,4 +114,26 @@ function recordPages(dataPath, pages) {
   return { added, updated };
 }
 
-module.exports = { STATE_FILE, PAGES_FILE, readState, writeState, updateState, readPages, recordPages };
+// Record that `title` is at the site's revision `rev` (of `timestamp`): the
+// one an upload made, which is then the base of later edits of it
+function setPageRevision(dataPath, title, rev, timestamp) {
+  const known = readPages(dataPath);
+  known[title] = { rev, timestamp };
+  writeJson(path.join(dataPath, PAGES_FILE), known);
+}
+
+function emptyOutbox() {
+  return { entries: {}, anchors: {} };
+}
+
+function readOutbox(dataPath) {
+  return { ...emptyOutbox(), ...readJson(path.join(dataPath, OUTBOX_FILE), emptyOutbox) };
+}
+
+function writeOutbox(dataPath, outbox) {
+  writeJson(path.join(dataPath, OUTBOX_FILE), outbox);
+}
+
+module.exports = {
+  STATE_FILE, PAGES_FILE, OUTBOX_FILE, readState, writeState, updateState, readPages, recordPages, setPageRevision, readOutbox, writeOutbox
+};

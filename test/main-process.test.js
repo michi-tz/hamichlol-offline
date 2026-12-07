@@ -20,7 +20,7 @@ const SERVER_MANAGER = require.resolve('../src/server-manager');
 const ELECTRON_USERS = [MAIN, require.resolve('../src/wiki-view'), require.resolve('../src/menu')];
 // Loaded by main.js; reloaded with it, so their listeners and their copy of
 // the server manager are those of the main.js under test
-const SYNC_MODULES = ['packages', 'background', 'state', 'export-reader', 'account', 'notifications', 'remote-api', 'site']
+const SYNC_MODULES = ['packages', 'background', 'state', 'export-reader', 'account', 'notifications', 'outbox', 'local-wiki', 'remote-api', 'site']
   .map(name => require.resolve(`../src/sync/${name}`));
 
 // A stand-in for a page's webContents: records what is sent to it and the

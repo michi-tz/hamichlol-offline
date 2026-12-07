@@ -11,8 +11,14 @@
 //   GET  /w/rest.php/oauth2/resource/profile  { username }
 //   GET  /w/api.php                      meta=notifications (the list in
 //        `notifications`, each with its `section`: 'alert' (the default) or
-//        'message'; grouped by section with notgroupbysection); anything else
-//        answers an error
+//        'message'; grouped by section with notgroupbysection); meta=tokens
+//        (type=csrf); prop=revisions with titles (the pages in `pages`);
+//        anything else answers an error
+//   POST /w/api.php                      action=edit, as the site checks it:
+//        the edit token, baserevid against the page's current revision
+//        (editconflict), nocreate (missingtitle), createonly (articleexists),
+//        protected pages and change tags; a saved edit becomes the page's
+//        current revision, and is listed in `edits`
 //
 // Switches (properties of the returned object):
 //   blocked    every answer is Cloudflare's HTML challenge (403)
@@ -25,7 +31,17 @@
 //   delayMs    every answer of the token endpoint and the API waits this long
 //   tokenEndpointStatus  the token endpoint answers this HTTP status with a
 //              JSON error that is not an OAuth refusal (e.g. 404, 500)
-// `requests` lists what was asked: { method, path, params, auth }.
+//   pages      the site's pages: { "<title>": { revid, timestamp, text } }
+//   protected  titles only administrators may edit (protectedpage)
+//   definedTags  the change tags edits may carry
+//   badTokenOnce  the next edit is refused with badtoken (as after the
+//              session behind the token ended), and a new token is issued
+//   unreachableOnEdit  the next edits are cut off (no answer at all) before
+//              they are saved
+//   changeBeforeEdit  a title someone else edits on the site between the
+//              app's look at the page and its edit
+// `requests` lists what was asked: { method, path, params, auth }; `edits`,
+// the edits saved: the parameters they were sent with.
 
 const crypto = require('crypto');
 const http = require('http');
@@ -46,6 +62,15 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
     noRefreshToken: false,
     requests: [],
     notifications: [],
+    pages: {},
+    protected: [],
+    definedTags: [],
+    badTokenOnce: false,
+    unreachableOnEdit: false,
+    changeBeforeEdit: null,
+    edits: [],
+    nextRevId: 1000,
+    csrfToken: 'csrf-token-1+\\',
     codes: new Map(),
     accessTokens: new Set(),
     refreshTokens: new Set(),
@@ -70,6 +95,76 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
 
   const bearer = req => (/^Bearer (.+)$/.exec(req.headers.authorization || '') || [])[1] || null;
   const tokenOk = req => !site.revoked && site.accessTokens.has(bearer(req));
+
+  const fail = (res, code, text) => json(res, 200, { errors: [{ code, text, module: 'edit' }], docref: 'See the API help' });
+
+  // action=edit, as MediaWiki's ApiEditPage answers it
+  function edit(req, res, params) {
+    if (site.unreachableOnEdit) {
+      // Cut off without an answer
+      req.socket.destroy();
+      return;
+    }
+    if (!bearer(req)) {
+      fail(res, 'permissiondenied', 'You do not have permission to edit this page.');
+      return;
+    }
+    if (site.badTokenOnce) {
+      site.badTokenOnce = false;
+      site.csrfToken = `csrf-token-${site.edits.length + 2}+\\`;
+      fail(res, 'badtoken', 'Invalid CSRF token.');
+      return;
+    }
+    if (params.token !== site.csrfToken) {
+      fail(res, 'badtoken', 'Invalid CSRF token.');
+      return;
+    }
+    for (const tag of (params.tags || '').split('|').filter(Boolean)) {
+      if (!site.definedTags.includes(tag)) {
+        fail(res, 'tags-apply-not-allowed-one', `The tag "${tag}" is not allowed to be manually applied.`);
+        return;
+      }
+    }
+    if (site.changeBeforeEdit === params.title && site.pages[params.title]) {
+      site.changeBeforeEdit = null;
+      const page = site.pages[params.title];
+      site.pages[params.title] = { revid: site.nextRevId++, timestamp: '2026-12-07T09:00:00Z', text: `${page.text} (someone else)` };
+    }
+    const page = site.pages[params.title];
+    if (params.createonly && page) {
+      fail(res, 'articleexists', 'The article you tried to create has been created already.');
+      return;
+    }
+    if (params.nocreate && !page) {
+      fail(res, 'missingtitle', "The page you specified doesn't exist.");
+      return;
+    }
+    if (site.protected.includes(params.title)) {
+      fail(res, 'protectedpage', 'This page has been protected to prevent editing or other actions.');
+      return;
+    }
+    // Without merging: any change since the base is a conflict
+    if (page && params.baserevid && Number(params.baserevid) !== page.revid) {
+      fail(res, 'editconflict', 'Edit conflict.');
+      return;
+    }
+    if (page && page.text === params.text) {
+      site.edits.push(params);
+      json(res, 200, { edit: { result: 'Success', pageid: 1, title: params.title, contentmodel: 'wikitext', nochange: true } });
+      return;
+    }
+    const revid = site.nextRevId++;
+    const timestamp = new Date(Date.UTC(2026, 11, 7, 10, 0, site.edits.length)).toISOString().replace(/\.\d+Z$/, 'Z');
+    site.pages[params.title] = { revid, timestamp, text: params.text };
+    site.edits.push(params);
+    json(res, 200, {
+      edit: {
+        ...(page ? {} : { new: true }),
+        result: 'Success', pageid: 1, title: params.title, contentmodel: 'wikitext',
+        oldrevid: page ? page.revid : 0, newrevid: revid, newtimestamp: timestamp
+      }
+    });
+  }
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -187,6 +282,25 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
         }
         const list = site.notifications.slice(0, limit);
         json(res, 200, { batchcomplete: true, query: { notifications: { list, ...counted(list) } } });
+        return;
+      }
+      if (params.meta === 'tokens') {
+        // Anonymous users get the empty token, which edits nothing
+        json(res, 200, { batchcomplete: true, query: { tokens: { csrftoken: bearer(req) ? site.csrfToken : '+\\' } } });
+        return;
+      }
+      if (params.prop === 'revisions' && params.titles) {
+        const pages = params.titles.split('|').map(title => {
+          const page = site.pages[title];
+          return page
+            ? { pageid: 1, ns: 0, title, revisions: [{ revid: page.revid, parentid: 0, timestamp: page.timestamp }] }
+            : { ns: 0, title, missing: true };
+        });
+        json(res, 200, { batchcomplete: true, query: { pages } });
+        return;
+      }
+      if (params.action === 'edit' && req.method === 'POST') {
+        edit(req, res, params);
         return;
       }
       json(res, 200, { errors: [{ code: 'badvalue', text: 'Unrecognized value' }] });

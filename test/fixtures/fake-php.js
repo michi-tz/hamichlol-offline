@@ -18,10 +18,16 @@
 //                                 what it read from its standard input);
 //                                 sql prints a MAX(page_id) of
 //                                 $FAKE_PHP_MAX_PAGE_ID (default 10; 'none':
-//                                 NULL, a wiki without pages)
+//                                 NULL, a wiki without pages); the query of
+//                                 outbox.js (known by its first line) is
+//                                 answered from the wiki in $FAKE_PHP_WIKI
 //   php [-c ini] -S host:port -t docroot
 //                                 web server: answers every request with JSON
-//                                 describing how it was started
+//                                 describing how it was started, but for the
+//                                 local API's requests of outbox.js
+//                                 (api.php: meta=siteinfo, the namespaces;
+//                                 prop=revisions with revids, a revision's text),
+//                                 answered from the wiki in $FAKE_PHP_WIKI
 //
 // Behaviour switches (environment variables):
 //   FAKE_PHP_VERSION, FAKE_PHP_SAPI, FAKE_PHP_EXTENSIONS (comma separated)
@@ -35,6 +41,14 @@
 //   FAKE_PHP_FAIL_SCRIPT     this maintenance script prints an error and exits with 1
 //   FAKE_PHP_HANG_SCRIPT     this maintenance script logs its start, then runs
 //                            until it is killed
+//   FAKE_PHP_WIKI            a JSON file holding the wiki's pages and
+//                            revisions, read at every request:
+//                            { pages: [{ id, ns, title (as the database has it:
+//                                underscores), latest }],
+//                              revisions: [{ id, page, parent, timestamp
+//                                (20261120100000), local (made here, not
+//                                imported), comment, text }],
+//                              failScan (sql.php fails the outbox's query) }
 
 const fs = require('fs');
 const http = require('http');
@@ -49,6 +63,76 @@ const runner = args.findIndex(arg => path.basename(arg) === 'run.php');
 const maintenanceScript = runner === -1 ? null : args[runner + 1];
 const updater = args.find(arg => path.basename(arg) === 'update.php') || maintenanceScript === 'update';
 const SYNC_SCRIPTS = ['importDump', 'initSiteStats', 'rebuildrecentchanges', 'sql', 'refreshLinks', 'rebuildtextindex'];
+// The first line of outbox.js's query (its SCAN_MARKER)
+const OUTBOX_SCAN = '-- outbox: local edits';
+// The local wiki's namespaces, as MediaWiki names them in Hebrew
+const NAMESPACES = { 0: '', 1: 'שיחה', 2: 'משתמש', 4: 'המכלול', 10: 'תבנית', 14: 'קטגוריה', 828: 'יחידה' };
+
+function readWiki() {
+  const file = process.env.FAKE_PHP_WIKI;
+  return file && fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { pages: [], revisions: [] };
+}
+
+const hex = text => (text === null || text === undefined ? null : Buffer.from(text, 'utf8').toString('hex').toUpperCase());
+
+// What sql.php --json prints for outbox.js's query: every revision made here,
+// with its page and the time of its parent; and the current revision of the
+// pages the query names (every value a string, as MySQL's client gives them)
+function outboxRows(sql) {
+  const wiki = readWiki();
+  const pageOf = id => wiki.pages.find(page => page.id === id);
+  const revisionOf = id => wiki.revisions.find(revision => revision.id === id);
+  const row = (kind, revision, page) => ({
+    kind,
+    rev_id: String(revision.id),
+    rev_parent_id: String(revision.parent || 0),
+    rev_timestamp: revision.timestamp,
+    page_id: String(page.id),
+    page_namespace: String(page.ns),
+    title: hex(page.title),
+    page_latest: String(page.latest),
+    summary: kind === 'local' ? hex(revision.comment || '') : null,
+    parent_timestamp: kind === 'local' && revisionOf(revision.parent) ? revisionOf(revision.parent).timestamp : null
+  });
+  const rows = wiki.revisions.filter(revision => revision.local && pageOf(revision.page))
+    .map(revision => row('local', revision, pageOf(revision.page)));
+  const asked = /page_id IN \(([\d, ]+)\)/.exec(sql);
+  for (const id of asked ? asked[1].split(',').map(Number) : []) {
+    const page = pageOf(id);
+    if (page) {
+      rows.push(row('page', revisionOf(page.latest), page));
+    }
+  }
+  return { wiki, rows };
+}
+
+// The local API's answers outbox.js asks for, or null for any other request
+function localApi(url) {
+  if (url.pathname !== '/api.php') {
+    return null;
+  }
+  const params = url.searchParams;
+  const wiki = readWiki();
+  const names = { ...NAMESPACES, ...(wiki.namespaces || {}) };
+  if (params.get('meta') === 'siteinfo') {
+    return { batchcomplete: true, query: { namespaces: Object.fromEntries(Object.entries(names).map(([id, name]) => [id, { id: Number(id), name }])) } };
+  }
+  if (params.get('prop') === 'revisions' && params.get('revids')) {
+    const id = Number(params.get('revids'));
+    const revision = wiki.revisions.find(entry => entry.id === id);
+    const page = revision && wiki.pages.find(entry => entry.id === revision.page);
+    if (!page) {
+      return { batchcomplete: true, query: { badrevids: { [id]: { revid: id, missing: true } } } };
+    }
+    const title = `${names[page.ns] ? `${names[page.ns]}:` : ''}${page.title.replace(/_/g, ' ')}`;
+    const timestamp = revision.timestamp.replace(/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)$/, '$1-$2-$3T$4:$5:$6Z');
+    return {
+      batchcomplete: true,
+      query: { pages: [{ pageid: page.id, ns: page.ns, title, revisions: [{ revid: id, parentid: revision.parent || 0, timestamp, slots: { main: { contentmodel: 'wikitext', contentformat: 'text/x-wiki', content: revision.text || '' } } }] }] }
+    };
+  }
+  return null;
+}
 
 function runSyncScript(script, scriptArgs) {
   const chunks = [];
@@ -73,7 +157,16 @@ function runSyncScript(script, scriptArgs) {
       console.error(`Fake ${script} error: something broke`);
       process.exit(1);
     }
-    if (script === 'sql') {
+    if (script === 'sql' && entry.file && entry.file.startsWith(OUTBOX_SCAN)) {
+      const { wiki, rows } = outboxRows(entry.file);
+      if (wiki.failScan) {
+        console.error('Fake sql error: Table \'mw_actor\' is broken');
+        process.exit(1);
+      }
+      // As PHP may: a notice before the result
+      console.log('PHP Deprecated:  something old in Fake.php on line 1');
+      console.log(JSON.stringify(rows, null, 4));
+    } else if (script === 'sql') {
       const max = process.env.FAKE_PHP_MAX_PAGE_ID || '10';
       console.log(JSON.stringify([{ max_id: max === 'none' ? null : max }], null, 4));
     } else {
@@ -154,6 +247,11 @@ if (args[0] === '-r') {
   const [host, port] = valueAfter('-S').split(':');
   http.createServer((request, response) => {
     response.setHeader('Content-Type', 'application/json');
+    const answer = localApi(new URL(request.url, 'http://127.0.0.1'));
+    if (answer) {
+      response.end(JSON.stringify(answer));
+      return;
+    }
     response.end(JSON.stringify({
       dbPort: process.env.HAMICHLOL_DB_PORT || null,
       docroot: valueAfter('-t'),

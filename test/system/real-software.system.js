@@ -397,6 +397,106 @@ ${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיוב
     expect(await waitFor(() => !require('../../src/sync/background').isRunning(), 240000)).to.be.true;
   });
 
+  // The local edits waiting to be uploaded (src/sync/outbox.js), found in the
+  // real database: the import above found the local edit before it started,
+  // on the revision of the site it was made on, and marked the conflict the
+  // import made (another revision of the site, older than the edit)
+  it('should find the local edits, with their bases, and mark the conflicts imports make', async function() {
+    const outbox = require('../../src/sync/outbox');
+    const localWiki = require('../../src/sync/local-wiki');
+    const syncPackages = require('../../src/sync/packages');
+    const syncBackground = require('../../src/sync/background');
+    const version = getStatus().tools.mediawiki.version;
+    const entries = () => require('../../src/sync/state').readOutbox(dataDir).entries;
+
+    // How importDump.php --no-local-users wrote the site's author, and how
+    // MediaWiki wrote the local edit's
+    const connection = await require('mysql2/promise').createConnection({ host: '127.0.0.1', port: ports.mysqlPort, user: 'root', database: CONFIG.dbName });
+    let actors;
+    try {
+      [actors] = await connection.query(
+        'SELECT r.rev_id, CAST(a.actor_name AS CHAR) AS name, a.actor_user FROM mw_revision r JOIN mw_actor a ON a.actor_id = r.rev_actor ' +
+        'JOIN mw_page p ON p.page_id = r.rev_page WHERE p.page_namespace = 0 AND p.page_title = ? ORDER BY r.rev_timestamp', ['ערך_מיובא']);
+    } finally {
+      await connection.end();
+    }
+    expect(actors.map(actor => [actor.name, actor.actor_user === null])).to.deep.equal([
+      ['imported>עורך באתר', true], ['imported>עורך באתר', true], [CONFIG.adminUser, false]
+    ]);
+
+    const edited = entries()['ערך מיובא'];
+    expect(edited).to.deep.include({
+      localRev: actors[2].rev_id,
+      base: { rev: 90002, timestamp: '2026-11-20T10:00:00Z' },
+      baseUnknown: false,
+      status: 'conflict',
+      conflict: 'siteRevisionImported'
+    });
+    expect((await localWiki.revisionText(edited.localRev)).text).to.equal('עריכה מקומית');
+    // Pages written here: new pages; the main page the installer wrote is not the user's
+    expect(entries()['בדיקת מערכת']).to.deep.include({ base: null, status: 'pending' });
+    expect(entries()).to.not.have.property('עמוד ראשי');
+    expect(entries()).to.not.have.property('Main Page');
+
+    // An anonymous edit of the local wiki (by its address, 127.0.0.1), on the
+    // template the site's export brought, with a summary
+    const base = `http://127.0.0.1:${ports.phpPort}/api.php`;
+    const { query } = await api('action=query&meta=tokens&type=csrf');
+    const answer = await (await fetch(base, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ format: 'json', action: 'edit', title: 'תבנית:בדיקת ייבוא', text: 'תבנית מקומית {{{1}}}', summary: 'תקציר מקומי', token: query.tokens.csrftoken })
+    })).json();
+    expect(answer.edit, JSON.stringify(answer)).to.include({ result: 'Success' });
+    await outbox.scan();
+    expect(entries()['תבנית:בדיקת ייבוא']).to.deep.include({
+      ns: 10,
+      localRev: answer.edit.newrevid,
+      summary: 'תקציר מקומי',
+      base: { rev: 90010, timestamp: '2026-11-22T10:00:00Z' },
+      status: 'pending'
+    });
+    // An imported page no one edited here is not listed
+    expect(Object.keys(entries())).to.have.members(['ערך מיובא', 'בדיקת מערכת', 'יחידה:בדיקת מערכת', 'תבנית:בדיקת מערכת/סגנון.css', 'תבנית:בדיקת ייבוא']);
+
+    // A revision of the site newer than the local edit: it shows instead, and
+    // the edit is a conflict
+    const text = 'תבנית מהאתר, אחרי העריכה {{{1}}}';
+    const file = path.join(dataDir, 'תבנית חדשה יותר.xml');
+    fs.writeFileSync(file, `<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0.11" xml:lang="he">
+  <siteinfo>
+    <sitename>המכלול</sitename>
+    <base>https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99</base>
+    <generator>MediaWiki ${version}</generator>
+  </siteinfo>
+  <page>
+    <title>תבנית:בדיקת ייבוא</title>
+    <ns>10</ns>
+    <id>5001</id>
+    <revision>
+      <id>90030</id>
+      <timestamp>2030-01-01T10:00:00Z</timestamp>
+      <contributor><username>עורך באתר</username><id>77</id></contributor>
+      <model>wikitext</model>
+      <format>text/x-wiki</format>
+      <text xml:space="preserve">${text}</text>
+      <sha1>${sha1Base36(text)}</sha1>
+    </revision>
+  </page>
+</mediawiki>
+`);
+    await syncPackages.importExportFile(file);
+    expect(entries()['תבנית:בדיקת ייבוא']).to.deep.include({
+      localRev: answer.edit.newrevid,
+      base: { rev: 90010, timestamp: '2026-11-22T10:00:00Z' },
+      status: 'conflict',
+      conflict: 'newerImported'
+    });
+    const current = await api(`action=query&prop=revisions&rvprop=content&rvslots=main&formatversion=2&titles=${encodeURIComponent('תבנית:בדיקת ייבוא')}`);
+    expect(current.query.pages[0].revisions[0].slots.main.content).to.equal(text);
+    expect(await waitFor(() => !syncBackground.isRunning(), 240000)).to.be.true;
+  });
+
   it('should listen on the loopback interface only', async function() {
     if (process.platform !== 'linux') {
       this.skip();

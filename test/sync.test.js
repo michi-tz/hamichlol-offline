@@ -347,7 +347,9 @@ describe('Sync: importing an export into the wiki', function() {
     expect(result).to.deep.equal({ pages: 4, added: 4, updated: 0, version: '1.46.4' });
     expect(progress[0]).to.equal('קורא את הקובץ...');
 
-    const [importRun, ...rest] = maintenanceLog();
+    // After a look for local edits waiting to be uploaded (see outbox.test.js)
+    const importRun = maintenanceLog().find(entry => entry.script === 'importDump');
+    expect(maintenanceLog()[0].script).to.equal('sql');
     expect(importRun.args).to.deep.equal(['--no-updates', '--no-local-users']);
     // Read from its standard input, not by the file's name
     expect(importRun.input).to.equal(fs.readFileSync(exportFile, 'utf8'));
@@ -383,8 +385,8 @@ describe('Sync: importing an export into the wiki', function() {
     expect(firstOf('rebuildtextindex')).to.be.above(firstOf('initSiteStats'));
     expect(maintenanceLog().find(entry => entry.script === 'initSiteStats').args).to.deep.equal(['--update']);
     expect(state().pending).to.be.null;
-    // The temporary query file is gone
-    expect(fs.existsSync(path.join(tempDir, 'sync-max-page-id.sql'))).to.be.false;
+    // The temporary query files are gone
+    expect(fs.readdirSync(tempDir).filter(name => name.endsWith('.sql'))).to.deep.equal([]);
   });
 
   it('should import a file compressed with gzip, unpacked', async function() {
@@ -392,7 +394,7 @@ describe('Sync: importing an export into the wiki', function() {
     const gz = path.join(tempDir, 'export.xml.gz');
     fs.writeFileSync(gz, zlib.gzipSync(fs.readFileSync(exportFile)));
     await importExportFile(gz);
-    expect(maintenanceLog()[0].input).to.equal(fs.readFileSync(exportFile, 'utf8'));
+    expect(maintenanceLog().find(entry => entry.script === 'importDump').input).to.equal(fs.readFileSync(exportFile, 'utf8'));
   });
 
   it('should refuse an export of another site before importing anything', async function() {

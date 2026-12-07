@@ -11,6 +11,7 @@ const syncBackground = require('./sync/background');
 const siteApi = require('./sync/remote-api');
 const account = require('./sync/account');
 const notifications = require('./sync/notifications');
+const outbox = require('./sync/outbox');
 
 // Starting and stopping are looked up on the module at each call rather than
 // bound here, so tests can make them fail (e.g. a stop that leaves the servers
@@ -255,6 +256,8 @@ function setupApp() {
     syncState();
     sendNotifications();
   });
+  // The local edits waiting to be uploaded were looked for, or changed
+  outbox.events.on('change', () => syncState());
 }
 
 function sendToPage(channel, message) {
@@ -277,7 +280,9 @@ function currentState() {
     // The account on the site (see account.getStatus)
     account: account.getStatus(),
     // Its notifications, without the list (see notifications.getStatus)
-    notifications: notificationSummary()
+    notifications: notificationSummary(),
+    // The local edits waiting to be uploaded: { pending, conflicts, busy, problem }
+    outbox: outboxSummary()
   };
 }
 
@@ -371,10 +376,12 @@ async function runOperation(action, task, errorLabel) {
 }
 
 // Start the servers; then, without waiting, look for a newer PHP release,
-// which is used from the next start
+// which is used from the next start, and for local edits waiting to be
+// uploaded (made while the app last ran)
 async function startServers() {
   const result = await serverManager.startServers();
   serverManager.updatePhp().catch(error => console.error('PHP update check failed:', error.message));
+  outbox.scan().catch(error => console.error('Looking for local edits failed:', error.message));
   return result;
 }
 
@@ -455,6 +462,17 @@ function followAccount() {
 function notificationSummary() {
   const { loggedIn, unread, unreadBySection, lastCheck, checking, problem } = notifications.getStatus();
   return { loggedIn, unread, unreadBySection, lastCheck, checking, problem, panel: { ...panel } };
+}
+
+// The counts of the local edits waiting to be uploaded, without the list
+function outboxSummary() {
+  try {
+    const { pending, conflicts, busy, problem } = outbox.getStatus();
+    return { pending, conflicts, busy, problem };
+  } catch (error) {
+    console.error('Failed to read the local edits waiting to be uploaded:', error.message);
+    return { pending: 0, conflicts: 0, busy: null, problem: error.message };
+  }
 }
 
 function panelState() {
@@ -623,7 +641,8 @@ function updateMenu(status = getStatus()) {
       syncBlocked: status.syncBlocked,
       devMode: status.devMode,
       account: account.getStatus(),
-      notifications: notificationSummary()
+      notifications: notificationSummary(),
+      outbox: outboxSummary()
     },
     menuActions
   );

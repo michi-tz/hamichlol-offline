@@ -169,6 +169,18 @@ describe('Application menu', function() {
     expect(calls).to.deep.equal(['showNotifications']);
   });
 
+  it('should count the local edits waiting to be uploaded, and the conflicts among them, until they can be uploaded', function() {
+    const item = outbox => findItem(build({ ...STATES.running, outbox }), 'outbox');
+    expect(item(undefined).label).to.equal('עריכות ממתינות להעלאה (בקרוב)');
+    expect(item({ pending: 0, conflicts: 0 }).label).to.equal('עריכות ממתינות להעלאה (בקרוב)');
+    expect(item({ pending: 3, conflicts: 0 }).label).to.equal('עריכות ממתינות להעלאה (3) (בקרוב)');
+    expect(item({ pending: 3, conflicts: 1 }).label).to.equal('עריכות ממתינות להעלאה (4, אחת מהן בהתנגשות) (בקרוב)');
+    expect(item({ pending: 0, conflicts: 2 }).label).to.equal('עריכות ממתינות להעלאה (2, 2 מהן בהתנגשות) (בקרוב)');
+    // The list and the upload are still to come
+    expect(item({ pending: 3, conflicts: 1 }).enabled).to.be.false;
+    expect(item({ pending: 3, conflicts: 1 }).click).to.be.undefined;
+  });
+
   it('should hold only disabled placeholders under "sync" besides the account, notifications and the import', function() {
     const sync = findItem(build(STATES.running), 'sync');
     const others = sync.submenu.filter(item => item.type !== 'separator' && !['importFile', 'account', 'notifications'].includes(item.id));

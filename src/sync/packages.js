@@ -9,7 +9,12 @@
 // importDump.php --no-updates, which is fast because it does not parse the
 // pages; the link tables are filled afterwards, in the background (see
 // background.js). For every page the app records the site's revision it was
-// imported at (state.recordPages), which uploading local edits will need.
+// imported at (state.recordPages), which uploading local edits needs.
+//
+// Local edits waiting to be uploaded are looked for before the import starts
+// (outbox.scan), so that each is recorded with its base before the import
+// changes what sync-pages.json says; and again after it, which marks those
+// the import brought another revision of the site for as conflicts.
 
 const fs = require('fs');
 const path = require('path');
@@ -19,6 +24,7 @@ const wikiSettings = require('../wiki-settings');
 const { readExport } = require('./export-reader');
 const syncState = require('./state');
 const background = require('./background');
+const outbox = require('./outbox');
 const { SITE_HOSTS } = require('./site');
 
 // "1.46.4" from "MediaWiki 1.46.4" (the export's <generator>), else null
@@ -112,6 +118,15 @@ async function importExportFile(file, { onProgress = () => {} } = {}) {
     throw new Error('אין בקובץ דפים לייבא');
   }
 
+  // Not without knowing the local edits: an edit first seen after the import
+  // could be taken to be made on the revision the import brought
+  onProgress('בודק אם יש עריכות מקומיות שממתינות להעלאה...');
+  try {
+    await outbox.scan();
+  } catch (error) {
+    throw new Error(`הייבוא לא התחיל, כי לא ניתן לבדוק אם יש בוויקי עריכות מקומיות שממתינות להעלאה. ייבוא לפני הבדיקה עלול לאבד את הגרסה של האתר שעליה הן נעשו.\n${error.message}`);
+  }
+
   // Not side by side with the background work of an earlier import, which
   // goes on (with these pages too) once the import is done. Recorded before
   // the import starts, so pages imported by an import that is cut off are
@@ -144,6 +159,10 @@ async function importExportFile(file, { onProgress = () => {} } = {}) {
     wikiSettings.invalidateCachedPages(mediaWikiPath);
   }
   const recorded = syncState.recordPages(dataPath, pages);
+  // Edits of pages the import brought another revision of are conflicts now.
+  // Should this fail, the next scan marks them: it compares with what is
+  // recorded, whenever it runs.
+  await outbox.scan().catch(error => console.error(`Looking for local edits after the import failed: ${error.message}`));
 
   syncState.updateState(dataPath, state => {
     state.imports.push({ file: path.basename(file), importedAt: new Date().toISOString(), generator: siteinfo.generator, pages: pages.length });
