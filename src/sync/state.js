@@ -26,7 +26,8 @@
 //                        pageState: null | 'pageGone' | 'pageReplaced',
 //                        baseLocalRev (the local revision the base is: what
 //                          the edit is shown against), includesDiscarded,
-//                        afterMerge,
+//                        afterMerge, sentUnconfirmed (an earlier revision of
+//                          the edit was sent, and no answer came),
 //                        lastError, firstSeen } },
 //                      anchors: { "<title>": { localRev, siteRev, siteTimestamp } },
 //                      dismissed: { "<pageId>": [localRev, ...] } (local
@@ -34,7 +35,12 @@
 //                        revision not made here is the page's current),
 //                      merged: { "<pageId>": [localRev, ...] } (local
 //                        revisions the site took into a merge with a change
-//                        made there, likewise until the page is imported again) }
+//                        made there, likewise until the page is imported again),
+//                      refreshes: { "<title>": { title, pageId, localRev, siteRev,
+//                        otherChange, warning, status ('pending' | 'done' |
+//                        'underLocal' | 'deleted'), error, importedLocalRev, at } }
+//                        (the uploads the site merged, and the import of their
+//                        page from the site: outbox.refreshPages) }
 //
 // All are written aside and renamed, so a crash never leaves half a file.
 
@@ -144,13 +150,16 @@ function setPageRevision(dataPath, title, rev, timestamp) {
 }
 
 function emptyOutbox() {
-  return { entries: {}, anchors: {}, dismissed: {}, merged: {} };
+  return { entries: {}, anchors: {}, dismissed: {}, merged: {}, refreshes: {} };
 }
 
 function readOutbox(dataPath) {
   const outbox = { ...emptyOutbox(), ...readJson(path.join(dataPath, OUTBOX_FILE), emptyOutbox) };
   outbox.dismissed = dismissedByPage(outbox.dismissed);
   outbox.merged = dismissedByPage(outbox.merged);
+  if (!outbox.refreshes || typeof outbox.refreshes !== 'object' || Array.isArray(outbox.refreshes)) {
+    outbox.refreshes = {};
+  }
   return outbox;
 }
 

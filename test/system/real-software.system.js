@@ -510,7 +510,7 @@ ${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיוב
   });
 
   // A page imported again from the site after an upload the site merged
-  // (packages.refreshFromSite): the site's answer is the real action API's
+  // (packages.refreshFromSite, a form sent as the user): the site's answer is the real action API's
   // export, here the local wiki's own (formatversion 2, query.export), of a
   // page under another title, and with the site's address
   it('should import a page again from the action API\'s export', async function() {
@@ -518,8 +518,8 @@ ${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיוב
     const syncPackages = require('../../src/sync/packages');
     const syncState = require('../../src/sync/state');
     const asked = [];
-    const original = account.apiGet;
-    account.apiGet = async params => {
+    const original = account.apiPost;
+    account.apiPost = async params => {
       asked.push(params);
       const answer = await api(new URLSearchParams({ formatversion: '2', ...params, titles: 'תבנית:בדיקת ייבוא' }).toString());
       answer.query.export = answer.query.export
@@ -528,9 +528,11 @@ ${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיוב
       return answer;
     };
     try {
-      await syncPackages.refreshFromSite(['תבנית:רענון מהאתר']);
+      const [result] = await syncPackages.refreshFromSite([{ title: 'תבנית:רענון מהאתר', minRev: null }]);
+      expect(result).to.include({ title: 'תבנית:רענון מהאתר', refreshed: true });
+      expect(result.revision.timestamp).to.equal('2030-01-01T10:00:00Z');
     } finally {
-      account.apiGet = original;
+      account.apiPost = original;
     }
     expect(asked).to.deep.equal([{ action: 'query', titles: 'תבנית:רענון מהאתר', export: '1' }]);
     const current = await api(`action=query&prop=revisions&rvprop=content|ids&rvslots=main&formatversion=2&titles=${encodeURIComponent('תבנית:רענון מהאתר')}`);
@@ -662,6 +664,74 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     maintenance(['undelete', '-u', CONFIG.adminUser, 'עוגן באמצע']);
     await outbox.scan();
     expect(entries()['עוגן באמצע']).to.deep.include({ pageState: null, status: 'pending', base: { rev: 95005, timestamp: '2026-11-26T10:00:00Z' } });
+  });
+
+  // What the upload counts on in the site's edit API (outbox.js), against the
+  // real MediaWiki: an edit sent with baserevid alone (no basetimestamp), its
+  // merge with a revision saved since (MediaWiki runs the external diff3,
+  // $wgDiff3), its conflicts, a null edit, and the revision ids of the answer
+  it('should merge, refuse or skip an edit sent with its base revision alone, as the upload expects', async function() {
+    const base = `http://127.0.0.1:${ports.phpPort}/api.php`;
+    const jar = new Map();
+    const send = async (params, method = 'POST') => {
+      const body = new URLSearchParams({ format: 'json', formatversion: '2', ...params });
+      const response = await fetch(method === 'GET' ? `${base}?${body}` : base, {
+        method,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: [...jar].map(([name, value]) => `${name}=${value}`).join('; ') },
+        body: method === 'GET' ? undefined : body
+      });
+      for (const cookie of response.headers.getSetCookie()) {
+        const [pair] = cookie.split(';');
+        const at = pair.indexOf('=');
+        jar.set(pair.slice(0, at), pair.slice(at + 1));
+      }
+      return response.json();
+    };
+    const { logintoken } = (await send({ action: 'query', meta: 'tokens', type: 'login' }, 'GET')).query.tokens;
+    const login = await send({ action: 'clientlogin', username: CONFIG.adminUser, password: CONFIG.adminPassword, logintoken, loginreturnurl: `http://127.0.0.1:${ports.phpPort}/` });
+    expect(login.clientlogin.status).to.equal('PASS');
+    const { csrftoken } = (await send({ action: 'query', meta: 'tokens' }, 'GET')).query.tokens;
+    const title = 'בדיקת העלאה';
+    const edit = params => send({ action: 'edit', title, token: csrftoken, nocreate: '1', ...params });
+    const revisionOf = async revid => (await send({ action: 'query', prop: 'revisions', revids: String(revid), rvprop: 'ids|sha1|content', rvslots: 'main' }, 'GET')).query.pages[0].revisions[0];
+    const sha1Hex = text => crypto.createHash('sha1').update(text).digest('hex');
+    const LINES = ['שורה א', 'שורה ב', 'שורה ג', 'שורה ד', 'שורה ה'];
+    const lines = (...changes) => LINES.map((line, i) => changes[i] || line).join('\n');
+
+    const created = (await send({ action: 'edit', title, token: csrftoken, createonly: '1', text: lines() })).edit;
+    expect(created).to.include({ result: 'Success', new: true, oldrevid: 0 });
+    const first = created.newrevid;
+    expect(await revisionOf(first)).to.include({ revid: first, parentid: 0 });
+    // A change since, by the same account: not taken for "my own" (that needs
+    // a basetimestamp), so it is merged with, not overwritten
+    const second = (await edit({ text: lines(null, null, null, null, 'שורה ה באתר') })).edit.newrevid;
+
+    // Changes a line apart: merged; the answer's oldrevid is the revision
+    // the save was made on, newrevid's parent too
+    const merged = (await edit({ text: lines('שורה א מקומית'), baserevid: String(first) })).edit;
+    expect(merged).to.include({ result: 'Success', oldrevid: second });
+    expect(merged).to.not.have.property('nochange');
+    const saved = await revisionOf(merged.newrevid);
+    const mergedText = lines('שורה א מקומית', null, null, null, 'שורה ה באתר');
+    expect(saved.slots.main.content).to.equal(mergedText);
+    expect(saved).to.include({ parentid: second, sha1: sha1Hex(mergedText) });
+
+    // Changes to the same line, or to adjacent lines: diff3 makes them one
+    // block, a conflict
+    for (const text of [lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, 'שורה ד מקומית')]) {
+      const answer = await edit({ text, baserevid: String(first) });
+      expect(answer.error && answer.error.code, text).to.equal('editconflict');
+    }
+
+    // The page's own text again: nothing saved, nochange, with the current
+    // revision (as on its base)
+    const unchanged = (await edit({ text: mergedText, baserevid: String(merged.newrevid) })).edit;
+    expect(unchanged).to.include({ result: 'Success', nochange: true });
+    // ...and from an older base, when the merge comes to the current text
+    const same = (await edit({ text: lines('שורה א מקומית'), baserevid: String(first) })).edit;
+    expect(same).to.include({ result: 'Success', nochange: true });
+    const latest = (await send({ action: 'query', prop: 'revisions', titles: title, rvprop: 'ids' }, 'GET')).query.pages[0].revisions[0];
+    expect(latest.revid).to.equal(merged.newrevid);
   });
 
   it('should listen on the loopback interface only', async function() {

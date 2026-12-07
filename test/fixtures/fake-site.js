@@ -21,10 +21,10 @@
 //        (articleexists), invalid titles (invalidtitle), protected pages and
 //        change tags; and baserevid against the page's current revision, as
 //        MediaWiki's EditPage: the edit is merged into the page (merge3) when
-//        the changes do not overlap, else editconflict. The fake's merge3 is
-//        line by line, for texts of the same number of lines (others
-//        conflict), and gives the current text when it is the edit's (no
-//        change: a null edit, answered nochange and not listed in `edits`).
+//        the changes neither overlap nor touch, else editconflict. The fake's
+//        merge3 follows GNU diff3's (see merge3 below), and gives the current
+//        text when it is the edit's (no change: a null edit, answered nochange
+//        and not listed in `edits`).
 //        A saved edit becomes the page's current revision, and is listed in
 //        `edits`.
 //
@@ -58,6 +58,16 @@
 //   editError  the next edit (every edit, with editErrorStays) is refused with
 //              this { code, text, status (HTTP, default 200) }
 //   onEdit     a function each edit request calls first, with its parameters
+//   changeDuringEdit  { title, text }: someone else saves `text` on the page
+//              after the site loaded it for the edit, and before the save
+//              (which reloads it): the answer's oldrevid is still the
+//              revision loaded first, as ApiEditPage's (getRevIdFetched)
+//   deleteDuringEdit  a title deleted after the edit's nocreate check, and
+//              made again by the save (new: true), as when
+//              AccidentalRecreationConstraint misses the deletion
+//   exportOmit, exportStale  titles the export leaves out, or gives at the
+//              revision before the current one (a lagging replica)
+//   exportBase  the <base> of exports (another site's)
 //   generator  the <generator> of exports
 //   exportFails  the next this many exports answer a database error
 // Titles holding [ ] { } | # < > are invalid. Edits with basetimestamp are
@@ -90,6 +100,12 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
     badTokenOnce: false,
     badTokenTimes: 0,
     history: {},
+    historyInfo: {},
+    changeDuringEdit: null,
+    deleteDuringEdit: null,
+    exportOmit: [],
+    exportStale: [],
+    exportBase: null,
     generator: 'MediaWiki 1.46.0',
     exportFails: 0,
     cutAfterSave: false,
@@ -137,16 +153,73 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
     const page = Object.values(site.pages).find(candidate => candidate.revid === revid);
     return page ? page.text : null;
   };
-  // Replace the page `title` with `page`, keeping the text of the one it replaces
+  // Replace the page `title` with `page` (made on the one it replaces, unless
+  // it says parentid), keeping the one it replaces
   const replace = (title, page) => {
     const before = site.pages[title];
     if (before) {
       site.history[before.revid] = before.text;
+      site.historyInfo[before.revid] = { revid: before.revid, parentid: before.parentid || 0, timestamp: before.timestamp, title, text: before.text };
     }
-    site.pages[title] = page;
+    site.pages[title] = { parentid: before ? before.revid : 0, ...page };
   };
-  // merge3 of `mine` and `yours`, both made on `base`: line by line, for texts
-  // of as many lines; null when they conflict
+  // The site's revision `revid`: { revid, parentid, timestamp, title, text }
+  const revisionOf = revid => {
+    const title = Object.keys(site.pages).find(candidate => site.pages[candidate].revid === revid);
+    if (title) {
+      const page = site.pages[title];
+      return { revid, parentid: page.parentid || 0, timestamp: page.timestamp, title, text: page.text };
+    }
+    return site.historyInfo[revid] || null;
+  };
+  // merge3 of `mine` and `yours`, both made on `base`, as MediaWiki's
+  // TextContentHandler::merge3 and wfMerge (GNU diff3 --overlap-only, then
+  // --merge): null when they conflict. The changes of each side are the hunks
+  // of a line diff from the base (longest common subsequence); hunks of the
+  // two sides that overlap or touch in the base (adjacent lines, or an
+  // insertion at the edge of a change) are one block, which conflicts unless
+  // both sides made it the same. Compared with diff3 itself on 3000 random
+  // texts (no difference); the alignment of a diff with several equally
+  // short answers may still differ from GNU diff's.
+  function lineHunks(a, b) {
+    const n = a.length;
+    const m = b.length;
+    const common = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        common[i][j] = a[i] === b[j] ? common[i + 1][j + 1] + 1 : Math.max(common[i + 1][j], common[i][j + 1]);
+      }
+    }
+    const hunks = [];
+    let current = null;
+    let i = 0;
+    let j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && a[i] === b[j]) {
+        if (current) {
+          hunks.push(current);
+          current = null;
+        }
+        i++;
+        j++;
+        continue;
+      }
+      if (!current) {
+        current = { start: i, end: i, lines: [] };
+      }
+      if (j < m && (i >= n || common[i][j + 1] >= common[i + 1][j])) {
+        current.lines.push(b[j]);
+        j++;
+      } else {
+        i++;
+        current.end = i;
+      }
+    }
+    if (current) {
+      hunks.push(current);
+    }
+    return hunks;
+  }
   function merge3(base, mine, yours) {
     if (mine === yours) {
       return yours;
@@ -157,20 +230,47 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
     if (base === null) {
       return null;
     }
-    const [b, m, y] = [base, mine, yours].map(text => text.split('\n'));
-    if (m.length !== b.length || y.length !== b.length) {
-      return null;
-    }
-    const merged = [];
-    for (let i = 0; i < b.length; i++) {
-      if (m[i] === b[i] || m[i] === y[i]) {
-        merged.push(y[i]);
-      } else if (y[i] === b[i]) {
-        merged.push(m[i]);
+    // wfMerge writes each text trimmed at its end
+    const [o, m, y] = [base, mine, yours].map(text => text.replace(/\s+$/, '').split('\n'));
+    const all = [...lineHunks(o, m).map(hunk => ({ ...hunk, side: 'mine' })), ...lineHunks(o, y).map(hunk => ({ ...hunk, side: 'yours' }))]
+      .sort((p, q) => p.start - q.start || p.end - q.end);
+    const blocks = [];
+    for (const hunk of all) {
+      const last = blocks[blocks.length - 1];
+      if (last && hunk.start <= last.end) {
+        last.end = Math.max(last.end, hunk.end);
+        last.hunks.push(hunk);
+        last.sides.add(hunk.side);
       } else {
-        return null;
+        blocks.push({ start: hunk.start, end: hunk.end, hunks: [hunk], sides: new Set([hunk.side]) });
       }
     }
+    const version = (block, side) => {
+      const lines = [];
+      let at = block.start;
+      for (const hunk of block.hunks.filter(candidate => candidate.side === side)) {
+        lines.push(...o.slice(at, hunk.start), ...hunk.lines);
+        at = hunk.end;
+      }
+      lines.push(...o.slice(at, block.end));
+      return lines;
+    };
+    const merged = [];
+    let at = 0;
+    for (const block of blocks) {
+      merged.push(...o.slice(at, block.start));
+      if (block.sides.size === 1) {
+        merged.push(...version(block, [...block.sides][0]));
+      } else {
+        const ofMine = version(block, 'mine');
+        if (ofMine.join('\n') !== version(block, 'yours').join('\n')) {
+          return null;
+        }
+        merged.push(...ofMine);
+      }
+      at = block.end;
+    }
+    merged.push(...o.slice(at));
     return merged.join('\n');
   }
   const sha1 = text => crypto.createHash('sha1').update(text, 'utf8').digest('hex');
@@ -179,8 +279,9 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
   const escapeXml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   const NAMESPACES = { 'משתמש': 2, 'תבנית': 10, 'יחידה': 828, 'קטגוריה': 14, 'המכלול': 4 };
   function exportXml(titles) {
-    const pages = titles.filter(title => site.pages[title]).map(title => {
-      const page = site.pages[title];
+    const pages = titles.filter(title => site.pages[title] && !site.exportOmit.includes(title)).map(title => {
+      const current = site.pages[title];
+      const page = site.exportStale.includes(title) && revisionOf(current.parentid) ? revisionOf(current.parentid) : current;
       const prefix = title.includes(':') ? title.slice(0, title.indexOf(':')) : '';
       return `  <page>
     <title>${escapeXml(title)}</title>
@@ -201,7 +302,7 @@ async function startFakeSite({ clientId = 'test-client', username = 'מוטי ב
     return `<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0.11" xml:lang="he">
   <siteinfo>
     <sitename>המכלול</sitename>
-    <base>https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99</base>
+    <base>${site.exportBase || 'https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99'}</base>
     <generator>${site.generator}</generator>
   </siteinfo>
 ${pages.join('')}</mediawiki>
@@ -273,6 +374,25 @@ ${pages.join('')}</mediawiki>
       fail(res, 'protectedpage', 'This page has been protected to prevent editing or other actions.');
       return;
     }
+    // What ApiEditPage loaded before the save: its oldrevid
+    const fetched = page ? page.revid : 0;
+    if (site.changeDuringEdit && site.changeDuringEdit.title === params.title && page) {
+      const { text: changed } = site.changeDuringEdit;
+      site.changeDuringEdit = null;
+      replace(params.title, { revid: site.nextRevId++, timestamp: '2026-12-07T09:30:00Z', text: changed, user: 'someone' });
+    }
+    if (site.deleteDuringEdit === params.title && page) {
+      site.deleteDuringEdit = null;
+      site.history[page.revid] = page.text;
+      site.historyInfo[page.revid] = { revid: page.revid, parentid: page.parentid || 0, timestamp: page.timestamp, title: params.title, text: page.text };
+      delete site.pages[params.title];
+    }
+    return save(req, res, params, fetched);
+  }
+
+  // The save of an edit (EditPage::internalAttemptSave): the page as it is now
+  function save(req, res, params, fetched) {
+    const page = site.pages[params.title];
     let text = params.text;
     if (page) {
       // EditPage: wpEdittime is basetimestamp when it is sent, and only
@@ -295,8 +415,14 @@ ${pages.join('')}</mediawiki>
       }
     }
     if (page && page.text === text) {
-      // A null edit: nothing saved, not listed in `edits`
-      json(res, 200, { edit: { result: 'Success', pageid: 1, title: params.title, contentmodel: 'wikitext', nochange: true } });
+      // A null edit: nothing saved, not listed in `edits`. ApiEditPage
+      // answers nochange when the page's latest is the one it loaded, else
+      // that one as oldrevid and the latest as newrevid
+      if (page.revid === fetched) {
+        json(res, 200, { edit: { result: 'Success', pageid: 1, title: params.title, contentmodel: 'wikitext', nochange: true } });
+      } else {
+        json(res, 200, { edit: { result: 'Success', pageid: 1, title: params.title, contentmodel: 'wikitext', oldrevid: fetched, newrevid: page.revid, newtimestamp: page.timestamp } });
+      }
       return;
     }
     const revid = site.nextRevId++;
@@ -312,7 +438,7 @@ ${pages.join('')}</mediawiki>
     const answer = site.editAnswer ? site.editAnswer : {
       ...(page ? {} : { new: true }),
       result: 'Success', pageid: 1, title: params.title, contentmodel: 'wikitext',
-      oldrevid: page ? page.revid : 0, newrevid: revid, newtimestamp: timestamp
+      oldrevid: fetched, newrevid: revid, newtimestamp: timestamp
     };
     site.editAnswer = null;
     json(res, 200, { edit: answer });
@@ -441,6 +567,21 @@ ${pages.join('')}</mediawiki>
         json(res, 200, { batchcomplete: true, query: { tokens: { csrftoken: bearer(req) ? site.csrfToken : '+\\' } } });
         return;
       }
+      if (params.prop === 'revisions' && params.revids) {
+        const wanted = (params.rvprop || 'ids|timestamp').split('|');
+        const pages = [];
+        const badrevids = {};
+        for (const id of params.revids.split('|').map(Number)) {
+          const revision = revisionOf(id);
+          if (!revision) {
+            badrevids[id] = { revid: id, missing: true };
+            continue;
+          }
+          pages.push({ pageid: 1, ns: 0, title: revision.title, revisions: [{ revid: id, parentid: revision.parentid, timestamp: revision.timestamp, ...(wanted.includes('sha1') ? { sha1: sha1(revision.text) } : {}) }] });
+        }
+        json(res, 200, { batchcomplete: true, query: { ...(Object.keys(badrevids).length ? { badrevids } : {}), pages } });
+        return;
+      }
       if (params.prop === 'revisions' && params.titles) {
         const pages = params.titles.split('|').map(title => {
           if (/[[\]{}|#<>]/.test(title)) {
@@ -449,7 +590,7 @@ ${pages.join('')}</mediawiki>
           const page = site.pages[title];
           const wanted = (params.rvprop || 'ids|timestamp').split('|');
           return page
-            ? { pageid: 1, ns: 0, title, revisions: [{ revid: page.revid, parentid: 0, timestamp: page.timestamp, ...(wanted.includes('sha1') ? { sha1: sha1(page.text) } : {}) }] }
+            ? { pageid: 1, ns: 0, title, revisions: [{ revid: page.revid, parentid: page.parentid || 0, timestamp: page.timestamp, ...(wanted.includes('sha1') ? { sha1: sha1(page.text) } : {}) }] }
             : { ns: 0, title, missing: true };
         });
         json(res, 200, { batchcomplete: true, query: { pages } });

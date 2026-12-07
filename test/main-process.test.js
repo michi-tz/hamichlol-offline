@@ -1146,7 +1146,7 @@ describe('Electron main process', function() {
 
     it('should take requests on its channels from its own page alone', async function() {
       const strangers = [fake.windows[0].webContents, wikiContents(), new FakeWebContents({}), undefined];
-      for (const channel of ['hide-outbox', 'outbox-state', 'outbox-scan', 'outbox-describe', 'outbox-upload', 'outbox-discard', 'outbox-refresh', 'outbox-copy', 'outbox-open-site', 'outbox-login']) {
+      for (const channel of ['hide-outbox', 'outbox-state', 'outbox-scan', 'outbox-describe', 'outbox-upload', 'outbox-discard', 'outbox-refresh', 'outbox-refresh-diff', 'outbox-refresh-dismiss', 'outbox-copy', 'outbox-open-site', 'outbox-login']) {
         for (const sender of strangers) {
           const error = await Promise.resolve().then(() => fake.handlers[channel]({ sender }, 'בהתנגשות')).then(() => null, e => e);
           expect(error, channel).to.be.an('error');
@@ -1280,45 +1280,58 @@ describe('Electron main process', function() {
       expect(uploads).to.have.lengthOf(2);
     });
 
-    it('should import again only a page of the last upload whose merge it could not import, and say how it went', async function() {
-      const merged = { title: EXPERIMENTS, result: 'uploaded', merged: true, siteRev: 7002, nochange: false };
-      loggedInWith(async (items, { onProgress }) => {
-        const result = { ...merged, refreshed: false, refreshError: 'אין חיבור' };
-        onProgress(result);
-        return [result];
-      });
-      answerDialogs(0);
-      await invoke('outbox-upload', [{ title: EXPERIMENTS, localRev: 301 }]);
-      expect((await invoke('outbox-state')).results[EXPERIMENTS]).to.include({ refreshError: 'אין חיבור' });
-
+    it('should list the merged uploads kept from before, import one again as asked, and show or drop one done', async function() {
+      const syncState = require('../src/sync/state');
+      const dataPath = serverManager.getPaths().dataPath;
+      const record = (title, extra) => ({ title, pageId: 3, localRev: 301, siteRev: 7002, otherChange: true, warning: null, status: 'pending', error: 'אין חיבור', importedLocalRev: null, at: '2026-12-07T10:00:00Z', ...extra });
+      const kept = syncState.readOutbox(dataPath);
+      kept.refreshes = { [EXPERIMENTS]: record(EXPERIMENTS), 'ירושלים': record('ירושלים', { status: 'done', error: null, importedLocalRev: 900 }) };
+      syncState.writeOutbox(dataPath, kept);
       const outbox = require('../src/sync/outbox');
-      const refreshed = [];
-      let fail = true;
-      outbox.refreshFromSite = async title => {
-        refreshed.push(title);
-        expect((await invoke('outbox-state')).refreshing).to.be.true;
-        if (fail) {
-          throw new Error('עדיין אין חיבור');
-        }
+      // Kept from the app's last run: on the screen's state
+      let state = await invoke('outbox-state');
+      expect(state.status.refreshes.map(item => [item.title, item.status])).to.have.deep.members([[EXPERIMENTS, 'pending'], ['ירושלים', 'done']]);
+
+      // Tried again by itself as the screen opens, once logged in (once)
+      const retried = [];
+      outbox.retryRefreshes = async () => {
+        retried.push('retry');
+        return [];
       };
-      // Not a page of the last upload's merges
+      await invoke('hide-outbox');
+      findItem(fake.menu.current, 'outbox').click();
+      expect(retried).to.deep.equal([]);
+      await invoke('hide-outbox');
+      loggedInWith();
+      findItem(fake.menu.current, 'outbox').click();
+      expect(retried).to.deep.equal(['retry']);
+
+      const asked = [];
+      let outcome = { status: 'pending', error: 'עדיין אין חיבור' };
+      outbox.refreshPages = async titles => {
+        asked.push(titles);
+        return [{ title: titles[0], ...outcome }];
+      };
+      // Not a page waiting to be imported
       for (const value of [undefined, null, 7, ['x'], 'ירושלים', 'לא קיים', '__proto__', 'constructor']) {
         expect(await invoke('outbox-refresh', value), JSON.stringify(value)).to.include({ success: false });
       }
-      expect(refreshed).to.deep.equal([]);
-
-      expect(await invoke('outbox-refresh', EXPERIMENTS)).to.deep.equal({ success: false, error: 'עדיין אין חיבור' });
-      let state = await invoke('outbox-state');
-      expect(state.refreshing).to.be.false;
-      expect(state.results[EXPERIMENTS]).to.include({ refreshing: false, refreshed: false, refreshError: 'עדיין אין חיבור' });
-      fail = false;
+      expect(asked).to.deep.equal([]);
+      expect(await invoke('outbox-refresh', EXPERIMENTS)).to.deep.equal({ success: false, status: 'pending', error: 'עדיין אין חיבור' });
+      outcome = { status: 'done', error: null };
       expect(await invoke('outbox-refresh', EXPERIMENTS)).to.deep.equal({ success: true });
+      expect(asked).to.deep.equal([[EXPERIMENTS], [EXPERIMENTS]]);
+
+      // What the site has: only for a page imported again
+      outbox.describeRefresh = async title => ({ kind: 'diff', html: `<table>${title}</table>` });
+      expect(await invoke('outbox-refresh-diff', EXPERIMENTS)).to.include({ success: false });
+      expect(await invoke('outbox-refresh-diff', 'ירושלים')).to.deep.equal({ success: true, kind: 'diff', html: '<table>ירושלים</table>' });
+      // Taken off the list: not one still waiting
+      expect(await invoke('outbox-refresh-dismiss', EXPERIMENTS)).to.include({ success: false });
+      expect(await invoke('outbox-refresh-dismiss', '__proto__')).to.include({ success: false });
+      expect(await invoke('outbox-refresh-dismiss', 'ירושלים')).to.deep.equal({ success: true });
       state = await invoke('outbox-state');
-      expect(state.results[EXPERIMENTS]).to.include({ refreshed: true, refreshError: null });
-      expect(refreshed).to.deep.equal([EXPERIMENTS, EXPERIMENTS]);
-      // Done: nothing more to import
-      expect(await invoke('outbox-refresh', EXPERIMENTS)).to.include({ success: false });
-      expect(refreshed).to.have.lengthOf(2);
+      expect(state.status.refreshes.map(item => item.title)).to.deep.equal([EXPERIMENTS]);
     });
 
     it('should open the page on the site in the system browser', async function() {

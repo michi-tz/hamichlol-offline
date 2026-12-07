@@ -61,8 +61,8 @@
   }
 
   // The rows `html` as a table of the screen: { table, rows } (rows: how many
-  // rows with cells came through)
-  function diffTable(html) {
+  // rows with cells came through). `labels`: the headings of the two sides
+  function diffTable(html, labels = ['הגרסה שעליה נעשתה העריכה', 'הגרסה המקומית']) {
     // An inert document: nothing in it runs or loads
     const parsed = new DOMParser().parseFromString(`<table><tbody>${String(html)}</tbody></table>`, 'text/html');
     const table = document.createElement('table');
@@ -76,7 +76,7 @@
     table.append(columns);
     const head = document.createElement('thead');
     const row = document.createElement('tr');
-    for (const label of ['הגרסה שעליה נעשתה העריכה', 'הגרסה המקומית']) {
+    for (const label of labels) {
       const cell = document.createElement('th');
       cell.colSpan = 2;
       cell.textContent = label;

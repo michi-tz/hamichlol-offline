@@ -95,6 +95,8 @@
     .result-failed, .result-refused { color: var(--danger); }
     .result-notTried { color: var(--text-muted); }
     .result-uploaded.refresh-failed { color: var(--warning); }
+    #mergedList li { margin-bottom: 4px; }
+    #mergedList button { margin-inline-start: 6px; font-size: 12px; padding: 1px 8px; }
     .list-actions { padding: 8px 10px; border-top: 1px solid var(--border); display: flex; gap: 8px; align-items: center; }
     .detail-pane { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; min-height: 0; }
     .detail-head { padding: 10px 12px; border-bottom: 1px solid var(--border); }
@@ -137,6 +139,10 @@
         </div>
         <div class="list-status" id="listStatus"></div>
         <ul class="entries" id="entryList"></ul>
+        <div class="results" id="mergedBox" hidden>
+          <h3 id="mergedTitle">עריכות שעלו לאתר, והטקסט שם שונה מהטקסט שנשלח</h3>
+          <ul id="mergedList"></ul>
+        </div>
         <div class="results" id="results" hidden>
           <h3 id="resultsTitle">ההעלאה האחרונה</h3>
           <ul id="resultList"></ul>

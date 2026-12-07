@@ -27,6 +27,7 @@
 //                                 local API's requests of outbox.js
 //                                 (api.php: meta=siteinfo, the namespaces;
 //                                 prop=revisions with revids, a revision's text;
+//                                 with titles, a page's current revision;
 //                                 action=compare, a diff's table rows),
 //                                 answered from the wiki in $FAKE_PHP_WIKI
 //
@@ -164,6 +165,10 @@ function localApi(url) {
     if (from === undefined || to === undefined) {
       return { errors: [{ code: 'nosuchrevid', text: 'There is no revision with that ID.' }] };
     }
+    if (from === to) {
+      // MediaWiki gives no rows for two revisions of the same text
+      return { compare: { fromrevid: Number(params.get('fromrev')), torevid: Number(params.get('torev')), body: '' } };
+    }
     const escape = line => line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const [before, after] = [from.split('\n'), to.split('\n')];
     const rows = ['<tr><td colspan="2" class="diff-lineno">שורה 1:</td><td colspan="2" class="diff-lineno">שורה 1:</td></tr>'];
@@ -174,6 +179,19 @@ function localApi(url) {
       rows.push(`<tr><td colspan="2" class="diff-empty diff-side-deleted"></td><td class="diff-marker" data-marker="+"></td><td class="diff-addedline diff-side-added"><div><ins class="diffchange diffchange-inline">${escape(line)}</ins></div></td></tr>`);
     }
     return { compare: { fromrevid: Number(params.get('fromrev')), torevid: Number(params.get('torev')), body: rows.join('\n') + (wiki.compareExtra || '') } };
+  }
+  if (params.get('prop') === 'revisions' && params.get('titles')) {
+    // The current revision of a page, by its title: ids, time, SHA-1
+    // (hexadecimal, of the text)
+    const wanted = params.get('titles');
+    const page = wiki.pages.find(entry => `${names[entry.ns] ? `${names[entry.ns]}:` : ''}${entry.title.replace(/_/g, ' ')}` === wanted);
+    const revision = page && wiki.revisions.find(entry => entry.id === page.latest);
+    if (!revision) {
+      return { batchcomplete: true, query: { pages: [{ ns: 0, title: wanted, missing: true }] } };
+    }
+    const timestamp = revision.timestamp.replace(/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)$/, '$1-$2-$3T$4:$5:$6Z');
+    const sha1 = require('crypto').createHash('sha1').update(revision.text || '', 'utf8').digest('hex');
+    return { batchcomplete: true, query: { pages: [{ pageid: page.id, ns: page.ns, title: wanted, revisions: [{ revid: revision.id, parentid: revision.parent || 0, timestamp, sha1 }] }] } };
   }
   if (params.get('prop') === 'revisions' && params.get('revids')) {
     const id = Number(params.get('revids'));

@@ -518,6 +518,11 @@ describe('Application window (dev mode)', function() {
         await page.waitForTimeout(100);
       }
       expect(await menuItem('outbox')).to.include({ label: 'עריכות ממתינות להעלאה (3, אחת מהן בהתנגשות)', enabled: true });
+      await stubDialogs();
+    }
+
+    // Message boxes answered and recorded; the "browser" approves a login
+    async function stubDialogs() {
       await app.evaluate(({ shell, dialog }) => {
         global.messages = [];
         global.openedExternally = [];
@@ -723,43 +728,79 @@ describe('Application window (dev mode)', function() {
       }
     });
 
-    it('should say when the site merged an upload, and import the page again from the site, at once or when asked', async function() {
-      // Two lines: the local edit changes the first, someone on the site the second
+    it('should say when the site merged an upload, keep the page to import again across a restart, and show what the site has', async function() {
+      // Three lines: the local edit changes the first, someone on the site the
+      // last; a line between them, so diff3 merges the two
       const wiki = sampleWiki();
-      wiki.revisions.find(item => item.id === 300).text = 'ניסוי באתר\nשורה שנייה';
-      wiki.revisions.find(item => item.id === 301).text = 'ניסוי מקומי\nשורה שנייה';
+      wiki.revisions.find(item => item.id === 300).text = 'ניסוי באתר\nשורה שנייה\nשורה שלישית';
+      wiki.revisions.find(item => item.id === 301).text = 'ניסוי מקומי\nשורה שנייה\nשורה שלישית';
       fs.writeFileSync(wikiFile, JSON.stringify(wiki));
-      site.pages[EXPERIMENTS].text = 'ניסוי באתר\nשורה שנייה';
+      site.pages[EXPERIMENTS].text = 'ניסוי באתר\nשורה שנייה\nשורה שלישית';
       site.changeBeforeEdit = EXPERIMENTS;
-      // The first import of the page from the site fails
-      site.exportFails = 1;
+      const merged = 'ניסוי מקומי\nשורה שנייה\nשורה שלישית (someone else)';
+      // The import of the page from the site fails, at once and when asked
+      site.exportFails = 2;
       await launch(env(), [RESOLVE]);
       await startWithEdits();
-      const screen = await openScreen();
+      let screen = await openScreen();
       await screen.click('#loginBtn');
       await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
       await screen.check(`.entry[data-title="${EXPERIMENTS}"] input`);
       await screen.click('#uploadBtn');
-      await screen.waitForSelector('#resultList button.refresh-page');
+      await screen.waitForSelector('#mergedList button.refresh-page');
+      await screen.waitForFunction(() => /לא הצלחתי לעדכן את הדף המקומי/.test(document.getElementById('resultList').textContent));
       const said = await screen.textContent('#resultList');
       expect(said).to.include('העריכה עלתה ומוזגה באתר. לא הצלחתי לעדכן את הדף המקומי:');
       expect(said).to.include('אפשר לייבא אותו מחדש');
-      expect(site.pages[EXPERIMENTS].text).to.equal('ניסוי מקומי\nשורה שנייה (someone else)');
+      expect(await screen.textContent('#mergedList')).to.include(EXPERIMENTS).and.to.include('עדיין לא יובא מהאתר');
+      expect(site.pages[EXPERIMENTS].text).to.equal(merged);
       // Not in the list any more: uploaded
       await screen.waitForFunction(title => !document.querySelector(`.entry[data-title="${title}"]`), EXPERIMENTS);
       if (SCREENS) {
         await saveScreenshot('5-merged-not-refreshed');
       }
+      // Asked again: fails again, and says so
+      await screen.click('#mergedList button.refresh-page');
+      for (let i = 0; i < 100 && site.exportFails > 0; i++) {
+        await page.waitForTimeout(50);
+      }
+      await screen.waitForFunction(() => !/מייבא מהאתר/.test(document.getElementById('mergedList').textContent) && document.querySelector('#mergedList button.refresh-page'));
+      expect(await screen.textContent('#mergedList')).to.include('עדיין לא יובא מהאתר');
 
-      await screen.click('#resultList button.refresh-page');
-      await screen.waitForFunction(() => /הדף המקומי עודכן לגרסה שבאתר/.test(document.getElementById('resultList').textContent));
-      expect(await screen.$('#resultList button.refresh-page')).to.be.null;
+      // After a restart: still listed (the login is not kept here, so it is
+      // not tried by itself; the main process's tests cover that)
+      await close();
+      await launch(env(), [RESOLVE]);
+      await page.click('#startServersBtn');
+      for (let i = 0; i < 200 && !((await menuItem('outbox')) || {}).enabled; i++) {
+        await page.waitForTimeout(100);
+      }
+      await stubDialogs();
+      screen = await openScreen();
+      await screen.waitForSelector(`#mergedList li[data-title="${EXPERIMENTS}"]`);
+      expect(await screen.textContent('#mergedList')).to.include('עדיין לא יובא מהאתר');
+      expect(await screen.isDisabled('#mergedList button.refresh-page')).to.be.true;
+      await screen.click('#loginBtn');
+      await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
+      await screen.click('#mergedList button.refresh-page');
+      await screen.waitForSelector('#mergedList button.refresh-diff');
+      expect(await screen.textContent('#mergedList')).to.include('הדף המקומי עודכן לגרסה שבאתר');
       // The site's revision is the page's in the local wiki now
       const local = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
       const top = local.revisions.find(item => item.id === local.pages.find(item => item.id === 3).latest);
-      expect(top).to.include({ local: false, text: 'ניסוי מקומי\nשורה שנייה (someone else)' });
+      expect(top).to.include({ local: false, text: merged });
       expect(JSON.parse(fs.readFileSync(path.join(dataDir, 'sync-pages.json'), 'utf8'))[EXPERIMENTS].rev).to.equal(site.pages[EXPERIMENTS].revid);
       expect(await screen.$(`.entry[data-title="${EXPERIMENTS}"]`)).to.be.null;
+      // What the site has, against what was sent
+      await screen.click('#mergedList button.refresh-diff');
+      await screen.waitForSelector('table.diff');
+      expect(await screen.textContent('#detailBody')).to.include('כך נראה הדף באתר לעומת מה ששלחת');
+      expect(await screen.$$eval('table.diff th', cells => cells.map(cell => cell.textContent))).to.deep.equal(['מה ששלחת', 'מה שנשמר באתר']);
+      if (SCREENS) {
+        await saveScreenshot('6-merged-what-the-site-has');
+      }
+      await screen.click('#mergedList button.refresh-dismiss');
+      await screen.waitForSelector('#mergedBox', { state: 'hidden' });
     });
 
     it('should rebuild a diff from its allowlist alone, whatever it holds', async function() {

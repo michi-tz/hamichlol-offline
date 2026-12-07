@@ -40,10 +40,14 @@
 //
 // Uploading (upload) is only ever asked for by the user. While it is being
 // developed, the real site only takes it for UPLOAD_ALLOWED_TITLES. Each edit
-// is sent only after the site confirmed that the page is still at the base
-// (or, for a new page, that there is none), and with the base as baserevid.
-// An uploaded edit is remembered as an anchor: which local revision became
-// which revision of the site. It is then the base of later local edits.
+// is sent at once, with the base as baserevid (createonly for a new page), and
+// the site decides: it saves it, merges it with a change made there since, or
+// answers a conflict (the owner's decision, 7 December 2026). What it saved is
+// then checked by one query: an edit is remembered as an anchor (which local
+// revision became which revision of the site, the base of later local edits)
+// only when the site's revision has the local text and was made on the base.
+// Otherwise it is a merged upload, and the page is imported again from the
+// site (refreshing; the pending re-imports are kept in sync-outbox.json).
 //
 // Scans and uploads run one at a time.
 
@@ -91,7 +95,7 @@ const CONFLICTS = {
   baseUnknown: 'לא ידוע על איזו גרסה של הדף באתר נעשתה העריכה',
   siteRevisionImported: 'גרסה אחרת של הדף יובאה מהאתר אחרי העריכה',
   newerImported: 'גרסה חדשה יותר של הדף יובאה מהאתר אחרי העריכה, והיא מוצגת במקומה',
-  changedOnSite: 'הדף השתנה באתר מאז הגרסה שעליה נעשתה העריכה, והשינויים שם חופפים לשינויים של העריכה',
+  changedOnSite: 'האתר לא שמר את העריכה: בדף שבאתר יש, מאז הגרסה שעליה היא נעשתה, שינויים שחופפים לשינויים שלה',
   existsOnSite: 'כבר יש באתר דף בשם הזה',
   deletedOnSite: 'הדף נמחק מהאתר',
   // Kept by the first versions of the upload, which took a merge for a conflict
@@ -173,9 +177,12 @@ function reasonOf(entry) {
   return entry.pageState || entry.conflict;
 }
 
-// What the page and the menu show: { pending, conflicts, entries, busy, problem }
+// What the page and the menu show: { pending, conflicts, entries, busy,
+// problem, refreshes (the uploads the site merged, and their re-import: see
+// refreshPages), refreshing (a re-import runs), refreshNote (what it waits
+// for) }
 function getStatus() {
-  const { entries } = syncState.readOutbox(dataPath());
+  const { entries, refreshes } = syncState.readOutbox(dataPath());
   const list = Object.values(entries)
     .sort((a, b) => String(a.firstSeen).localeCompare(String(b.firstSeen)) || a.title.localeCompare(b.title))
     .map(entry => ({
@@ -190,7 +197,10 @@ function getStatus() {
     conflicts: list.filter(entry => !uploadable(entry)).length,
     entries: list,
     busy,
-    problem: scanProblem
+    problem: scanProblem,
+    refreshes: Object.values(refreshes).sort((a, b) => String(a.at).localeCompare(String(b.at))),
+    refreshing: refreshRunning > 0,
+    refreshNote
   };
 }
 
@@ -501,6 +511,9 @@ async function runScan() {
           // Made on an edit the site took into a merge, before the page was
           // imported again: the changes of that edit are on the site already
           afterMerge: mergedUp(top.page_id).some(rev => reaches(top, chain, rev)),
+          // An earlier revision of this edit was sent, and no answer came:
+          // the site may have it already (set by upload)
+          sentUnconfirmed: false,
           lastError: null,
           firstSeen: now
         };
@@ -608,16 +621,20 @@ function conflictResult(title, reason) {
   return { title, result: 'conflict', reason, message: CONFLICTS[reason] };
 }
 
-// The site's current revision of `title`: { revid, timestamp, sha1 } (sha1:
-// hexadecimal, of its text), or null when there is no such page
-async function siteRevision(title) {
-  const answer = await account.apiGet({ action: 'query', prop: 'revisions', titles: title, rvprop: 'ids|timestamp|sha1' });
+// A revision of the site: { revid, parentid, timestamp, sha1 } (sha1:
+// hexadecimal, of its text), or null when there is none. `which`: { revid }
+// or { title } (the page's current revision).
+async function siteRevision(which) {
+  const answer = await account.apiGet({
+    action: 'query', prop: 'revisions', rvprop: 'ids|timestamp|sha1',
+    ...(which.revid ? { revids: String(which.revid) } : { titles: which.title })
+  });
   const page = answer.query && answer.query.pages && answer.query.pages[0];
   if (!page || page.missing || page.invalid || !page.revisions || page.revisions.length === 0) {
     return null;
   }
   const [revision] = page.revisions;
-  return { revid: revision.revid, timestamp: revision.timestamp, sha1: revision.sha1 || null };
+  return { revid: revision.revid, parentid: revision.parentid || 0, timestamp: revision.timestamp, sha1: revision.sha1 || null };
 }
 
 async function csrfToken() {
@@ -627,9 +644,19 @@ async function csrfToken() {
 
 // An error that every following edit would get too (the batch stops)
 function stopsBatch(error) {
+  if (error && error.cause && error.savedUnverified) {
+    return stopsBatch(error.cause);
+  }
   return error instanceof remote.SiteUnreachableError || error instanceof remote.AuthError ||
     (error instanceof remote.ApiError && (STOP_ERRORS.includes(error.code) || /^internal_api_error/.test(error.code || '') ||
       (error.status !== null && error.status >= 500)));
+}
+
+// An error of the edit request after which the site may have saved the edit
+// all the same: no answer, or a server error
+function maybeSaved(error) {
+  return error instanceof remote.SiteUnreachableError ||
+    (error instanceof remote.ApiError && (/^internal_api_error/.test(error.code || '') || (error.status !== null && error.status >= 500)));
 }
 
 // What went wrong, as the user is told it
@@ -640,21 +667,33 @@ function describeError(error) {
   return error.message;
 }
 
+const sha1Hex = text => crypto.createHash('sha1').update(text, 'utf8').digest('hex');
+
 // Upload the edit `entry` (uploadable). `session.token` holds the edit token
 // of the batch. Resolves with the result of the title; throws what keeps it
-// pending (see upload()).
+// pending (see upload()). An error after which the site may have saved it
+// carries maybeSaved.
 //
 // Sent at once, on its base (baserevid), and the site decides (the owner's
-// decision, 7 December 2026): MediaWiki (EditPage, 1.46) saves it as it is
-// when the page is still at the base; merges it into the page (merge3, diff3)
-// when the page changed since and the changes do not overlap; and answers
-// editconflict when they do. nocreate on a page deleted on the site is
-// missingtitle (ApiEditPage), and createonly on a page the site has,
-// articleexists. Not basetimestamp: with it, MediaWiki takes a change by the
-// same account since for no conflict (userWasLastToEdit), and the edit would
-// overwrite it. Nor starttimestamp: with nothing asked of the site before the
-// edit, ApiEditPage's own (the time the request came) covers a deletion during
-// the request, and nocreate any before it.
+// decision, 7 December 2026). In MediaWiki 1.46.2 (read in its source, not
+// tried on the site): EditPage saves it as it is when the page is still at the
+// base; merges it into the page (TextContentHandler::merge3, an external
+// diff3, $wgDiff3) when the page changed since and the changes neither overlap
+// nor touch; and answers editconflict when they do, or when the site has no
+// diff3. nocreate on a page deleted on the site is missingtitle (ApiEditPage),
+// createonly on a page the site has, articleexists. Not basetimestamp: with
+// it, MediaWiki takes a change by the same account since for no conflict
+// (userWasLastToEdit), and the edit would overwrite it. Nor starttimestamp:
+// ApiEditPage's own (the time the request came) covers most deletions during
+// the request (AccidentalRecreationConstraint), and the check below the rest.
+//
+// The answer alone is not trusted for an anchor. Its oldrevid is the page's
+// revision as ApiEditPage loaded it before the save (getRevIdFetched, maybe
+// from a replica), while the save reloads the page from the primary database:
+// an edit saved by someone else between the two is merged into, and the
+// answer still names the base. So the site's revision is asked for (one
+// query), and the edit is anchored to it only when it was made on the base
+// (parentid) and has the local text (sha1); see settle().
 async function uploadEntry(entry, session) {
   const { title } = entry;
   const { text } = await localWiki.revisionText(entry.localRev);
@@ -687,6 +726,9 @@ async function uploadEntry(entry, session) {
       if (error instanceof remote.ApiError && error.code === 'invalidtitle') {
         throw new Error(`האתר לא קיבל את שם הדף ${title}: ${error.message}`);
       }
+      if (maybeSaved(error)) {
+        error.maybeSaved = true;
+      }
       throw error;
     }
   }
@@ -695,30 +737,64 @@ async function uploadEntry(entry, session) {
     // Stopped by an extension of the site (a captcha, an edit filter)
     throw new Error(`האתר לא שמר את העריכה (${edit.result || 'אין תשובה'}). כדאי לבדוק את הדף באתר`);
   }
-  const base = entry.base ? entry.base.rev : 0;
-  if (edit.nochange) {
-    // No new revision: the text the site would save (the edit, or its merge)
-    // is the page's current text (ApiEditPage: page_latest did not move;
-    // TextContentHandler::merge3 gives the current text when it equals the
-    // edit's). Which revision that is the answer does not say: the site is
-    // asked, and the upload kept only when that revision's text is this one
-    const current = await siteRevision(title);
-    if (current && current.sha1 === crypto.createHash('sha1').update(text, 'utf8').digest('hex')) {
-      return uploaded(entry, { siteRev: current.revid, siteTimestamp: current.timestamp, record: current.revid !== base, nochange: true });
+  if (!edit.nochange && (!Number.isInteger(edit.newrevid) || typeof edit.newtimestamp !== 'string' || !edit.newtimestamp)) {
+    const error = new Error('האתר ענה שהעריכה נשמרה, אבל לא מסר את הגרסה החדשה. יש לבדוק את הדף באתר לפני שמנסים שוב');
+    error.maybeSaved = true;
+    throw error;
+  }
+  // nochange: no new revision. The text the site would have saved (the edit,
+  // or its merge) is the page's current text (TextContentHandler::merge3
+  // gives the current text when it equals the edit's): which revision that is
+  // the answer does not say, and the page's current one is asked for. Else
+  // the revision the answer names.
+  let revision;
+  try {
+    revision = await siteRevision(edit.nochange ? { title } : { revid: edit.newrevid });
+  } catch (error) {
+    if (edit.nochange) {
+      error.maybeSaved = true;
+      throw error;
     }
-    // Changed again since: the site had the text, in a revision not known here
-    return mergedUpload(entry, { siteRev: current ? current.revid : null, nochange: true });
+    // Saved, but not known what: kept pending, and sent again. On its old
+    // base, with its text already on the site, that is a null edit (or one
+    // that merges into what is there), and then it is checked.
+    const unverified = new Error(`העריכה נשמרה באתר (גרסה ${edit.newrevid}), אבל לא הצלחתי לבדוק מה נשמר: ${describeError(error)}. ניסיון נוסף יבדוק אותה, בלי ליצור גרסה נוספת`);
+    unverified.cause = error;
+    unverified.savedUnverified = true;
+    unverified.maybeSaved = true;
+    throw unverified;
   }
-  if (!Number.isInteger(edit.newrevid) || typeof edit.newtimestamp !== 'string' || !edit.newtimestamp) {
-    throw new Error('האתר ענה שהעריכה נשמרה, אבל לא מסר את הגרסה החדשה. יש לבדוק את הדף באתר לפני שמנסים שוב');
+  return settle(entry, text, revision, edit);
+}
+
+// What the upload of `entry` (local text `text`) became on the site:
+// `revision` (see siteRevision; null when the page is gone) for the answer
+// `edit`. An anchor only when the revision has the local text, was made on
+// the base (a new page: on nothing) and, for a saved one, the answer agrees
+// on whether a page was created; otherwise a merged upload.
+function settle(entry, text, revision, edit) {
+  const base = entry.base ? entry.base.rev : 0;
+  const createdAsAsked = edit.nochange || Boolean(edit.new) === !entry.base;
+  // A null edit: the site's page had the local text already; its current
+  // revision (whichever it is now) is the edit's if it still has that text.
+  // A saved edit: its revision must be made on the base, and be the text
+  const madeOnBase = edit.nochange || revision && revision.parentid === base;
+  if (revision && madeOnBase && revision.sha1 === sha1Hex(text) && createdAsAsked) {
+    return uploaded(entry, { siteRev: revision.revid, siteTimestamp: revision.timestamp, record: revision.revid !== base, nochange: Boolean(edit.nochange) });
   }
-  // oldrevid: the page's revision the site saved on. Not the base: the page
-  // changed meanwhile, and the site merged the edit into the change. Uploaded,
-  // but the site's text is not the local one.
-  if (Number(edit.oldrevid || 0) !== base) {
-    return mergedUpload(entry, { siteRev: edit.newrevid });
-  }
-  return uploaded(entry, { siteRev: edit.newrevid, siteTimestamp: edit.newtimestamp, record: true, nochange: false });
+  // Another revision between the base and the one saved: someone else's
+  // change, unless an earlier send of this edit (whose answer did not come)
+  // or an earlier merged upload made it
+  const between = revision && !edit.nochange ? revision.parentid !== base : false;
+  const otherChange = between && !entry.sentUnconfirmed && !entry.afterMerge;
+  return mergedUpload(entry, {
+    siteRev: revision ? revision.revid : null,
+    nochange: Boolean(edit.nochange),
+    otherChange,
+    warning: createdAsAsked ? null : (edit.new
+      ? 'האתר יצר את הדף מחדש (כנראה נמחק בזמן ההעלאה). כדאי לבדוק את הדף באתר'
+      : 'האתר לא יצר דף חדש, כמו שהתבקש. כדאי לבדוק את הדף באתר')
+  });
 }
 
 // The edit is the site's revision `siteRev` now, text and all: remembered as
@@ -740,18 +816,31 @@ function uploaded(entry, { siteRev, siteTimestamp, record, nochange }) {
   return { title, result: 'uploaded', siteRev, nochange };
 }
 
-// The site took the edit into a merge with a change made there: uploaded, but
-// the site's page is neither the local text nor any revision of the local
-// wiki. No anchor; the revision is kept out of the list (merged) until the page
-// is imported again from the site (refreshFromSite, after the batch).
-function mergedUpload(entry, { siteRev, nochange = false }) {
+// The site took the edit, but its page is not the local text (a merge), or
+// not as asked: no anchor. The local revision is kept out of the list
+// (merged) until the page's current revision here is not a local one, and
+// the page is to be imported again from the site (refreshes: pending; gone,
+// when the site has no such page any more).
+function mergedUpload(entry, { siteRev, nochange = false, otherChange = false, warning = null }) {
   const { title } = entry;
   const outbox = syncState.readOutbox(dataPath());
   delete outbox.entries[title];
   const key = String(entry.pageId);
   outbox.merged[key] = [...new Set([...(outbox.merged[key] || []), entry.localRev])];
+  outbox.refreshes[title] = {
+    title,
+    pageId: entry.pageId,
+    localRev: entry.localRev,
+    siteRev,
+    otherChange,
+    warning,
+    status: siteRev === null ? 'deleted' : 'pending',
+    error: null,
+    importedLocalRev: null,
+    at: new Date().toISOString()
+  };
   syncState.writeOutbox(dataPath(), outbox);
-  return { title, result: 'uploaded', merged: true, siteRev, nochange };
+  return { title, result: 'uploaded', merged: true, siteRev, nochange, otherChange, ...(warning ? { warning } : {}) };
 }
 
 // Upload the pending edits of `items`, as the user asked: titles, or
@@ -760,9 +849,12 @@ function mergedUpload(entry, { siteRev, nochange = false }) {
 // (Hebrew) when nothing can be uploaded now; otherwise resolves with a result
 // for each title: { title, result, message } where result is
 //   'uploaded'  sent (siteRev: the site's revision now; nochange: the site
-//               already had the text; merged: the site merged it with a
-//               change made there since, and the page is then imported again
-//               from the site: refreshed, or refreshError, why it was not)
+//               already had the text). merged: what the site has is not the
+//               local text (otherChange: a revision of someone else's came
+//               between, as far as can be told; warning: the site did not do
+//               as asked), and the page is then imported again from the site:
+//               refreshed, or refreshError, why it was not (refreshStatus:
+//               see refreshPages)
 //   'conflict'  not sent: the edit must be resolved first (reason); or the
 //               site found that its changes overlap a change made there since
 //   'refused'   not sent: not allowed (the experiments page only, for now)
@@ -778,47 +870,187 @@ function mergedUpload(entry, { siteRev, nochange = false }) {
 // refreshing: true while their pages are imported again, and once that ended.
 // The pages the site merged edits into are imported again after the batch,
 // all at once (an import stops the background work, and scans), not between
-// edits. That import never fails the upload: its failure is told with the
-// results.
+// edits, and outside the queue of scans and uploads (an import scans). That
+// import never fails the upload: its failure is told with the results, and
+// kept (refreshes) for another try.
 async function upload(items, { onProgress = () => {} } = {}) {
   const results = await uploadBatch(items, onProgress);
-  const merged = results.filter(result => result.result === 'uploaded' && result.merged);
+  const merged = results.filter(result => result.result === 'uploaded' && result.merged && result.siteRev !== null);
+  for (const result of results.filter(candidate => candidate.merged && candidate.siteRev === null)) {
+    Object.assign(result, { refreshed: false, refreshStatus: 'deleted', refreshError: REFRESH_STATUS.deleted });
+  }
   if (merged.length === 0) {
     return results;
   }
   for (const result of merged) {
     tell(onProgress, { ...result, refreshing: true });
   }
-  let refreshError = null;
+  let outcomes;
   try {
-    await refreshFromSite(merged.map(result => result.title));
+    outcomes = await refreshPages(merged.map(result => result.title), {
+      onProgress: note => {
+        for (const result of merged) {
+          tell(onProgress, { ...result, refreshing: true, refreshNote: note });
+        }
+      }
+    });
   } catch (error) {
-    refreshError = error.message;
+    outcomes = merged.map(result => ({ title: result.title, status: 'pending', error: error.message }));
   }
   for (const result of merged) {
-    Object.assign(result, refreshError ? { refreshed: false, refreshError } : { refreshed: true });
+    const outcome = outcomes.find(candidate => candidate.title === result.title) || { status: 'pending', error: 'הדף לא יובא' };
+    Object.assign(result, outcome.status === 'done'
+      ? { refreshed: true, refreshStatus: 'done' }
+      : { refreshed: false, refreshStatus: outcome.status, refreshError: outcome.error || REFRESH_STATUS[outcome.status] });
     tell(onProgress, result);
   }
   return results;
 }
 
-// Import the current revision of the pages `titles` (one, or several) from the
-// site again: after an upload the site merged, so that the local page is the
-// site's text, and the next local edit is made on it. See
-// packages.refreshFromSite.
-// packages.js gives it (setRefresher): it requires this module, not the
-// other way round.
+// ---------------------------------------------------------------------------
+// Importing pages again after a merged upload (refreshes)
+// ---------------------------------------------------------------------------
+
+// What a re-import that did not leave the site's revision current says
+const REFRESH_STATUS = {
+  deleted: 'הדף נמחק מהאתר, ולכן אין גרסה לייבא',
+  underLocal: 'הגרסה מהאתר יובאה, אבל העריכה המקומית מאוחרת ממנה לפי השעון, והיא שמוצגת בוויקי המקומי'
+};
+
+// packages.js gives the import (setRefresher): it requires this module, not
+// the other way round.
 let refresher = null;
 
 function setRefresher(refresh) {
   refresher = refresh;
 }
 
-async function refreshFromSite(titles) {
+let refreshQueue = Promise.resolve();
+let refreshRunning = 0;
+let refreshNote = null;
+
+// 36-based SHA-1 of exports and of the record, as hexadecimal
+function base36ToHex(value) {
+  let number = 0n;
+  for (const digit of String(value).toLowerCase()) {
+    number = number * 36n + BigInt(parseInt(digit, 36));
+  }
+  return number.toString(16).padStart(40, '0');
+}
+
+// Import again from the site the pages of `titles` whose merged upload waits
+// for it (refreshes, status 'pending'; others are skipped), one run at a time.
+// Resolves with { title, status, error } for each: status
+//   'done'        the site's revision is the page's current one here; the
+//                 screen can show it against what was sent (importedLocalRev)
+//   'underLocal'  imported, but the local revision is newer by its time, and
+//                 stays current (a clock ahead): the page shows the local text
+//   'deleted'     the site has no such page now; nothing to import
+//   'pending'     not imported (error: why); to be tried again
+// Rejects (Hebrew) only when no import is possible now (dev mode, ...).
+function refreshPages(titles, { onProgress = () => {} } = {}) {
+  const run = refreshQueue.then(async () => {
+    refreshRunning += 1;
+    events.emit('change');
+    try {
+      return await runRefresh(titles, note => {
+        refreshNote = note;
+        events.emit('change');
+        onProgress(note);
+      });
+    } finally {
+      refreshRunning -= 1;
+      refreshNote = null;
+      events.emit('change');
+    }
+  });
+  refreshQueue = run.catch(() => {});
+  return run;
+}
+
+async function runRefresh(titles, onProgress) {
+  const wanted = (Array.isArray(titles) ? titles : [titles]).filter(title => typeof title === 'string');
+  const records = syncState.readOutbox(dataPath()).refreshes;
+  const items = wanted.filter(title => records[title] && records[title].status === 'pending')
+    .map(title => ({ title, minRev: records[title].siteRev }));
+  if (items.length === 0) {
+    return [];
+  }
   if (!refresher) {
     throw new Error('ייבוא מהאתר אינו זמין');
   }
-  return refresher(Array.isArray(titles) ? titles : [titles]);
+  const imported = await refresher(items, { onProgress });
+  const outcomes = [];
+  for (const result of imported) {
+    let outcome;
+    if (result.refreshed) {
+      outcome = await importedOutcome(result);
+    } else if (result.missing) {
+      outcome = { status: 'deleted', error: REFRESH_STATUS.deleted };
+    } else {
+      outcome = { status: 'pending', error: result.error };
+    }
+    outcomes.push({ title: result.title, ...outcome });
+  }
+  const outbox = syncState.readOutbox(dataPath());
+  for (const outcome of outcomes) {
+    const record = outbox.refreshes[outcome.title];
+    if (record && record.status === 'pending') {
+      Object.assign(record, { status: outcome.status, error: outcome.error || null, importedLocalRev: outcome.importedLocalRev || null });
+    }
+  }
+  syncState.writeOutbox(dataPath(), outbox);
+  return outcomes.map(({ title, status, error }) => ({ title, status, error: error || null }));
+}
+
+// Whether the revision `result.revision` the import brought is the page's
+// current one here (by its time, and its SHA-1 where the export gave it)
+async function importedOutcome(result) {
+  const { revision } = result;
+  let top = null;
+  try {
+    const { query } = await localWiki.api({ action: 'query', prop: 'revisions', titles: result.title, rvprop: 'ids|timestamp|sha1' });
+    const page = query && query.pages && query.pages[0];
+    top = page && page.revisions && page.revisions[0];
+  } catch (error) {
+    return { status: 'pending', error: `הדף יובא, אבל לא הצלחתי לבדוק אותו בוויקי המקומי: ${error.message}` };
+  }
+  const same = top && top.timestamp === revision.timestamp &&
+    (!revision.sha1 || !top.sha1 || base36ToHex(revision.sha1) === top.sha1);
+  return same ? { status: 'done', importedLocalRev: top.revid } : { status: 'underLocal', error: REFRESH_STATUS.underLocal };
+}
+
+// Try again the re-imports that wait (as the screen opens, and once after the
+// servers start): never in a loop
+function retryRefreshes() {
+  const records = Object.values(syncState.readOutbox(dataPath()).refreshes);
+  const pending = records.filter(record => record.status === 'pending').map(record => record.title);
+  return pending.length > 0 ? refreshPages(pending) : Promise.resolve([]);
+}
+
+// What the screen shows of a merged upload whose page was imported again:
+// the site's revision (now a revision here) against the local one sent.
+// { kind: 'diff', html } (no rows: the same text). Rejects (Hebrew) otherwise.
+async function describeRefresh(title) {
+  const record = typeof title === 'string' ? syncState.readOutbox(dataPath()).refreshes[title] : null;
+  if (!record || record.status !== 'done' || !record.importedLocalRev) {
+    throw new Error('אין לדף הזה גרסה מהאתר להשוות אליה');
+  }
+  return { kind: 'diff', html: await localWiki.compare(record.localRev, record.importedLocalRev) };
+}
+
+// Take a merged upload off the screen's list, as the user asked (not while
+// its page waits to be imported again)
+function dismissRefresh(title) {
+  const outbox = syncState.readOutbox(dataPath());
+  const record = typeof title === 'string' ? outbox.refreshes[title] : null;
+  if (!record || record.status === 'pending') {
+    throw new Error('אי אפשר להסיר את הדף הזה מהרשימה');
+  }
+  delete outbox.refreshes[title];
+  syncState.writeOutbox(dataPath(), outbox);
+  events.emit('change');
+  return true;
 }
 
 function uploadBatch(items, onProgress) {
@@ -882,6 +1114,9 @@ function uploadBatch(items, onProgress) {
         const message = describeError(error);
         updateEntry(title, current => {
           current.lastError = { at: new Date().toISOString(), message };
+          if (error.maybeSaved) {
+            current.sentUnconfirmed = true;
+          }
         });
         report({ title, result: 'failed', message });
         if (stopsBatch(error)) {
@@ -953,6 +1188,6 @@ async function localText(title) {
 }
 
 module.exports = {
-  events, configure, scan, upload, refreshFromSite, setRefresher, discard, describeEdit, localText, getStatus, uploadAllowed, restricted, UPLOAD_ALLOWED_TITLES, EDIT_TAG, CONFLICTS,
+  events, configure, scan, upload, refreshPages, retryRefreshes, describeRefresh, dismissRefresh, setRefresher, REFRESH_STATUS, discard, describeEdit, localText, getStatus, uploadAllowed, restricted, UPLOAD_ALLOWED_TITLES, EDIT_TAG, CONFLICTS,
   _internal: { scanStatement, chainStatement, findBase, reaches, uploadAllowed, SCAN_MARKER, CHAIN_MARKER, LOCAL_ADDRESSES, SYSTEM_USERS }
 };

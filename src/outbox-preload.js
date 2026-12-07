@@ -12,8 +12,12 @@ contextBridge.exposeInMainWorld('outboxApi', {
   // [{ title, localRev }]: the revisions the screen showed
   upload: chosen => ipcRenderer.invoke('outbox-upload', chosen),
   discard: title => ipcRenderer.invoke('outbox-discard', title),
-  // Import again from the site a page whose merged upload it could not be
+  // The uploads the site merged (status.refreshes): import the page again
+  // from the site, show the site's text against what was sent, take it off
+  // the list
   refresh: title => ipcRenderer.invoke('outbox-refresh', title),
+  refreshDiff: title => ipcRenderer.invoke('outbox-refresh-diff', title),
+  refreshDismiss: title => ipcRenderer.invoke('outbox-refresh-dismiss', title),
   copy: title => ipcRenderer.invoke('outbox-copy', title),
   openSite: title => ipcRenderer.invoke('outbox-open-site', title),
   login: () => ipcRenderer.invoke('outbox-login'),

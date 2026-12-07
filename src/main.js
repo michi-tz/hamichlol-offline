@@ -38,7 +38,7 @@ const panel = { open: false, tab: 'alert' };
 // The screen of the local edits waiting to be uploaded: whether it is open,
 // whether an upload it started runs, and how the last one went
 // ({ "<title>": result }, see outbox.upload; error: why it did not start)
-const outboxScreen = { open: false, uploading: false, refreshing: false, results: null, error: null };
+const outboxScreen = { open: false, uploading: false, results: null, error: null };
 // Whether the servers were running at the last update, to notice a crash
 let serversWereRunning = false;
 
@@ -85,6 +85,8 @@ if (app.commandLine) {
 // Dev mode keeps its stand-in files in a folder of its own: in the real data
 // folder they would look like downloaded servers, and starting those fails.
 setDataPath(process.env.HAMICHLOL_DATA_DIR || path.join(app.getPath('userData'), isDevMode() ? 'data-dev' : 'data'));
+// Files of a re-import from the site that an app stopped half-way left
+syncPackages.removeLeftoverFiles(getPaths().dataPath);
 
 // Download through Chromium's network stack rather than Node's: it uses the
 // proxy and the certificates configured on the computer, which matters behind
@@ -427,6 +429,7 @@ async function startServers() {
   const result = await serverManager.startServers();
   serverManager.updatePhp().catch(error => console.error('PHP update check failed:', error.message));
   outbox.scan().catch(error => console.error('Looking for local edits failed:', error.message));
+  retryRefreshes();
   return result;
 }
 
@@ -602,7 +605,7 @@ function outboxScreenState() {
     username: user.loggedIn ? user.username : null,
     allowedTitles: outbox.UPLOAD_ALLOWED_TITLES,
     uploading: outboxScreen.uploading,
-    refreshing: outboxScreen.refreshing,
+    refreshing: status.refreshing,
     results: outboxScreen.results,
     error: outboxScreen.error
   };
@@ -628,6 +631,25 @@ function openOutbox() {
   syncState();
   sendOutbox();
   outbox.scan().catch(error => console.error('Looking for local edits failed:', error.message));
+  retryRefreshes();
+}
+
+// The pages of merged uploads whose import from the site did not happen:
+// tried again when the screen opens and once after the servers start, while
+// logged in (never in a loop)
+function retryRefreshes() {
+  if (!account.getStatus().loggedIn || outboxScreen.uploading) {
+    return;
+  }
+  let pending = [];
+  try {
+    pending = outbox.getStatus().refreshes.filter(record => record.status === 'pending');
+  } catch (error) {
+    return;
+  }
+  if (pending.length > 0 && !outbox.getStatus().refreshing) {
+    outbox.retryRefreshes().catch(error => console.error('Importing pages of merged uploads again failed:', error.message));
+  }
 }
 
 function closeOutbox({ refocus = true } = {}) {
@@ -678,8 +700,11 @@ async function uploadFromScreen(chosen) {
       items.push({ title, localRev });
     }
   }
-  if (outboxScreen.uploading || outboxScreen.refreshing) {
+  if (outboxScreen.uploading) {
     return { success: false, error: 'העלאה אחרת עדיין מתבצעת' };
+  }
+  if (outbox.getStatus().refreshing) {
+    return { success: false, error: 'דפים מיובאים עכשיו מהאתר. אפשר להעלות כשהייבוא יסתיים' };
   }
   const { username, loggedIn } = account.getStatus();
   if (!loggedIn) {
@@ -728,35 +753,40 @@ async function confirmAndUpload(items, username) {
   }
 }
 
-// Import a page again from the site, as the user asks after an upload the
-// site merged whose page could not be imported then (a result of the screen's
-// last upload with refreshError). Its result is updated as it goes.
+// A merged upload of the screen's list (outbox.getStatus().refreshes): the
+// record of `value`, anything else is refused
+function refreshRecord(value) {
+  if (typeof value !== 'string' || value.length > 1000) {
+    return null;
+  }
+  return outbox.getStatus().refreshes.find(record => record.title === value) || null;
+}
+
+// Import again from the site the page of a merged upload whose import did not
+// happen, as the user asks; the last upload's result of the title (if any)
+// follows
 async function refreshFromScreen(value) {
-  const result = typeof value === 'string' && outboxScreen.results && Object.prototype.hasOwnProperty.call(outboxScreen.results, value)
-    ? outboxScreen.results[value] : null;
-  if (!result || !result.merged || !result.refreshError) {
+  const record = refreshRecord(value);
+  if (!record || record.status !== 'pending') {
     return { success: false, error: 'אין צורך לייבא את הדף הזה מחדש' };
   }
-  if (outboxScreen.uploading || outboxScreen.refreshing) {
-    return { success: false, error: 'העלאה אחרת עדיין מתבצעת' };
+  if (outboxScreen.uploading || outbox.getStatus().refreshing) {
+    return { success: false, error: 'העלאה או ייבוא אחרים עדיין מתבצעים' };
   }
-  const { title } = result;
-  const update = fields => {
-    outboxScreen.results = { ...outboxScreen.results, [title]: { ...outboxScreen.results[title], ...fields } };
-    sendOutbox();
-  };
-  outboxScreen.refreshing = true;
-  update({ refreshing: true });
+  const { title } = record;
   try {
-    await outbox.refreshFromSite(title);
-    update({ refreshing: false, refreshed: true, refreshError: null });
-    return { success: true };
-  } catch (error) {
-    update({ refreshing: false, refreshed: false, refreshError: error.message });
-    return { success: false, error: error.message };
-  } finally {
-    outboxScreen.refreshing = false;
+    const [outcome] = await outbox.refreshPages([title]);
+    const done = outcome && outcome.status === 'done';
+    if (outboxScreen.results && outboxScreen.results[title]) {
+      outboxScreen.results = {
+        ...outboxScreen.results,
+        [title]: { ...outboxScreen.results[title], refreshed: done, refreshStatus: outcome ? outcome.status : 'pending', refreshError: done ? null : (outcome && outcome.error) }
+      };
+    }
     sendOutbox();
+    return done ? { success: true } : { success: false, status: outcome ? outcome.status : 'pending', error: (outcome && outcome.error) || 'הדף לא יובא' };
+  } catch (error) {
+    return { success: false, error: error.message };
   }
 }
 
@@ -1032,6 +1062,25 @@ handleFrom(outboxPage, 'outbox-describe', async (event, value) => {
 handleFrom(outboxPage, 'outbox-upload', (event, chosen) => uploadFromScreen(chosen));
 handleFrom(outboxPage, 'outbox-discard', (event, title) => discardFromScreen(title));
 handleFrom(outboxPage, 'outbox-refresh', (event, title) => refreshFromScreen(title));
+handleFrom(outboxPage, 'outbox-refresh-diff', async (event, value) => {
+  const record = refreshRecord(value);
+  if (!record || record.status !== 'done') {
+    return { success: false, error: 'אין לדף הזה גרסה מהאתר להשוות אליה' };
+  }
+  try {
+    return { success: true, ...(await outbox.describeRefresh(record.title)) };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+handleFrom(outboxPage, 'outbox-refresh-dismiss', (event, value) => {
+  const record = refreshRecord(value);
+  if (!record || record.status === 'pending') {
+    return { success: false, error: 'אי אפשר להסיר את הדף הזה מהרשימה' };
+  }
+  outbox.dismissRefresh(record.title);
+  return { success: true };
+});
 // The local text, for the user to merge by hand on the site
 handleFrom(outboxPage, 'outbox-copy', async (event, value) => {
   const title = entryTitle(value);
