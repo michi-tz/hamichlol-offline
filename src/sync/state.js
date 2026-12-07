@@ -24,8 +24,12 @@
 //                        localTimestamp, summary, base: { rev, timestamp } | null,
 //                        baseUnknown, status: 'pending' | 'conflict', conflict,
 //                        pageState: null | 'pageGone' | 'pageReplaced',
+//                        baseLocalRev (the local revision the base is: what
+//                          the edit is shown against), includesDiscarded,
 //                        lastError, firstSeen } },
-//                      anchors: { "<title>": { localRev, siteRev, siteTimestamp } } }
+//                      anchors: { "<title>": { localRev, siteRev, siteTimestamp } },
+//                      dismissed: { "<title>": { localRev, pageId } } (edits
+//                        the user gave up on, while still the page's current) }
 //
 // All are written aside and renamed, so a crash never leaves half a file.
 
@@ -135,7 +139,7 @@ function setPageRevision(dataPath, title, rev, timestamp) {
 }
 
 function emptyOutbox() {
-  return { entries: {}, anchors: {} };
+  return { entries: {}, anchors: {}, dismissed: {} };
 }
 
 function readOutbox(dataPath) {

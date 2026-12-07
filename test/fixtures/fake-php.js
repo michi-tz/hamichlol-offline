@@ -26,7 +26,8 @@
 //                                 describing how it was started, but for the
 //                                 local API's requests of outbox.js
 //                                 (api.php: meta=siteinfo, the namespaces;
-//                                 prop=revisions with revids, a revision's text),
+//                                 prop=revisions with revids, a revision's text;
+//                                 action=compare, a diff's table rows),
 //                                 answered from the wiki in $FAKE_PHP_WIKI
 //
 // Behaviour switches (environment variables):
@@ -50,6 +51,7 @@
 //                                'sha1of<id>'), local (made here, not
 //                                imported), comment, text }],
 //                              failScan (sql.php fails the outbox's query),
+//                              compareExtra (HTML added to every diff),
 //                              scanLog (a file: each scan's first query
 //                                appends how many rows it answered) }
 
@@ -152,6 +154,26 @@ function localApi(url) {
   const names = { ...NAMESPACES, ...(wiki.namespaces || {}) };
   if (params.get('meta') === 'siteinfo') {
     return { batchcomplete: true, query: { namespaces: Object.fromEntries(Object.entries(names).map(([id, name]) => [id, { id: Number(id), name }])) } };
+  }
+  if (params.get('action') === 'compare') {
+    // As MediaWiki's TableDiffFormatter writes rows (a line diff, simplified),
+    // and whatever the wiki file adds (compareExtra)
+    const text = id => (wiki.revisions.find(entry => entry.id === Number(id)) || {}).text;
+    const from = text(params.get('fromrev'));
+    const to = text(params.get('torev'));
+    if (from === undefined || to === undefined) {
+      return { errors: [{ code: 'nosuchrevid', text: 'There is no revision with that ID.' }] };
+    }
+    const escape = line => line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const [before, after] = [from.split('\n'), to.split('\n')];
+    const rows = ['<tr><td colspan="2" class="diff-lineno">שורה 1:</td><td colspan="2" class="diff-lineno">שורה 1:</td></tr>'];
+    for (const line of before.filter(entry => !after.includes(entry))) {
+      rows.push(`<tr><td class="diff-marker" data-marker="−"></td><td class="diff-deletedline diff-side-deleted"><div><del class="diffchange diffchange-inline">${escape(line)}</del></div></td><td colspan="2" class="diff-empty diff-side-added"></td></tr>`);
+    }
+    for (const line of after.filter(entry => !before.includes(entry))) {
+      rows.push(`<tr><td colspan="2" class="diff-empty diff-side-deleted"></td><td class="diff-marker" data-marker="+"></td><td class="diff-addedline diff-side-added"><div><ins class="diffchange diffchange-inline">${escape(line)}</ins></div></td></tr>`);
+    }
+    return { compare: { fromrevid: Number(params.get('fromrev')), torevid: Number(params.get('torev')), body: rows.join('\n') + (wiki.compareExtra || '') } };
   }
   if (params.get('prop') === 'revisions' && params.get('revids')) {
     const id = Number(params.get('revids'));

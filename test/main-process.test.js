@@ -17,7 +17,7 @@ const { WIKI_BAR_HEIGHT } = require('../src/wiki-view');
 const MAIN = require.resolve('../src/main');
 const SERVER_MANAGER = require.resolve('../src/server-manager');
 // Modules that take what they need from "electron" when they are loaded
-const ELECTRON_USERS = [MAIN, require.resolve('../src/wiki-view'), require.resolve('../src/menu')];
+const ELECTRON_USERS = [MAIN, require.resolve('../src/wiki-view'), require.resolve('../src/menu'), require.resolve('../src/overlay-view'), require.resolve('../src/notifications-panel')];
 // Loaded by main.js; reloaded with it, so their listeners and their copy of
 // the server manager are those of the main.js under test
 const SYNC_MODULES = ['packages', 'background', 'state', 'export-reader', 'account', 'notifications', 'outbox', 'local-wiki', 'remote-api', 'site']
@@ -55,6 +55,11 @@ class FakeWebContents extends EventEmitter {
 
   setWindowOpenHandler(handler) {
     this.windowOpenHandler = handler;
+  }
+
+  loadFile(file) {
+    this.url = `file://${file}`;
+    return Promise.resolve();
   }
 
   loadURL(url) {
@@ -278,8 +283,16 @@ function createFakeElectron(tempDir, { gotLock = true } = {}) {
     }
   };
 
+  const clipboard = {
+    written: [],
+    writeText: text => {
+      clipboard.written.push(text);
+    }
+  };
+
   return {
-    electron: { app, BrowserWindow, WebContentsView, Menu, ipcMain, net, shell, dialog },
+    electron: { app, BrowserWindow, WebContentsView, Menu, ipcMain, net, shell, dialog, clipboard },
+    clipboard,
     app,
     windows,
     views,
@@ -440,6 +453,18 @@ describe('Electron main process', function() {
       expect(used).to.not.be.empty;
       for (const channel of new Set(used)) {
         expect(fake.handlers, channel).to.have.property(channel);
+      }
+    });
+
+    it('should register every channel the overlays use', async function() {
+      await loadMain();
+      for (const file of ['panel.html', 'outbox-screen.js']) {
+        const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', file), 'utf8');
+        const used = [...source.matchAll(/ipcRenderer\.invoke\('([^']+)'/g)].map(match => match[1]);
+        expect(used, file).to.not.be.empty;
+        for (const channel of new Set(used)) {
+          expect(fake.handlers, `${file}: ${channel}`).to.have.property(channel);
+        }
       }
     });
 
@@ -1018,6 +1043,117 @@ describe('Electron main process', function() {
       const result = await invoke('check-admin-credentials', undefined);
       expect(result.usernameError).to.be.a('string');
       expect(result.passwordError).to.be.a('string');
+    });
+  });
+
+  describe('The screen of the local edits waiting to be uploaded', function() {
+    const EXPERIMENTS = 'משתמש:מוטי בוט/ניסויים';
+    const entry = (title, fields = {}) => ({
+      title, ns: 0, pageId: 1, localRev: 101, localTimestamp: '2026-12-05T10:00:00Z', summary: '', base: { rev: 5000, timestamp: '2026-11-01T10:00:00Z' },
+      baseUnknown: false, baseLocalRev: 100, status: 'pending', conflict: null, pageState: null, lastError: null, firstSeen: '2026-12-05T10:00:00Z', ...fields
+    });
+
+    beforeEach(async function() {
+      await loadMain();
+      const syncState = require('../src/sync/state');
+      syncState.writeOutbox(serverManager.getPaths().dataPath, {
+        entries: {
+          'ירושלים': entry('ירושלים'),
+          [EXPERIMENTS]: entry(EXPERIMENTS, { pageId: 3, localRev: 301 }),
+          'בהתנגשות': entry('בהתנגשות', { pageId: 5, status: 'conflict', conflict: 'changedOnSite' })
+        },
+        anchors: {}
+      });
+    });
+
+    const view = () => fake.views.find(item => item.webContents.getURL().endsWith('/outbox.html') && !item.webContents.isDestroyed());
+    const panelView = () => fake.views.find(item => item.webContents.getURL().endsWith('/panel.html') && !item.webContents.isDestroyed());
+
+    it('should lay the screen over the whole window below the bar, and close the notifications panel', async function() {
+      await invoke('show-notifications', 'alert');
+      expect(panelView()).to.not.be.undefined;
+      findItem(fake.menu.current, 'outbox').click();
+      expect(view()).to.not.be.undefined;
+      expect(panelView()).to.be.undefined;
+      const [width, height] = fake.windows[0].getContentSize();
+      expect(view().getBounds()).to.deep.equal({ x: 0, y: 0, width, height });
+      expect(fake.windows[0].contentView.children).to.include(view());
+      // Locked down as the panel is: nothing opens or navigates inside it
+      expect(view().webContents.windowOpenHandler()).to.deep.equal({ action: 'deny' });
+
+      // The other way round
+      await invoke('show-notifications', 'alert');
+      expect(view()).to.be.undefined;
+      await invoke('show-outbox');
+      await invoke('hide-outbox');
+      expect(view()).to.be.undefined;
+      expect(fake.windows[0].contentView.children).to.deep.equal([]);
+    });
+
+    it('should give the screen the edits, and say why nothing can be uploaded now', async function() {
+      const state = await invoke('outbox-state');
+      expect(state.status.entries.map(item => item.title)).to.have.members(['ירושלים', EXPERIMENTS, 'בהתנגשות']);
+      expect(state.status.restricted).to.be.true;
+      expect(state.status.entries.find(item => item.title === 'ירושלים')).to.include({ uploadable: true, allowed: false });
+      expect(state.status.entries.find(item => item.title === EXPERIMENTS)).to.include({ uploadable: true, allowed: true });
+      expect(state.status.entries.find(item => item.title === 'בהתנגשות')).to.include({ uploadable: false });
+      expect(state.blocked.message).to.include('במצב פיתוח');
+      expect(state).to.include({ uploading: false, username: null });
+      expect(JSON.parse(JSON.stringify(state))).to.deep.equal(state);
+      // Sent to the screen with every update while it is open
+      await invoke('show-outbox');
+      const sent = view().webContents.sent.filter(([channel]) => channel === 'outbox-state');
+      expect(sent.length).to.be.at.least(1);
+    });
+
+    it('should refuse titles that are not of edits in the list, without asking or opening anything', async function() {
+      for (const value of [undefined, null, 7, ['ירושלים'], { title: 'ירושלים' }, 'לא קיים', 'x'.repeat(2000)]) {
+        for (const channel of ['outbox-describe', 'outbox-copy', 'outbox-open-site', 'outbox-discard']) {
+          const answer = await invoke(channel, value);
+          expect(answer, `${channel} ${JSON.stringify(value)}`).to.include({ success: false });
+        }
+      }
+      for (const value of [undefined, 'ירושלים', [], [7], ['לא קיים'], ['בהתנגשות'], ['ירושלים'], [EXPERIMENTS, 'בהתנגשות'], Array(501).fill(EXPERIMENTS)]) {
+        expect(await invoke('outbox-upload', value), JSON.stringify(value)).to.include({ success: false });
+      }
+      expect(fake.dialog.shown).to.deep.equal([]);
+      expect(fake.shell.opened).to.deep.equal([]);
+      expect(fake.clipboard.written).to.deep.equal([]);
+    });
+
+    it('should not upload without the user\'s answer, nor while logged out', async function() {
+      // Logged out: refused before anything is asked
+      expect(await invoke('outbox-upload', [EXPERIMENTS])).to.include({ success: false });
+      expect(fake.dialog.shown).to.deep.equal([]);
+    });
+
+    it('should open the page on the site in the system browser', async function() {
+      expect(await invoke('outbox-open-site', 'ירושלים')).to.deep.equal({ success: true });
+      expect(fake.shell.opened).to.deep.equal([`https://www.hamichlol.org.il/w/index.php?title=${encodeURIComponent('ירושלים')}`]);
+    });
+
+    it('should give up on an edit only after asking', async function() {
+      fake.dialog.showMessageBox = (...args) => {
+        fake.dialog.shown.push(args[args.length - 1]);
+        return Promise.resolve({ response: 1 });
+      };
+      expect(await invoke('outbox-discard', 'בהתנגשות')).to.include({ success: false, cancelled: true });
+      expect((await invoke('outbox-state')).status.entries.map(item => item.title)).to.include('בהתנגשות');
+      fake.dialog.showMessageBox = (...args) => {
+        fake.dialog.shown.push(args[args.length - 1]);
+        return Promise.resolve({ response: 0 });
+      };
+      expect(await invoke('outbox-discard', 'בהתנגשות')).to.deep.equal({ success: true });
+      expect(fake.dialog.shown[1].message).to.include('בהתנגשות');
+      expect(fake.dialog.shown[1].detail).to.include('לא תועלה לאתר');
+      expect((await invoke('outbox-state')).status.entries.map(item => item.title)).to.not.include('בהתנגשות');
+    });
+
+    it('should say why the text cannot be copied while the wiki is not running', async function() {
+      const answer = await invoke('outbox-copy', 'בהתנגשות');
+      expect(answer.success).to.be.false;
+      expect(answer.error).to.be.a('string');
+      expect(fake.clipboard.written).to.deep.equal([]);
     });
   });
 

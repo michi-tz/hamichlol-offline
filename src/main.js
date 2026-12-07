@@ -5,13 +5,15 @@ const path = require('path');
 const serverManager = require('./server-manager');
 const { APP_NAME, buildMenuTemplate } = require('./menu');
 const { WikiView, WIKI_BAR_HEIGHT } = require('./wiki-view');
-const { NotificationsPanel, isRightToLeft } = require('./notifications-panel');
+const { NotificationsPanel } = require('./notifications-panel');
+const { OverlayView, belowBarBounds, isRightToLeft } = require('./overlay-view');
 const syncPackages = require('./sync/packages');
 const syncBackground = require('./sync/background');
 const siteApi = require('./sync/remote-api');
 const account = require('./sync/account');
 const notifications = require('./sync/notifications');
 const outbox = require('./sync/outbox');
+const site = require('./sync/site');
 
 // Starting and stopping are looked up on the module at each call rather than
 // bound here, so tests can make them fail (e.g. a stop that leaves the servers
@@ -33,6 +35,10 @@ let isQuitting = false;
 const appState = { busy: null, error: null, progress: null };
 // The side panel of the notifications: { open, tab } (tab: 'alert' or 'message')
 const panel = { open: false, tab: 'alert' };
+// The screen of the local edits waiting to be uploaded: whether it is open,
+// whether an upload it started runs, and how the last one went
+// ({ "<title>": result }, see outbox.upload; error: why it did not start)
+const outboxScreen = { open: false, uploading: false, results: null, error: null };
 // Whether the servers were running at the last update, to notice a crash
 let serversWereRunning = false;
 
@@ -40,6 +46,15 @@ let serversWereRunning = false;
 // The window is mirrored when Chromium's interface language is written right
 // to left (it runs in Hebrew: see the 'lang' switch below).
 const notificationsPanel = new NotificationsPanel({
+  mirrored: () => isRightToLeft(app.isReady() ? app.getLocale() : 'he'),
+  top: () => (wikiView.isShown() ? WIKI_BAR_HEIGHT : 0)
+});
+
+// The screen of the local edits, laid over the whole window below the bar:
+// a diff needs the width
+const outboxView = new OverlayView({
+  page: 'outbox.html',
+  bounds: belowBarBounds,
   mirrored: () => isRightToLeft(app.isReady() ? app.getLocale() : 'he'),
   top: () => (wikiView.isShown() ? WIKI_BAR_HEIGHT : 0)
 });
@@ -141,6 +156,10 @@ function createWindow() {
     if (notificationsPanel.window === window) {
       notificationsPanel.hide();
       panel.open = false;
+    }
+    if (outboxView.window === window) {
+      outboxView.hide();
+      outboxScreen.open = false;
     }
     if (mainWindow === window) {
       mainWindow = null;
@@ -257,6 +276,7 @@ function setupApp() {
     sendNotifications();
   });
   // The local edits waiting to be uploaded were looked for, or changed
+  // (the screen of the edits is updated with every state update)
   outbox.events.on('change', () => syncState());
 }
 
@@ -311,9 +331,13 @@ function syncState() {
   if (panel.open && notificationsPanel.isShown() && mainWindow && !mainWindow.isDestroyed()) {
     notificationsPanel.show(mainWindow);
   }
+  if (outboxScreen.open && outboxView.isShown() && mainWindow && !mainWindow.isDestroyed()) {
+    outboxView.show(mainWindow);
+  }
   updateWindowTitle();
   updateMenu(status);
   sendToPage('state-changed', currentState());
+  sendOutbox();
 }
 
 function updateWindowTitle() {
@@ -493,6 +517,8 @@ function openNotifications(tab = null) {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
+  // One of the two at a time
+  closeOutbox({ refocus: false });
   const { unreadBySection } = notifications.getStatus();
   panel.tab = tab || (unreadBySection.alert === 0 && unreadBySection.message > 0 ? 'message' : panel.open ? panel.tab : 'alert');
   panel.open = true;
@@ -502,19 +528,193 @@ function openNotifications(tab = null) {
   sendNotifications();
 }
 
-function closeNotifications() {
+function closeNotifications({ refocus = true } = {}) {
   if (!panel.open) {
     return;
   }
   panel.open = false;
   notificationsPanel.hide();
-  // The keyboard back to what the panel lay over
+  if (refocus) {
+    focusUnderneath();
+  }
+  syncState();
+}
+
+// The keyboard back to what an overlay lay over
+function focusUnderneath() {
   if (wikiView.isShown()) {
     wikiView.focus();
   } else if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.focus();
   }
+}
+
+// ---------------------------------------------------------------------------
+// The screen of the local edits waiting to be uploaded (renderer/outbox.html)
+// ---------------------------------------------------------------------------
+
+// Everything the screen draws: the edits (see outbox.getStatus), why nothing
+// can be uploaded now (blocked: { message, login }), the account, and the
+// upload in progress or the last one
+function outboxScreenState() {
+  let status;
+  try {
+    status = outbox.getStatus();
+  } catch (error) {
+    status = { restricted: true, pending: 0, conflicts: 0, entries: [], busy: null, problem: error.message };
+  }
+  const servers = getStatus();
+  const user = account.getStatus();
+  let blocked = null;
+  if (servers.devMode) {
+    blocked = { message: 'במצב פיתוח האפליקציה אינה מעלה עריכות לאתר' };
+  } else if (servers.syncBlocked) {
+    blocked = { message: servers.syncBlocked.message };
+  } else if (!servers.running) {
+    blocked = { message: 'השרתים אינם פועלים. יש להפעיל אותם כדי לראות את העריכות ולהעלות אותן' };
+  } else if (!user.loggedIn) {
+    blocked = { message: 'כדי להעלות עריכות יש להתחבר לאתר', login: Boolean(user.available) && !user.loggingIn };
+  }
+  return {
+    status,
+    blocked,
+    username: user.loggedIn ? user.username : null,
+    allowedTitles: outbox.UPLOAD_ALLOWED_TITLES,
+    uploading: outboxScreen.uploading,
+    results: outboxScreen.results,
+    error: outboxScreen.error
+  };
+}
+
+function sendOutbox() {
+  const contents = outboxView.webContents;
+  if (outboxScreen.open && contents && !contents.isDestroyed()) {
+    contents.send('outbox-state', outboxScreenState());
+  }
+}
+
+// Open the screen over the main window (closing the notifications panel), and
+// look for the edits again
+function openOutbox() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  closeNotifications({ refocus: false });
+  outboxScreen.open = true;
+  outboxView.show(mainWindow);
+  outboxView.focus();
   syncState();
+  sendOutbox();
+  outbox.scan().catch(error => console.error('Looking for local edits failed:', error.message));
+}
+
+function closeOutbox({ refocus = true } = {}) {
+  if (!outboxScreen.open) {
+    return;
+  }
+  outboxScreen.open = false;
+  outboxView.hide();
+  if (refocus) {
+    focusUnderneath();
+  }
+  syncState();
+}
+
+// The title of an edit in the list, from the screen: anything else is refused
+function entryTitle(value) {
+  if (typeof value !== 'string' || value.length > 1000) {
+    return null;
+  }
+  const entry = outbox.getStatus().entries.find(item => item.title === value);
+  return entry ? entry.title : null;
+}
+
+function invalidTitle() {
+  return { success: false, error: 'אין בדף הזה עריכה מקומית שממתינה להעלאה' };
+}
+
+// Upload the edits `titles` the user chose, after asking. Only edits that can
+// be uploaded, and may be, are taken: never a conflict.
+async function uploadFromScreen(titles) {
+  if (!Array.isArray(titles) || titles.length === 0 || titles.length > 500) {
+    return { success: false, error: 'לא נבחרו עריכות להעלאה' };
+  }
+  const entries = outbox.getStatus().entries;
+  const chosen = [...new Set(titles)];
+  for (const title of chosen) {
+    const entry = typeof title === 'string' ? entries.find(item => item.title === title) : null;
+    if (!entry || !entry.uploadable || !entry.allowed) {
+      return { success: false, error: entry ? `אי אפשר להעלות את העריכה בדף ${entry.title}` : 'אין בדף הזה עריכה מקומית שממתינה להעלאה' };
+    }
+  }
+  if (outboxScreen.uploading) {
+    return { success: false, error: 'העלאה אחרת עדיין מתבצעת' };
+  }
+  const { username, loggedIn } = account.getStatus();
+  if (!loggedIn) {
+    return { success: false, error: 'יש להתחבר לאתר לפני העלאת עריכות' };
+  }
+  const { response } = await showMessage({
+    type: 'question',
+    title: 'העלאה לאתר המכלול',
+    message: chosen.length === 1 ? 'להעלות עריכה אחת לאתר המכלול?' : `להעלות ${chosen.length} עריכות לאתר המכלול?`,
+    detail: `העריכות יעלו לאתר בשם המשתמש ${username}, ויופיעו בו מיד.\n\n${chosen.join('\n')}`,
+    buttons: ['העלה', 'ביטול'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true
+  }) || {};
+  if (response !== 0) {
+    return { success: false, cancelled: true };
+  }
+  outboxScreen.uploading = true;
+  outboxScreen.results = {};
+  outboxScreen.error = null;
+  sendOutbox();
+  try {
+    const results = await outbox.upload(chosen, {
+      onProgress: result => {
+        outboxScreen.results = { ...outboxScreen.results, [result.title]: result };
+        sendOutbox();
+      }
+    });
+    return { success: true, results };
+  } catch (error) {
+    outboxScreen.error = error.message;
+    return { success: false, error: error.message };
+  } finally {
+    outboxScreen.uploading = false;
+    sendOutbox();
+  }
+}
+
+// Give up on an edit, after asking: it is not uploaded; nothing changes in
+// the local wiki
+async function discardFromScreen(value) {
+  const title = entryTitle(value);
+  if (!title) {
+    return invalidTitle();
+  }
+  const { response } = await showMessage({
+    type: 'warning',
+    title: 'ויתור על עריכה',
+    message: `לוותר על העריכה בדף "${title}"?`,
+    detail: 'העריכה לא תועלה לאתר, והיא תרד מרשימת העריכות הממתינות. בוויקי המקומי שום דבר לא משתנה: העריכה נשארת בהיסטוריה של הדף. ' +
+      'עריכה נוספת של הדף תופיע ברשימה מחדש, וכוללת גם את השינויים של העריכה הזו.',
+    buttons: ['ותר על העריכה', 'ביטול'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true
+  }) || {};
+  if (response !== 0) {
+    return { success: false, cancelled: true };
+  }
+  try {
+    await outbox.discard(title);
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
 }
 
 // Log in to the site in the user's browser, and say how it went
@@ -592,6 +792,7 @@ const menuActions = {
   cancelLogin: () => account.cancelLogin(),
   logout: () => account.logout(),
   showNotifications: () => (panel.open ? closeNotifications() : openNotifications()),
+  showOutbox: () => (outboxScreen.open ? closeOutbox() : openOutbox()),
   quit: () => app.quit(),
   wikiHome: () => wikiView.goHome(),
   wikiBack: () => wikiView.goBack(),
@@ -712,3 +913,47 @@ ipcMain.handle('wiki-navigate', (event, where) => {
   wikiView.focus();
   return wikiView.describe();
 });
+
+// The screen of the local edits waiting to be uploaded. Titles from it must be
+// the titles of edits in the list.
+ipcMain.handle('show-outbox', () => openOutbox());
+ipcMain.handle('hide-outbox', () => closeOutbox());
+ipcMain.handle('outbox-state', () => outboxScreenState());
+ipcMain.handle('outbox-scan', () => outbox.scan().then(() => ({ success: true }), error => ({ success: false, error: error.message })));
+ipcMain.handle('outbox-describe', async (event, value) => {
+  const title = entryTitle(value);
+  if (!title) {
+    return invalidTitle();
+  }
+  try {
+    return { success: true, ...(await outbox.describeEdit(title)) };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+ipcMain.handle('outbox-upload', (event, titles) => uploadFromScreen(titles));
+ipcMain.handle('outbox-discard', (event, title) => discardFromScreen(title));
+// The local text, for the user to merge by hand on the site
+ipcMain.handle('outbox-copy', async (event, value) => {
+  const title = entryTitle(value);
+  if (!title) {
+    return invalidTitle();
+  }
+  try {
+    electron.clipboard.writeText(await outbox.localText(title));
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+// The page on the site, in the system browser (only an address of the site)
+ipcMain.handle('outbox-open-site', async (event, value) => {
+  const title = entryTitle(value);
+  const url = title ? site.pageUrl(title) : null;
+  if (!url || !site.isSiteUrl(url)) {
+    return invalidTitle();
+  }
+  await shell.openExternal(url);
+  return { success: true };
+});
+ipcMain.handle('outbox-login', () => loginToSite());

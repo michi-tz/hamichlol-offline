@@ -17,7 +17,7 @@ const fs = require('fs');
 const path = require('path');
 const { _electron: electron } = require('playwright-core');
 
-const { makeTempDir, removeDir } = require('../helpers');
+const { makeTempDir, removeDir, setEnv, installFakeProgram, FAKE_PHP, FAKE_DB_SERVER, CAN_RUN_FAKE_PROGRAMS, VALID_CONFIG } = require('../helpers');
 const { startFakeSite } = require('../fixtures/fake-site');
 
 const APP_DIR = path.join(__dirname, '..', '..');
@@ -38,13 +38,13 @@ describe('Application window (dev mode)', function() {
   let page;
   let pageErrors;
 
-  async function launch(extraEnv = {}) {
+  async function launch(extraEnv = {}, extraArgs = []) {
     app = await electron.launch({
       executablePath: require('electron'),
       // Its own profile: nothing is written to the profile of a real
       // installation, and the single-instance lock cannot clash with an app
       // that is already open. Kept for the whole test, so restarts share it.
-      args: [...(NO_SANDBOX ? ['--no-sandbox'] : []), `--user-data-dir=${profileDir}`, APP_DIR],
+      args: [...(NO_SANDBOX ? ['--no-sandbox'] : []), `--user-data-dir=${profileDir}`, ...extraArgs, APP_DIR],
       env: { ...process.env, DEV_MODE: 'true', HAMICHLOL_DATA_DIR: dataDir, ...extraEnv }
     });
     page = await app.firstWindow();
@@ -134,12 +134,12 @@ describe('Application window (dev mode)', function() {
     BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
       child.webContents.getURL().endsWith('/panel.html')).webContents.executeJavaScript(source, true), code);
 
-  // The panel's page, to read and click in it
-  async function panelPage() {
+  // The panel's page (or another overlay's), to read and click in it
+  async function panelPage(file = 'panel.html') {
     for (let i = 0; i < 100; i++) {
       // Among all the pages of the app: Playwright does not list a view's page
       // among its windows every time
-      const found = app.context().pages().find(candidate => !candidate.isClosed() && candidate.url().endsWith('/panel.html'));
+      const found = app.context().pages().find(candidate => !candidate.isClosed() && candidate.url().endsWith(`/${file}`));
       if (found) {
         await found.waitForLoadState('domcontentloaded');
         return found;
@@ -446,6 +446,262 @@ describe('Application window (dev mode)', function() {
         await page.waitForTimeout(50);
       }
       expect(await panelInfo()).to.be.null;
+    });
+  });
+
+  // The screen of the local edits waiting to be uploaded. Not in dev mode:
+  // the app runs the fake PHP and database of the unit tests
+  // (test/fixtures), whose wiki holds the edits, and uploads to the fake
+  // site, reached under a name that is not this computer's (so the site is
+  // taken for a real one: uploads only to the experiments page)
+  describe('The local edits waiting to be uploaded', function() {
+    this.timeout(120000);
+    const EXPERIMENTS = 'משתמש:מוטי בוט/ניסויים';
+    const SCREENS = '/tmp/claude-0/s/045130840774/scratchpad/outbox-screens';
+    let site;
+    let wikiFile;
+
+    const sampleWiki = () => ({
+      pages: [
+        { id: 1, ns: 0, title: 'ירושלים', latest: 101 },
+        { id: 3, ns: 2, title: 'מוטי_בוט/ניסויים', latest: 301 },
+        { id: 5, ns: 0, title: 'תל_אביב', latest: 501 }
+      ],
+      revisions: [
+        { id: 100, page: 1, parent: 0, timestamp: '20261101100000', local: false, text: 'ירושלים היא בירת ישראל.\n\n== היסטוריה ==\nהעיר נוסדה לפני אלפי שנים.\n\n== גאוגרפיה ==\nהעיר שוכנת בהרי יהודה.' },
+        { id: 101, page: 1, parent: 100, timestamp: '20261205100000', local: true, comment: 'הרחבת פרק ההיסטוריה', text: 'ירושלים היא בירת ישראל.\n\n== היסטוריה ==\nהעיר נוסדה לפני כחמשת אלפים שנה.\nבמהלך ההיסטוריה נכבשה פעמים רבות.\n\n== גאוגרפיה ==\nהעיר שוכנת בהרי יהודה.' },
+        { id: 300, page: 3, parent: 0, timestamp: '20261102100000', local: false, text: 'ניסוי באתר' },
+        { id: 301, page: 3, parent: 300, timestamp: '20261205120000', local: true, comment: 'ניסוי מהאפליקציה', text: 'ניסוי באתר\nשורה שנוספה בוויקי המקומי' },
+        { id: 500, page: 5, parent: 0, timestamp: '20261104100000', local: false, text: 'תל אביב היא עיר.' },
+        { id: 501, page: 5, parent: 500, timestamp: '20261205130000', local: true, comment: 'תיקון', text: 'תל אביב-יפו היא עיר בחוף הים.' }
+      ],
+      // What a diff must never bring into the screen
+      compareExtra: '<tr><td colspan="4" class="diff-context"><img src="x" onerror="window.injected=1"><script>window.injected=2</script><a href="https://evil.example/">קישור זר</a><style>body{display:none}</style></td></tr>'
+    });
+
+    // An installed wiki of the fake programs, in the data folder the app is
+    // started on, set up here as outbox.test.js does
+    async function installFakeWiki() {
+      const restore = setEnv({ DEV_MODE: 'false', HAMICHLOL_USE_SYSTEM: 'false' });
+      try {
+        const serverManager = require(SERVER_MANAGER);
+        serverManager.setDataPath(dataDir);
+        const paths = serverManager.getPaths();
+        installFakeProgram(paths.phpExe, FAKE_PHP);
+        fs.writeFileSync(paths.phpIni, '');
+        installFakeProgram(path.join(paths.mariadbDir, 'bin', 'mariadbd.exe'), FAKE_DB_SERVER);
+        installFakeProgram(path.join(paths.mariadbDir, 'bin', 'mariadb-install-db.exe'), FAKE_DB_SERVER);
+        fs.mkdirSync(path.join(paths.dbDataDir, 'mysql'), { recursive: true });
+        const mw = paths.mediaWikiPath;
+        for (const dir of ['maintenance', 'includes', 'cache']) {
+          fs.mkdirSync(path.join(mw, dir), { recursive: true });
+        }
+        fs.writeFileSync(path.join(mw, 'index.php'), '<?php');
+        fs.writeFileSync(path.join(mw, 'maintenance', 'install.php'), '');
+        fs.writeFileSync(path.join(mw, 'maintenance', 'run.php'), '');
+        const { DOWNLOADS } = require('../../src/versions');
+        fs.writeFileSync(path.join(mw, 'includes', 'Defines.php'), `<?php\ndefine( 'MW_VERSION', '${DOWNLOADS.mediawiki.version}' );\n`);
+        await serverManager.installMediaWiki(VALID_CONFIG);
+        await serverManager.stopServers();
+      } finally {
+        restore();
+      }
+    }
+
+    // Start the app on the wiki, with the edits found, and the browser's
+    // part of a login and the message boxes answered (yes)
+    async function startWithEdits(extraArgs = []) {
+      await page.click('#startServersBtn');
+      for (let i = 0; i < 200 && !/\(3, /.test(((await menuItem('outbox')) || {}).label || ''); i++) {
+        await page.waitForTimeout(100);
+      }
+      expect(await menuItem('outbox')).to.include({ label: 'עריכות ממתינות להעלאה (3, אחת מהן בהתנגשות)', enabled: true });
+      await app.evaluate(({ shell, dialog }) => {
+        global.messages = [];
+        global.openedExternally = [];
+        dialog.showMessageBox = async (...args) => {
+          global.messages.push(args[args.length - 1]);
+          return { response: 0 };
+        };
+        shell.openExternal = async url => {
+          if (url.includes('/oauth2/authorize')) {
+            const target = new URL(url);
+            target.hostname = '127.0.0.1';
+            await fetch(target.href, { redirect: 'follow' });
+          } else {
+            global.openedExternally.push(url);
+          }
+        };
+      });
+    }
+
+    const screenInfo = () => app.evaluate(({ BrowserWindow, WebContentsView }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      const children = window.contentView.children.filter(child => child instanceof WebContentsView);
+      const index = children.findIndex(child => child.webContents.getURL().endsWith('/outbox.html'));
+      return index === -1 ? null : { bounds: children[index].getBounds(), topmost: index === children.length - 1, contentSize: window.getContentSize() };
+    });
+
+    async function openScreen() {
+      await clickMenuItem('outbox');
+      const screen = await panelPage('outbox.html');
+      await screen.waitForSelector('.entry');
+      for (let i = 0; i < 50 && !(await screenInfo()).topmost; i++) {
+        await page.waitForTimeout(50);
+      }
+      return screen;
+    }
+
+    async function saveScreenshot(name) {
+      fs.mkdirSync(SCREENS, { recursive: true });
+      const png = await app.evaluate(async ({ BrowserWindow, WebContentsView }) => {
+        const view = BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
+          child.webContents.getURL().endsWith('/outbox.html'));
+        return (await view.webContents.capturePage()).toPNG().toString('base64');
+      });
+      fs.writeFileSync(path.join(SCREENS, `${name}.png`), Buffer.from(png, 'base64'));
+    }
+
+    beforeEach(async function() {
+      if (!CAN_RUN_FAKE_PROGRAMS) {
+        this.skip();
+      }
+      site = await startFakeSite();
+      site.pages = { [EXPERIMENTS]: { revid: 7000, timestamp: '2026-11-02T10:00:00Z', text: 'ניסוי באתר' } };
+      await close();
+      wikiFile = path.join(dataDir, 'fake-wiki.json');
+      fs.writeFileSync(wikiFile, JSON.stringify(sampleWiki()));
+      await installFakeWiki();
+      fs.writeFileSync(path.join(dataDir, 'sync-pages.json'), JSON.stringify({
+        'ירושלים': { rev: 5000, timestamp: '2026-11-01T10:00:00Z' },
+        [EXPERIMENTS]: { rev: 7000, timestamp: '2026-11-02T10:00:00Z' },
+        'תל אביב': { rev: 9001, timestamp: '2026-11-04T12:00:00Z' }
+      }));
+    });
+
+    afterEach(async function() {
+      if (site) {
+        await site.close();
+      }
+    });
+
+    const env = () => ({
+      DEV_MODE: 'false',
+      HAMICHLOL_USE_SYSTEM: 'false',
+      FAKE_PHP_WIKI: wikiFile,
+      // Not this computer's name: the app takes it for a real site
+      HAMICHLOL_SITE_URL: `http://fake-site.test:${new URL(site.url).port}`,
+      HAMICHLOL_OAUTH_CLIENT_ID: site.clientId
+    });
+    const RESOLVE = '--host-resolver-rules=MAP fake-site.test 127.0.0.1';
+
+    it('should list the edits over the whole window below the bar, show their diffs, and upload the chosen ones', async function() {
+      await launch(env(), [RESOLVE]);
+      await startWithEdits();
+      await page.waitForFunction(() => document.body.classList.contains('wiki-mode'));
+      // The bar, and the two sides of the wiki, before the screen opens
+      const regions = [[0.3, 0.01, 0.4, 0.04], [0.02, 0.2, 0.25, 0.6], [0.73, 0.2, 0.25, 0.6]];
+      const before = await screenRegions(regions);
+      const screen = await openScreen();
+
+      // Over the whole window below the bar, at the top of the views
+      const info = await screenInfo();
+      expect(info.topmost).to.be.true;
+      expect(info.bounds).to.deep.equal({ x: 0, y: 48, width: info.contentSize[0], height: info.contentSize[1] - 48 });
+      // On the screen: both sides covered, the bar as it was; the list at the
+      // right (the page is right to left), the diff at the left
+      const after = await screenRegions(regions);
+      if (before && after) {
+        expect(changedPixels(before[0], after[0]), 'pixels changed in the bar').to.equal(0);
+        expect(changedPixels(before[1], after[1]), 'pixels changed at the left').to.be.above(5);
+        expect(changedPixels(before[2], after[2]), 'pixels changed at the right').to.be.above(5);
+      }
+      const panes = await screen.evaluate(() => ['.list-pane', '.detail-pane'].map(selector => document.querySelector(selector).getBoundingClientRect().left));
+      expect(panes[0]).to.be.above(panes[1]);
+
+      // The three edits: one allowed, one not (the real site, for now), one in conflict
+      expect(await screen.$$eval('.entry .title', titles => titles.map(title => title.textContent))).to.have.members(['ירושלים', EXPERIMENTS, 'תל אביב']);
+      const entry = title => `.entry[data-title="${title}"]`;
+      expect(await screen.$(`${entry('ירושלים')} input`)).to.be.null;
+      expect(await screen.textContent(entry('ירושלים'))).to.include('העלאה מוגבלת כרגע לדף הניסויים');
+      expect(await screen.$(`${entry('תל אביב')} input`)).to.be.null;
+      expect(await screen.textContent(entry('תל אביב'))).to.include('לא ידוע על איזו גרסה');
+      // Nothing chosen beforehand; and not before logging in
+      expect(await screen.$eval(`${entry(EXPERIMENTS)} input`, box => [box.checked, box.disabled])).to.deep.equal([false, true]);
+      expect(await screen.isDisabled('#uploadBtn')).to.be.true;
+      expect(await screen.textContent('#blockedText')).to.include('יש להתחבר');
+
+      // The diff, from the local wiki, without anything else it held
+      await screen.click(entry('ירושלים'));
+      await screen.waitForSelector('table.diff td.diff-addedline');
+      expect(await screen.textContent('table.diff')).to.include('במהלך ההיסטוריה נכבשה פעמים רבות').and.to.include('קישור זר');
+      expect(await screen.$$('table.diff img, table.diff script, table.diff a, table.diff style, img, script:not([src])')).to.have.lengthOf(0);
+      expect(await screen.evaluate(() => window.injected)).to.be.undefined;
+
+      // Logged in from the screen
+      await screen.click('#loginBtn');
+      await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
+      await screen.check(`${entry(EXPERIMENTS)} input`);
+      await screen.click('#uploadBtn');
+      await screen.waitForFunction(() => /הועלתה/.test(document.getElementById('resultList').textContent));
+      const asked = (await app.evaluate(() => global.messages)).find(message => message.title === 'העלאה לאתר המכלול');
+      expect(asked.message).to.equal('להעלות עריכה אחת לאתר המכלול?');
+      expect(asked.detail).to.include('מוטי בוט').and.to.include(EXPERIMENTS);
+      expect(site.edits.map(edit => [edit.title, edit.text, edit.baserevid])).to.deep.equal([[EXPERIMENTS, 'ניסוי באתר\nשורה שנוספה בוויקי המקומי', '7000']]);
+      await screen.waitForFunction(title => !document.querySelector(`.entry[data-title="${title}"]`), EXPERIMENTS);
+
+      // A conflict: the reason, the diff, the page on the site, the text, giving up
+      await screen.click(entry('תל אביב'));
+      await screen.waitForSelector('table.diff td.diff-addedline');
+      expect(await screen.isVisible('#copyBtn')).to.be.true;
+      expect(await screen.isVisible('#discardBtn')).to.be.true;
+      expect(await screen.textContent('#detailLines')).to.include('התנגשות');
+      await screen.click('#copyBtn');
+      await screen.waitForFunction(() => document.getElementById('actionStatus').textContent.includes('הועתק'));
+      expect(await app.evaluate(({ clipboard }) => clipboard.readText())).to.equal('תל אביב-יפו היא עיר בחוף הים.');
+      await screen.click('#openSiteBtn');
+      await page.waitForTimeout(200);
+      expect(await app.evaluate(() => global.openedExternally)).to.deep.equal([`${env().HAMICHLOL_SITE_URL}/w/index.php?title=${encodeURIComponent('תל אביב').replace(/%20/g, '+')}`]);
+      await screen.click('#discardBtn');
+      await screen.waitForFunction(() => !document.querySelector('.entry[data-title="תל אביב"]'));
+      expect((await app.evaluate(() => global.messages)).find(message => message.title === 'ויתור על עריכה').detail).to.include('לא תועלה לאתר');
+      expect(site.edits).to.have.lengthOf(1);
+      expect(await menuItem('outbox')).to.include({ label: 'עריכות ממתינות להעלאה (1)' });
+
+      // Closing it leaves the wiki as it was
+      await screen.keyboard.press('Escape').catch(() => {});
+      for (let i = 0; i < 50 && await screenInfo(); i++) {
+        await page.waitForTimeout(50);
+      }
+      expect(await screenInfo()).to.be.null;
+      const closed = await screenRegions(regions);
+      if (before && closed) {
+        expect(changedPixels(before[1], closed[1]), 'the wiki at the left, after closing').to.equal(0);
+      }
+    });
+
+    it('should take pictures of the screen for people to see', async function() {
+      // Sharper than the screen of the tests, and a window that fits it
+      await launch(env(), [RESOLVE, '--force-device-scale-factor=1.5']);
+      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1060, 650));
+      await startWithEdits();
+      const screen = await openScreen();
+      await screen.click('.entry[data-title="ירושלים"]');
+      await screen.waitForSelector('table.diff td.diff-addedline');
+      await saveScreenshot('1-list-and-diff');
+      await screen.click('#loginBtn');
+      await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
+      await screen.check(`.entry[data-title="${EXPERIMENTS}"] input`);
+      await screen.click(`.entry[data-title="${EXPERIMENTS}"]`);
+      await screen.waitForSelector('table.diff td.diff-addedline');
+      await saveScreenshot('2-chosen-before-upload');
+      await screen.click('#uploadBtn');
+      await screen.waitForFunction(() => /הועלתה/.test(document.getElementById('resultList').textContent));
+      await saveScreenshot('3-upload-result');
+      await screen.click('.entry[data-title="תל אביב"]');
+      await screen.waitForSelector('table.diff td.diff-addedline');
+      await saveScreenshot('4-conflict');
+      expect(fs.readdirSync(SCREENS)).to.include.members(['1-list-and-diff.png', '2-chosen-before-upload.png', '3-upload-result.png', '4-conflict.png']);
     });
   });
 

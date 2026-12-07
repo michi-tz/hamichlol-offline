@@ -109,4 +109,15 @@ async function revisionText(revId) {
   return { title: page.title, text: main.content, timestamp: revision.timestamp };
 }
 
-module.exports = { runSql, parseRows, sqlString, fromHex, isoTimestamp, api, namespaceNames, revisionText };
+// The local wiki's own diff of the local revisions `fromRev` and `toRev`: the
+// rows of its table (HTML, as MediaWiki's TableDiffFormatter writes them; the
+// screen shows only what its sanitizer lets through)
+async function compare(fromRev, toRev) {
+  const { compare: answer } = await api({ action: 'compare', fromrev: String(fromRev), torev: String(toRev), prop: 'diff', difftype: 'table' });
+  if (!answer || typeof answer.body !== 'string') {
+    throw new Error('הוויקי המקומי לא החזיר השוואה בין הגרסאות');
+  }
+  return answer.body;
+}
+
+module.exports = { runSql, parseRows, sqlString, fromHex, isoTimestamp, api, namespaceNames, revisionText, compare };

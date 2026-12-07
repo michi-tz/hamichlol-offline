@@ -6,7 +6,7 @@ const { expect } = require('chai');
 const { buildMenuTemplate, findItem } = require('../src/menu');
 
 const ACTIONS = [
-  'start', 'stop', 'restart', 'upgrade', 'retrySettings', 'importFile', 'login', 'cancelLogin', 'logout', 'showNotifications', 'quit', 'wikiHome', 'wikiBack', 'wikiForward', 'wikiReload',
+  'start', 'stop', 'restart', 'upgrade', 'retrySettings', 'importFile', 'login', 'cancelLogin', 'logout', 'showNotifications', 'showOutbox', 'quit', 'wikiHome', 'wikiBack', 'wikiForward', 'wikiReload',
   'wikiOpenExternal', 'zoomIn', 'zoomOut', 'zoomReset', 'toggleDevTools', 'about', 'openDataFolder'
 ];
 
@@ -169,21 +169,27 @@ describe('Application menu', function() {
     expect(calls).to.deep.equal(['showNotifications']);
   });
 
-  it('should count the local edits waiting to be uploaded, and the conflicts among them, until they can be uploaded', function() {
-    const item = outbox => findItem(build({ ...STATES.running, outbox }), 'outbox');
-    expect(item(undefined).label).to.equal('עריכות ממתינות להעלאה (בקרוב)');
-    expect(item({ pending: 0, conflicts: 0 }).label).to.equal('עריכות ממתינות להעלאה (בקרוב)');
-    expect(item({ pending: 3, conflicts: 0 }).label).to.equal('עריכות ממתינות להעלאה (3) (בקרוב)');
-    expect(item({ pending: 3, conflicts: 1 }).label).to.equal('עריכות ממתינות להעלאה (4, אחת מהן בהתנגשות) (בקרוב)');
-    expect(item({ pending: 0, conflicts: 2 }).label).to.equal('עריכות ממתינות להעלאה (2, 2 מהן בהתנגשות) (בקרוב)');
-    // The list and the upload are still to come
-    expect(item({ pending: 3, conflicts: 1 }).enabled).to.be.false;
-    expect(item({ pending: 3, conflicts: 1 }).click).to.be.undefined;
+  it('should count the local edits waiting to be uploaded, and the conflicts among them, and open their screen while the wiki runs', function() {
+    const item = (outbox, state = STATES.running) => findItem(build({ ...state, outbox }), 'outbox');
+    expect(item(undefined).label).to.equal('עריכות ממתינות להעלאה');
+    expect(item({ pending: 0, conflicts: 0 }).label).to.equal('עריכות ממתינות להעלאה');
+    expect(item({ pending: 3, conflicts: 0 }).label).to.equal('עריכות ממתינות להעלאה (3)');
+    expect(item({ pending: 3, conflicts: 1 }).label).to.equal('עריכות ממתינות להעלאה (4, אחת מהן בהתנגשות)');
+    expect(item({ pending: 0, conflicts: 2 }).label).to.equal('עריכות ממתינות להעלאה (2, 2 מהן בהתנגשות)');
+    expect(item({ pending: 3, conflicts: 1 }).enabled).to.be.true;
+    // Also while busy (it only shows, and uploads one at a time itself)
+    expect(item({ pending: 1, conflicts: 0 }, STATES.busy).enabled).to.be.true;
+    for (const state of [STATES.stopped, STATES.notInstalled]) {
+      expect(item({ pending: 3, conflicts: 1 }, state).enabled).to.be.false;
+    }
+    const { actions, calls } = recordingActions();
+    findItem(buildMenuTemplate({ ...STATES.running, outbox: { pending: 1, conflicts: 0 } }, actions, { platform: 'linux' }), 'outbox').click();
+    expect(calls).to.deep.equal(['showOutbox']);
   });
 
   it('should hold only disabled placeholders under "sync" besides the account, notifications and the import', function() {
     const sync = findItem(build(STATES.running), 'sync');
-    const others = sync.submenu.filter(item => item.type !== 'separator' && !['importFile', 'account', 'notifications'].includes(item.id));
+    const others = sync.submenu.filter(item => item.type !== 'separator' && !['importFile', 'account', 'notifications', 'outbox'].includes(item.id));
     expect(others.length).to.be.within(1, 3);
     for (const item of others) {
       expect(item.enabled).to.be.false;

@@ -457,6 +457,17 @@ ${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיוב
       base: { rev: 90010, timestamp: '2026-11-22T10:00:00Z' },
       status: 'pending'
     });
+    // The screen's diff: the real wiki's own compare of the base and the edit,
+    // in the table rows and classes the screen's sanitizer keeps; a new page
+    // shows its whole text
+    const described = await outbox.describeEdit('תבנית:בדיקת ייבוא');
+    expect(described.kind).to.equal('diff');
+    expect(described.baseLocalRev).to.equal(entries()['תבנית:בדיקת ייבוא'].baseLocalRev).and.to.be.a('number');
+    expect(described.html).to.match(/<td[^>]*class="[^"]*diff-deletedline/).and.to.match(/<td[^>]*class="[^"]*diff-addedline/);
+    expect(described.html, described.html).to.include('מקומית');
+    const classes = [...described.html.matchAll(/class="([^"]*)"/g)].flatMap(match => match[1].split(/\s+/)).filter(Boolean);
+    expect(classes.filter(name => !/^(diff|diffchange)[a-z-]*$/.test(name)), described.html).to.deep.equal([]);
+    expect(await outbox.describeEdit('בדיקת מערכת')).to.deep.include({ kind: 'new' });
     // An imported page no one edited here is not listed
     expect(Object.keys(entries())).to.have.members(['ערך מיובא', 'בדיקת מערכת', 'יחידה:בדיקת מערכת', 'תבנית:בדיקת מערכת/סגנון.css', 'תבנית:בדיקת ייבוא']);
 
