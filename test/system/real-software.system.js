@@ -919,7 +919,51 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
       return { saved, siteRev, imported };
     }
 
-    return { submit, formOf, topOf, entryOf, lines, conflictOn, outbox };
+    // The same when the site's revision is older than the local edit by the
+    // clock: imported under the edit, then copied on top of it
+    // (bringSiteRevisionUp, as prepareResolution does), and the edit page
+    // opened on the edit's base. Resolves with the form back from "save".
+    async function siteCopyOn(title, pageId, mine, theirs) {
+      await importRevision(title, pageId, '2026-01-01T10:00:00Z', lines());
+      const base = (await topOf(title)).revid;
+      const edit = await apiAs({ action: 'edit', title, text: mine, summary: 'עריכה מקומית', token: csrftoken });
+      expect(edit.edit, JSON.stringify(edit)).to.include({ result: 'Success' });
+      const local = (await topOf(title)).revid;
+      await outbox.scan();
+      const kept = syncState.readOutbox(dataDir);
+      Object.assign(kept.entries[title], { status: 'conflict', conflict: 'changedOnSite' });
+      syncState.writeOutbox(dataDir, kept);
+      // Older than the edit: importDump.php puts it under it
+      const siteRev = await importRevision(title, pageId, '2026-06-01T10:00:00Z', theirs);
+      expect((await topOf(title)).revid).to.equal(local);
+      await outbox.scan();
+      expect(entryOf(title)).to.include({ status: 'conflict', localRev: local });
+
+      const record = syncState.readPages(dataDir)[title];
+      expect(record).to.include({ rev: siteRev, timestamp: '2026-06-01T10:00:00Z' });
+      const copy = await outbox._internal.bringSiteRevisionUp(entryOf(title), record, () => {});
+      const top = await topOf(title);
+      expect(top).to.include({ revid: copy.localRev, parentid: local, user: 'Maintenance script' });
+      // The site's text exactly
+      expect(top.slots.main.content).to.equal(theirs);
+      expect(syncState.readOutbox(dataDir).siteCopies[String(entryOf(title).pageId)]).to.deep.equal({ localRev: copy.localRev, siteRev, siteTimestamp: '2026-06-01T10:00:00Z', sha1: record.sha1 });
+      await outbox.scan();
+      expect(entryOf(title)).to.include({ status: 'conflict', localRev: local, showsSiteCopy: true });
+      // Asked again (left without saving): the same copy, not a second one
+      expect(await outbox._internal.bringSiteRevisionUp(entryOf(title), record, () => {})).to.deep.equal(copy);
+      expect((await topOf(title)).revid).to.equal(copy.localRev);
+
+      const shown = await submit(title, {
+        wpTextbox1: mine, wpSummary: 'עריכה מקומית', editRevId: String(base), wpDiff: '1', wpUltimateParam: '1', wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ'
+      });
+      expect(shown.status, shown.says()).to.equal(200);
+      const form = formOf(shown.html);
+      expect(form.fields.wpTextbox1.replace(/\n$/, '')).to.equal(mine);
+      const saved = await submit(title, { ...form.fields, wpSave: '1' });
+      return { saved, siteRev, copy: copy.localRev, local, base };
+    }
+
+    return { submit, formOf, topOf, entryOf, lines, conflictOn, siteCopyOn, outbox };
   }
 
   // The diff3 install.php found for the local wiki (in LocalSettings.php), or null
@@ -984,6 +1028,45 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     }
   });
 
+  it('should resolve a conflict with a revision of the site older than the local edit, on a copy of it put on top', async function() {
+    const { submit, formOf, topOf, entryOf, lines, siteCopyOn, outbox } = await editPageKit();
+
+    // Overlapping: the conflict screen, then the resolution saved from it
+    const overlap = await siteCopyOn('ישנה מהאתר, חופף', 96011, lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+    expect(overlap.saved.status, overlap.saved.says()).to.equal(200);
+    const screen = formOf(overlap.saved.html);
+    expect(screen.conflict).to.be.true;
+    expect(screen.fields.wpTextbox1.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה באתר'));
+    expect(screen.fields.editRevId).to.equal(String(overlap.copy));
+    const resolvedText = lines(null, null, null, null, 'שורה ה באתר ומקומית');
+    const resolved = await submit('ישנה מהאתר, חופף', { ...screen.fields, wpTextbox1: resolvedText, wpSave: '1' });
+    expect(resolved.status, resolved.says()).to.equal(302);
+    const top = await topOf('ישנה מהאתר, חופף');
+    expect(top.parentid).to.equal(overlap.copy);
+    expect(top.slots.main.content).to.equal(resolvedText);
+    await outbox.scan();
+    expect(entryOf('ישנה מהאתר, חופף')).to.deep.include({
+      localRev: top.revid, base: { rev: overlap.siteRev, timestamp: '2026-06-01T10:00:00Z' }, baseLocalRev: overlap.copy,
+      status: 'pending', conflict: null, includesDiscarded: false, afterMerge: false, showsSiteCopy: false
+    });
+
+    // A line apart: merged where install.php found a diff3
+    const apart = await siteCopyOn('ישנה מהאתר, מרוחק', 96012, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+    if (!installerDiff3()) {
+      expect(apart.saved.status, apart.saved.says()).to.equal(200);
+      expect(formOf(apart.saved.html).conflict).to.be.true;
+      return;
+    }
+    expect(apart.saved.status, apart.saved.says()).to.equal(302);
+    const merged = await topOf('ישנה מהאתר, מרוחק');
+    expect(merged.parentid).to.equal(apart.copy);
+    expect(merged.slots.main.content).to.equal(lines('שורה א מקומית', null, null, null, 'שורה ה באתר'));
+    await outbox.scan();
+    expect(entryOf('ישנה מהאתר, מרוחק')).to.deep.include({
+      localRev: merged.revid, base: { rev: apart.siteRev, timestamp: '2026-06-01T10:00:00Z' }, baseLocalRev: apart.copy, status: 'pending', conflict: null
+    });
+  });
+
   // TwoColConflict, which the app downloads next to MediaWiki (a clone of
   // its branch here, as the CI workflow makes one): the conflict screen of the
   // resolution is the extension's, and saving the choice made there works
@@ -1002,7 +1085,7 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     expect(settings).to.include("wfLoadExtension( 'TwoColConflict' );").and.to.include('$wgTwoColConflictBetaFeature = false;');
     expect(getStatus().syncBlocked).to.be.null;
 
-    const { submit, formOf, topOf, entryOf, lines, conflictOn, outbox } = await editPageKit();
+    const { submit, formOf, topOf, entryOf, lines, conflictOn, siteCopyOn, outbox } = await editPageKit();
     const mine = lines(null, null, null, null, 'שורה ה מקומית');
     const theirs = lines(null, null, null, null, 'שורה ה באתר');
     const { saved, siteRev, imported } = await conflictOn('פתרון בשני טורים', 96004, mine, theirs);
@@ -1030,6 +1113,12 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     expect(entryOf('פתרון בשני טורים')).to.deep.include({
       localRev: top.revid, base: { rev: siteRev, timestamp: '2030-01-01T10:00:00Z' }, baseLocalRev: imported.revid, status: 'pending', conflict: null
     });
+
+    // The same on a copy of a revision of the site older than the edit
+    const old = await siteCopyOn('ישנה מהאתר, בשני טורים', 96013, mine, theirs);
+    expect(old.saved.status, old.saved.says()).to.equal(200);
+    expect(old.saved.html).to.include('mw-twocolconflict-split-view');
+    expect(formOf(old.saved.html).fields.editRevId).to.equal(String(old.copy));
   });
 
   it('should listen on the loopback interface only', async function() {

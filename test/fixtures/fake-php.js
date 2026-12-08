@@ -20,7 +20,12 @@
 //                                 $FAKE_PHP_MAX_PAGE_ID (default 10; 'none':
 //                                 NULL, a wiki without pages); the query of
 //                                 outbox.js (known by its first line) is
-//                                 answered from the wiki in $FAKE_PHP_WIKI
+//                                 answered from the wiki in $FAKE_PHP_WIKI;
+//                                 edit saves what it read as a new revision
+//                                 of the page (its last argument) there, by
+//                                 the system user "Maintenance script"
+//                                 (wiki.editChanges: the text saved gets
+//                                 " (שונה)" added, as a transform would)
 //   php [-c ini] -S host:port -t docroot
 //                                 web server: answers every request with JSON
 //                                 describing how it was started, but for the
@@ -68,7 +73,7 @@ const installer = args.find(arg => path.basename(arg) === 'install.php');
 const runner = args.findIndex(arg => path.basename(arg) === 'run.php');
 const maintenanceScript = runner === -1 ? null : args[runner + 1];
 const updater = args.find(arg => path.basename(arg) === 'update.php') || maintenanceScript === 'update';
-const SYNC_SCRIPTS = ['importDump', 'initSiteStats', 'rebuildrecentchanges', 'sql', 'refreshLinks', 'rebuildtextindex'];
+const SYNC_SCRIPTS = ['importDump', 'initSiteStats', 'rebuildrecentchanges', 'sql', 'refreshLinks', 'rebuildtextindex', 'edit'];
 // The first line of outbox.js's query (its SCAN_MARKER)
 const OUTBOX_SCAN = '-- outbox: local edits';
 const OUTBOX_CHAIN = '-- outbox: earlier local edits';
@@ -183,15 +188,25 @@ function localApi(url) {
   if (params.get('prop') === 'revisions' && params.get('titles')) {
     // The current revision of a page, by its title: ids, time, SHA-1
     // (hexadecimal, of the text)
+    // With rvstart and rvend: the page's revisions of that time
     const wanted = params.get('titles');
-    const page = wiki.pages.find(entry => `${names[entry.ns] ? `${names[entry.ns]}:` : ''}${entry.title.replace(/_/g, ' ')}` === wanted);
+    const page = wiki.pages.find(entry => fullTitle(names, entry) === wanted);
     const revision = page && wiki.revisions.find(entry => entry.id === page.latest);
     if (!revision) {
       return { batchcomplete: true, query: { pages: [{ ns: 0, title: wanted, missing: true }] } };
     }
-    const timestamp = revision.timestamp.replace(/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)$/, '$1-$2-$3T$4:$5:$6Z');
-    const sha1 = require('crypto').createHash('sha1').update(revision.text || '', 'utf8').digest('hex');
-    return { batchcomplete: true, query: { pages: [{ pageid: page.id, ns: page.ns, title: wanted, revisions: [{ revid: revision.id, parentid: revision.parent || 0, timestamp, sha1 }] }] } };
+    const iso = entry => entry.timestamp.replace(/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)$/, '$1-$2-$3T$4:$5:$6Z');
+    const describe = entry => ({
+      revid: entry.id,
+      parentid: entry.parent || 0,
+      timestamp: iso(entry),
+      sha1: require('crypto').createHash('sha1').update(entry.text || '', 'utf8').digest('hex'),
+      user: entry.user || (entry.local ? 'WikiAdmin' : 'imported>עורך באתר')
+    });
+    const revisions = params.get('rvstart')
+      ? wiki.revisions.filter(entry => entry.page === page.id && iso(entry) <= params.get('rvstart') && iso(entry) >= params.get('rvend')).sort((a, b) => b.id - a.id)
+      : [revision];
+    return { batchcomplete: true, query: { pages: [{ pageid: page.id, ns: page.ns, title: wanted, revisions: revisions.map(describe) }] } };
   }
   if (params.get('prop') === 'revisions' && params.get('revids')) {
     const id = Number(params.get('revids'));
@@ -208,6 +223,28 @@ function localApi(url) {
     };
   }
   return null;
+}
+
+const sha1Base36 = text => BigInt(`0x${require('crypto').createHash('sha1').update(text, 'utf8').digest('hex')}`).toString(36).padStart(31, '0');
+const fullTitle = (names, page) => `${names[page.ns] ? `${names[page.ns]}:` : ''}${page.title.replace(/_/g, ' ')}`;
+
+// What edit.php does to the wiki in $FAKE_PHP_WIKI: the text it read becomes
+// the page's new current revision, by the system user
+function editInWiki(title, text, summary) {
+  const file = process.env.FAKE_PHP_WIKI;
+  const wiki = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const names = { ...NAMESPACES, ...(wiki.namespaces || {}) };
+  const page = wiki.pages.find(entry => fullTitle(names, entry) === title);
+  if (!page) {
+    console.error('Page does not exist');
+    process.exit(1);
+  }
+  const saved = wiki.editChanges ? `${text} (שונה)` : text;
+  const id = Math.max(0, ...wiki.revisions.map(revision => revision.id)) + 1;
+  const timestamp = new Date().toISOString().replace(/[-:TZ]|\.\d+/g, '');
+  wiki.revisions.push({ id, page: page.id, parent: page.latest, timestamp, local: false, user: 'Maintenance script', sha1: sha1Base36(saved), comment: summary, text: saved });
+  page.latest = id;
+  fs.writeFileSync(file, JSON.stringify(wiki));
 }
 
 // What importDump.php does to the wiki in $FAKE_PHP_WIKI, if there is one:
@@ -267,6 +304,9 @@ function runSyncScript(script, scriptArgs) {
     if (script === 'importDump' && entry.input && process.env.FAKE_PHP_FAIL_SCRIPT !== script) {
       importIntoWiki(entry.input);
     }
+    if (script === 'edit' && process.env.FAKE_PHP_FAIL_SCRIPT !== script) {
+      editInWiki(scriptArgs[scriptArgs.length - 1], entry.input || '', valueAfter('--summary') || '');
+    }
     if (process.env.FAKE_PHP_HANG_SCRIPT === script) {
       setInterval(() => {}, 1000);
       return;
@@ -294,7 +334,7 @@ function runSyncScript(script, scriptArgs) {
       console.log('Done!');
     }
   };
-  if (script === 'importDump') {
+  if (script === 'importDump' || script === 'edit') {
     process.stdin.on('data', chunk => chunks.push(chunk));
     process.stdin.on('end', finish);
   } else {
@@ -387,6 +427,24 @@ if (args[0] === '-r') {
 <input name="wpSummary" value="${escapeHtml(form.get('wpSummary'))}">
 <textarea id="wpTextbox1" name="wpTextbox1" rows="10" cols="60">${escapeHtml(form.get('wpTextbox1'))}</textarea>
 <button type="submit" name="wpSave" value="1">שמירה</button></form></body></html>`);
+      });
+      return;
+    }
+    // The pre-save transform (action=parse&onlypst, sent as a form): the text
+    // without trailing blanks, and a signature for ~~~~, as MediaWiki's
+    if (request.method === 'POST' && address.pathname === '/api.php') {
+      let body = '';
+      request.setEncoding('utf8');
+      request.on('data', chunk => { body += chunk; });
+      request.on('end', () => {
+        const form = new URLSearchParams(body);
+        response.setHeader('Content-Type', 'application/json');
+        if (form.get('action') !== 'parse' || form.get('onlypst') !== '1') {
+          response.end(JSON.stringify({ errors: [{ code: 'badrequest', text: 'Not handled by the fake' }] }));
+          return;
+        }
+        const text = form.get('text').replace(/\s+$/, '').replace(/~~~~/g, '[[משתמש:127.0.0.1|127.0.0.1]]');
+        response.end(JSON.stringify({ parse: { title: form.get('title'), text } }));
       });
       return;
     }

@@ -897,6 +897,50 @@ describe('Application window (dev mode)', function() {
       expect(kept).to.include({ status: 'conflict', localRev: 501 });
     });
 
+    it('should put the site\'s text on top when its revision is older than the local edit, and say so in the bar and the list', async function() {
+      // Older by the clock than the local edit (5 December): imported under it
+      site.pages['תל אביב'] = { revid: 9004, timestamp: '2026-12-04T09:00:00Z', text: 'תל אביב היא עיר ישנה.' };
+      await launch(env(), [RESOLVE]);
+      await startWithEdits();
+      let screen = await openScreen();
+      await screen.click('#loginBtn');
+      await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
+      await screen.click('.entry[data-title="תל אביב"]');
+      await screen.click('#resolveBtn');
+      for (let i = 0; i < 100 && await screenInfo(); i++) {
+        await page.waitForTimeout(100);
+      }
+      expect(await screenInfo()).to.be.null;
+      // The site's text, on top of the local edit, by the system user
+      const local = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
+      const top = local.revisions.find(item => item.id === local.pages.find(entry => entry.id === 5).latest);
+      expect(top).to.include({ user: 'Maintenance script', text: 'תל אביב היא עיר ישנה.', comment: 'הגרסה שבאתר (לפתרון התנגשות)' });
+      await page.waitForSelector('#wikiNotice', { state: 'visible' });
+      expect(await page.textContent('#wikiNotice')).to.include('הדף המקומי מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה וממתינה לפתרון');
+      if (SCREENS) {
+        fs.mkdirSync(SCREENS, { recursive: true });
+        await page.waitForTimeout(300);
+        const bar = await app.evaluate(async ({ BrowserWindow }) => {
+          const window = BrowserWindow.getAllWindows()[0];
+          return (await window.capturePage({ x: 0, y: 0, width: window.getContentSize()[0], height: 48 })).toPNG().toString('base64');
+        });
+        fs.writeFileSync(path.join(SCREENS, '10-site-copy-bar.png'), Buffer.from(bar, 'base64'));
+      }
+
+      // Left without saving: the edit stays a conflict, and the list says
+      // what the page shows
+      await page.click('#wikiHomeBtn');
+      await page.waitForSelector('#wikiNotice', { state: 'hidden' });
+      screen = await openScreen();
+      await screen.click('.entry[data-title="תל אביב"]');
+      await screen.waitForFunction(() => /הדף המקומי מציג כרגע את הגרסה שבאתר/.test(document.getElementById('detailLines').textContent));
+      if (SCREENS) {
+        await saveScreenshot('11-site-copy-in-the-list');
+      }
+      const kept = JSON.parse(fs.readFileSync(path.join(dataDir, 'sync-outbox.json'), 'utf8')).entries['תל אביב'];
+      expect(kept).to.include({ status: 'conflict', localRev: 501, showsSiteCopy: true });
+    });
+
     it('should rebuild a diff from its allowlist alone, whatever it holds', async function() {
       await launch(env(), [RESOLVE]);
       await startWithEdits();

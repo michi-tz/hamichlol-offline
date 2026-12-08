@@ -1419,6 +1419,17 @@ describe('Electron main process', function() {
       expect(notices.pop()).to.equal('בהתנגשות: שמרו את הדף כדי לסיים; במסך ההתנגשות, מימין הטקסט שבאתר ומשמאל הטקסט שלכם, ובכל שורה בוחרים מה יישמר');
     });
 
+    it('should say in the bar that the page shows the site\'s text when it was put on top for the resolution', async function() {
+      const outbox = require('../src/sync/outbox');
+      outbox.prepareResolution = async title => ({ title, text: 'טקסט', summary: '', editRevId: 100, againstCurrent: false, siteCopy: true });
+      outbox.scan = async () => {};
+      const window = fake.windows[0];
+      const sentBefore = window.sent.length;
+      expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
+      const notices = window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
+      expect(notices.pop()).to.equal('בהתנגשות: שמרו את הדף כדי לסיים; בתיבה העליונה הטקסט שבאתר, בתחתונה הטקסט שלכם. הדף המקומי מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה וממתינה לפתרון');
+    });
+
     it('should say why a conflict cannot be resolved now, and leave the screen open', async function() {
       const outbox = require('../src/sync/outbox');
       outbox.prepareResolution = async () => {

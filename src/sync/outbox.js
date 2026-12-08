@@ -52,6 +52,7 @@
 // Scans and uploads run one at a time.
 
 const crypto = require('crypto');
+const { Readable } = require('stream');
 const { EventEmitter } = require('events');
 const serverManager = require('../server-manager');
 const syncState = require('./state');
@@ -291,17 +292,29 @@ function isRecorded(timestamp, sha1, record) {
 // { needsChain: true } when a local revision before it is not in `chain` (the
 // 'chain' rows, by id). `anchor`: the page's last upload; `record`: what
 // sync-pages.json records for the page. `strict`: the record must have a
-// SHA-1, and it must match (for an edit whose base was unknown).
+// SHA-1, and it must match (for an edit whose base was unknown). `copy`: the
+// page's copy of a site's revision put on top here to resolve a conflict
+// (siteCopies; see bringSiteRevisionUp), which stands for that revision of
+// the site, as an anchor does; strictly, only while the record names it, by
+// its time and its SHA-1 both.
 // baseLocalRev: the local revision the base is (the anchor's, or the nearest
 // one not made here, also when it is not known to be the site's), which the
 // edit is shown against; null for a new page.
-function findBase(top, chain, anchor, record, { strict = false } = {}) {
+function findBase(top, chain, anchor, record, { strict = false, copy = null } = {}) {
   let revision = top;
   // Each local revision at most once, so a loop in the data cannot hang it
   for (let step = 0; step <= chain.size; step++) {
     const parentId = Number(revision.rev_parent_id);
     if (anchor && parentId === anchor.localRev) {
       return { base: { rev: anchor.siteRev, timestamp: anchor.siteTimestamp }, baseUnknown: false, baseLocalRev: parentId };
+    }
+    if (copy && parentId === copy.localRev) {
+      const named = Boolean(record) && record.rev === copy.siteRev && record.timestamp === copy.siteTimestamp &&
+        Boolean(record.sha1) && record.sha1 === copy.sha1;
+      if (strict && !named) {
+        return { base: null, baseUnknown: true, baseLocalRev: parentId };
+      }
+      return { base: { rev: copy.siteRev, timestamp: copy.siteTimestamp }, baseUnknown: false, baseLocalRev: parentId };
     }
     if (!parentId) {
       // Made here: a new page
@@ -379,6 +392,8 @@ async function runScan() {
   const { dismissed, merged } = outbox;
   // Given up on, and uploaded into a merge on the site, by page: { pageId: [localRev] }
   const givenUp = pageId => dismissed[String(Number(pageId))] || [];
+  // The page's copy of a site's revision, put on top to resolve a conflict
+  const copyOf = pageId => outbox.siteCopies[String(Number(pageId))] || null;
   const mergedUp = pageId => merged[String(Number(pageId))] || [];
   // Neither those uploaded as they are, nor those the user gave up on, nor
   // those the site took into a merge
@@ -454,7 +469,7 @@ async function runScan() {
   const needed = edits.filter(edit => edit.walk.kind === 'back' ||
     (['new', 'repair', 'fill', 'resolve'].includes(edit.walk.kind) &&
       findBase(edit.top, new Map(), edit.walk.kind === 'resolve' ? null : edit.anchor, edit.record,
-        { strict: ['repair', 'resolve'].includes(edit.walk.kind) }).needsChain));
+        { strict: ['repair', 'resolve'].includes(edit.walk.kind), copy: copyOf(edit.top.page_id) }).needsChain));
   const chain = new Map();
   if (needed.length > 0) {
     const more = localWiki.parseRows(await localWiki.runSql([CHAIN_MARKER, chainStatement(needed.map(edit => [edit.top.page_id, fromOf(edit)]))]));
@@ -519,7 +534,7 @@ async function runScan() {
         break;
       case 'repair': {
         Object.assign(entry, latest);
-        const found = findBase(top, chain, anchor, record, { strict: true });
+        const found = findBase(top, chain, anchor, record, { strict: true, copy: copyOf(top.page_id) });
         if (found.base) {
           Object.assign(entry, { base: found.base, baseUnknown: false, status: 'pending', conflict: null });
         }
@@ -530,7 +545,7 @@ async function runScan() {
       }
       case 'fill': {
         Object.assign(entry, latest);
-        const found = findBase(top, chain, anchor, record);
+        const found = findBase(top, chain, anchor, record, { copy: copyOf(top.page_id) });
         // Only where it is the base fixed for the edit
         const same = entry.base ? Boolean(found.base) && found.base.rev === entry.base.rev : !found.base;
         entry.baseLocalRev = same && found.baseLocalRev !== undefined ? found.baseLocalRev : null;
@@ -542,8 +557,11 @@ async function runScan() {
         // the record names now, by its time and its SHA-1 both. Then it is a
         // new edit, pending on that revision of the site, and the conflict is
         // closed. Otherwise (edited again without the import, say) the
-        // conflict stays, with the newest text.
-        const found = findBase(top, chain, null, record, { strict: true });
+        // conflict stays, with the newest text. The revision may also be the
+        // page's copy of the site's revision (siteCopies), put on top for the
+        // resolution when the import went under the edit: then it must stand
+        // for the revision the record names, by its time and SHA-1 both.
+        const found = findBase(top, chain, null, record, { strict: true, copy: copyOf(top.page_id) });
         if (found.base && found.base.rev === record.rev) {
           entry = newEntry(found);
           outbox.entries[title] = entry;
@@ -557,7 +575,7 @@ async function runScan() {
         Object.assign(entry, latest);
         break;
       default:
-        entry = newEntry(findBase(top, chain, anchor, record));
+        entry = newEntry(findBase(top, chain, anchor, record, { copy: copyOf(top.page_id) }));
         outbox.entries[title] = entry;
     }
     // An import since brought another revision of the site
@@ -592,6 +610,14 @@ async function runScan() {
     // history (localRev)
     entry.pageState = null;
     markConflict(entry, 'newerImported');
+  }
+
+  // Whether the page shows the site's text for now (its copy is on top),
+  // while the edit waits to be resolved
+  for (const entry of Object.values(outbox.entries)) {
+    const page = pages.get(entry.pageId);
+    const copy = copyOf(entry.pageId);
+    entry.showsSiteCopy = Boolean(page && copy && entry.status === 'conflict' && Number(page.rev_id) === copy.localRev);
   }
 
   forgetDismissed(outbox, pages, known, titleOf);
@@ -1170,16 +1196,21 @@ async function runPrepare(title, onProgress) {
     imported = result;
     record = syncState.readPages(dataPath())[title];
   }
-  // The site's revision must be the page's current one here: the edit page
-  // merges into the current revision
-  const outcome = await importedOutcome(imported);
-  if (outcome.status !== 'done') {
-    throw new Error(outcome.status === 'underLocal'
-      ? `${REFRESH_STATUS.underLocal}. לכן אי אפשר לפתור את ההתנגשות בטופס העריכה המקומי: אפשר להעתיק את הטקסט או לוותר על העריכה`
-      : outcome.error);
-  }
   if (!record || !record.sha1 || record.rev !== Number(imported.revision.id)) {
     throw new Error('הגרסה שיובאה לא נרשמה כגרסה של האתר');
+  }
+  // The site's revision must be the page's current one here: the edit page
+  // merges into the current revision. Older than the edit by the clock, the
+  // import put it under the edit: then its text is put on top, as a revision
+  // of its own (bringSiteRevisionUp)
+  let outcome = await importedOutcome(imported);
+  let siteCopy = false;
+  if (outcome.status === 'underLocal') {
+    const copy = await bringSiteRevisionUp(entry, record, onProgress);
+    outcome = { status: 'done', importedLocalRev: copy.localRev };
+    siteCopy = true;
+  } else if (outcome.status !== 'done') {
+    throw new Error(outcome.error);
   }
   // As the import's scans left it
   const now = entryOf();
@@ -1193,8 +1224,78 @@ async function runPrepare(title, onProgress) {
     text,
     summary: now.summary || '',
     editRevId: againstCurrent ? outcome.importedLocalRev : now.baseLocalRev,
-    againstCurrent
+    againstCurrent,
+    siteCopy
   };
+}
+
+// The local wiki's system user that edit.php saves as, and the summary of the
+// copy it saves
+const SITE_COPY_USER = 'Maintenance script';
+const SITE_COPY_SUMMARY = 'הגרסה שבאתר (לפתרון התנגשות)';
+
+// The current revision of `title` here: { revid, parentid, timestamp, sha1 (hexadecimal), user }, or null
+async function currentLocalRevision(title) {
+  const { query } = await localWiki.api({ action: 'query', prop: 'revisions', titles: title, rvprop: 'ids|timestamp|sha1|user' });
+  const page = query && query.pages && query.pages[0];
+  return (page && page.revisions && page.revisions[0]) || null;
+}
+
+function recordSiteCopy(pageId, localRev, record) {
+  const outbox = syncState.readOutbox(dataPath());
+  outbox.siteCopies[String(Number(pageId))] = { localRev, siteRev: record.rev, siteTimestamp: record.timestamp, sha1: record.sha1 };
+  syncState.writeOutbox(dataPath(), outbox);
+}
+
+// The site's revision `record` names was imported under the local edit of
+// `entry` (it is older by the clock), so the local edit page would have
+// nothing to merge with. Its text is saved on top of the page, as a new
+// revision of the local wiki's system user (edit.php), which the scan never
+// takes for the user's edit; and remembered (siteCopies, by page) as standing
+// for that revision of the site, once its SHA-1 is checked to be the site's.
+// A copy already on top (asked again, or recorded before the app stopped) is
+// taken as it is, never made twice. Resolves with { localRev }; rejects
+// (Hebrew) with nothing changed when the text cannot be copied exactly.
+async function bringSiteRevisionUp(entry, record, onProgress) {
+  const wanted = base36ToHex(record.sha1);
+  const top = await currentLocalRevision(entry.title);
+  if (!top) {
+    throw new Error('הדף לא נמצא בוויקי המקומי');
+  }
+  if (top.user === SITE_COPY_USER && top.sha1 === wanted) {
+    recordSiteCopy(entry.pageId, top.revid, record);
+    return { localRev: top.revid };
+  }
+  // The site's revision as imported here: by its time and its SHA-1
+  const { query } = await localWiki.api({
+    action: 'query', prop: 'revisions', titles: entry.title, rvprop: 'ids|timestamp|sha1',
+    rvstart: record.timestamp, rvend: record.timestamp, rvlimit: '50'
+  });
+  const page = query && query.pages && query.pages[0];
+  const imported = ((page && page.revisions) || []).find(revision => revision.timestamp === record.timestamp && revision.sha1 === wanted);
+  if (!imported) {
+    throw new Error('הגרסה שיובאה מהאתר לא נמצאה בוויקי המקומי');
+  }
+  const { text } = await localWiki.revisionText(imported.revid);
+  if (crypto.createHash('sha1').update(text, 'utf8').digest('hex') !== wanted) {
+    throw new Error('הטקסט של הגרסה שיובאה אינו הטקסט של הגרסה שבאתר');
+  }
+  // Saving may change a text (MediaWiki's pre-save transform): then it would
+  // not be the site's text, and nothing is saved
+  if (await localWiki.preSaveText(entry.title, text) !== text) {
+    throw new Error('הוויקי המקומי היה משנה את הטקסט של הגרסה שבאתר בשמירה (למשל חתימה או "subst"), ולכן אי אפשר להציג אותה מעל העריכה. אפשר להעתיק את הטקסט או לוותר על העריכה');
+  }
+  onProgress('מציג את הגרסה שבאתר בדף המקומי...');
+  await serverManager.runMaintenance('edit', ['--summary', SITE_COPY_SUMMARY, '--nocreate', entry.title], {
+    label: 'edit.php',
+    input: Readable.from([Buffer.from(text, 'utf8')])
+  });
+  const saved = await currentLocalRevision(entry.title);
+  if (!saved || saved.user !== SITE_COPY_USER || saved.sha1 !== wanted || saved.revid === top.revid) {
+    throw new Error('הגרסה שבאתר לא נשמרה בדף המקומי כפי שהיא');
+  }
+  recordSiteCopy(entry.pageId, saved.revid, record);
+  return { localRev: saved.revid };
 }
 
 function uploadBatch(items, onProgress) {
@@ -1333,5 +1434,5 @@ async function localText(title) {
 
 module.exports = {
   events, configure, scan, upload, prepareResolution, RESOLVABLE, refreshPages, retryRefreshes, describeRefresh, dismissRefresh, setRefresher, REFRESH_STATUS, discard, describeEdit, localText, getStatus, uploadAllowed, restricted, UPLOAD_ALLOWED_TITLES, EDIT_TAG, CONFLICTS,
-  _internal: { scanStatement, chainStatement, findBase, reaches, uploadAllowed, SCAN_MARKER, CHAIN_MARKER, LOCAL_ADDRESSES, SYSTEM_USERS }
+  _internal: { scanStatement, chainStatement, findBase, reaches, uploadAllowed, bringSiteRevisionUp, SCAN_MARKER, CHAIN_MARKER, LOCAL_ADDRESSES, SYSTEM_USERS }
 };

@@ -373,6 +373,10 @@ function renderDetail() {
   if (entry.lastError) {
     lines.append(element('div', 'line error', `הניסיון האחרון נכשל: ${entry.lastError.message}`));
   }
+  // The site's text was put on top for a resolution not saved yet
+  if (entry.showsSiteCopy) {
+    lines.append(element('div', 'line conflict', 'הדף המקומי מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה וממתינה לפתרון'));
+  }
   // The ways out of a conflict; never an upload over the site
   $('copyBtn').hidden = entry.uploadable;
   $('discardBtn').hidden = entry.uploadable;

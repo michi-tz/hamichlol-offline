@@ -89,6 +89,44 @@ async function api(params) {
   return json;
 }
 
+// The same, sent as a form (POST): for a text too long for an address
+async function apiPost(params) {
+  const { running, phpPort } = serverManager.getStatus();
+  if (!running || !phpPort) {
+    throw new Error('השרתים המקומיים אינם פועלים');
+  }
+  const body = new URLSearchParams({ format: 'json', formatversion: '2', errorformat: 'plaintext', ...params });
+  let response;
+  try {
+    response = await fetch(`http://127.0.0.1:${phpPort}/api.php`, {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body
+    });
+  } catch (error) {
+    throw new Error(`הוויקי המקומי אינו עונה: ${error.message}`);
+  }
+  let json;
+  try {
+    json = await response.json();
+  } catch (error) {
+    throw new Error(`תשובה לא צפויה מהוויקי המקומי (קוד ${response.status})`);
+  }
+  const errors = json.errors || (json.error ? [json.error] : []);
+  if (errors.length > 0) {
+    throw new Error(`הוויקי המקומי החזיר שגיאה: ${errors[0].text || errors[0].info || errors[0].code}`);
+  }
+  return json;
+}
+
+// What saving `text` as page `title` would store: MediaWiki's pre-save
+// transform (signatures, subst:, the pipe trick, trailing blanks at the end)
+async function preSaveText(title, text) {
+  const { parse } = await apiPost({ action: 'parse', onlypst: '1', title, contentmodel: 'wikitext', text });
+  if (!parse || typeof parse.text !== 'string') {
+    throw new Error('הוויקי המקומי לא החזיר את הטקסט כפי שיישמר');
+  }
+  return parse.text;
+}
+
 // The names of the local wiki's namespaces, by number ('' for the main one).
 // The local wiki is set up with the site's names (wiki-settings.js), so a
 // title made of them is the title the site, and its exports, give the page.
@@ -120,4 +158,4 @@ async function compare(fromRev, toRev) {
   return answer.body;
 }
 
-module.exports = { runSql, parseRows, sqlString, fromHex, isoTimestamp, api, namespaceNames, revisionText, compare };
+module.exports = { runSql, parseRows, sqlString, fromHex, isoTimestamp, api, apiPost, preSaveText, namespaceNames, revisionText, compare };

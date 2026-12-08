@@ -28,6 +28,8 @@
 //                          the edit is shown against), includesDiscarded,
 //                        afterMerge, sentUnconfirmed (an earlier revision of
 //                          the edit was sent, and no answer came),
+//                        showsSiteCopy (the page's current revision here is
+//                          its copy of the site's revision, below),
 //                        lastError, firstSeen } },
 //                      anchors: { "<title>": { localRev, siteRev, siteTimestamp } },
 //                      dismissed: { "<pageId>": [localRev, ...] } (local
@@ -40,7 +42,12 @@
 //                        otherChange, warning, status ('pending' | 'done' |
 //                        'underLocal' | 'deleted'), error, importedLocalRev, at } }
 //                        (the uploads the site merged, and the import of their
-//                        page from the site: outbox.refreshPages) }
+//                        page from the site: outbox.refreshPages),
+//                      siteCopies: { "<pageId>": { localRev, siteRev,
+//                        siteTimestamp, sha1 } } (a revision of the site's
+//                        text saved here on top of a local edit, for resolving
+//                        its conflict, and the revision of the site it stands
+//                        for: outbox.bringSiteRevisionUp) }
 //
 // All are written aside and renamed, so a crash never leaves half a file.
 
@@ -150,15 +157,17 @@ function setPageRevision(dataPath, title, rev, timestamp) {
 }
 
 function emptyOutbox() {
-  return { entries: {}, anchors: {}, dismissed: {}, merged: {}, refreshes: {} };
+  return { entries: {}, anchors: {}, dismissed: {}, merged: {}, refreshes: {}, siteCopies: {} };
 }
 
 function readOutbox(dataPath) {
   const outbox = { ...emptyOutbox(), ...readJson(path.join(dataPath, OUTBOX_FILE), emptyOutbox) };
   outbox.dismissed = dismissedByPage(outbox.dismissed);
   outbox.merged = dismissedByPage(outbox.merged);
-  if (!outbox.refreshes || typeof outbox.refreshes !== 'object' || Array.isArray(outbox.refreshes)) {
-    outbox.refreshes = {};
+  for (const key of ['refreshes', 'siteCopies']) {
+    if (!outbox[key] || typeof outbox[key] !== 'object' || Array.isArray(outbox[key])) {
+      outbox[key] = {};
+    }
   }
   return outbox;
 }

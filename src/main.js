@@ -83,6 +83,9 @@ let resolving = null;
 const RESOLVE_NOTICE = 'שמרו את הדף כדי לסיים; בתיבה העליונה הטקסט שבאתר, בתחתונה הטקסט שלכם';
 // TwoColConflict's screen: two columns, the site's on the right (RTL), and a choice per row
 const RESOLVE_NOTICE_TWO_COLUMNS = 'שמרו את הדף כדי לסיים; במסך ההתנגשות, מימין הטקסט שבאתר ומשמאל הטקסט שלכם, ובכל שורה בוחרים מה יישמר';
+// When the site's text was put on top of the page for the resolution (the
+// site's revision is older than the edit): what the page shows until it is saved
+const RESOLVE_NOTICE_SITE_COPY = 'הדף המקומי מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה וממתינה לפתרון';
 const RESOLVE_NOTICE_UNKNOWN = 'לא ידוע על איזו גרסה נעשתה העריכה, ולכן ההבדלים שמוצגים הם מה שיישמר במקום הטקסט שבאתר. שמרו את הדף כדי לסיים';
 
 // What the bar shows of the wiki: the page, and the guidance while a conflict
@@ -93,7 +96,7 @@ function wikiInfo() {
     return info;
   }
   const guidance = resolving.againstCurrent ? RESOLVE_NOTICE_UNKNOWN : resolving.twoColumns ? RESOLVE_NOTICE_TWO_COLUMNS : RESOLVE_NOTICE;
-  return { ...info, notice: `${resolving.title}: ${guidance}` };
+  return { ...info, notice: `${resolving.title}: ${guidance}${resolving.siteCopy ? `. ${RESOLVE_NOTICE_SITE_COPY}` : ''}` };
 }
 
 // Whether `url` is the edit page (as a submitted form) of `title`
@@ -779,6 +782,7 @@ async function resolveFromScreen(value) {
   resolving = {
     title,
     againstCurrent: prepared.againstCurrent,
+    siteCopy: Boolean(prepared.siteCopy),
     twoColumns: wikiSettings.loadsDownloadedExtension(getPaths().mediaWikiPath, 'TwoColConflict'),
     seenForm: false
   };
