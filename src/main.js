@@ -38,7 +38,7 @@ const panel = { open: false, tab: 'alert' };
 // The screen of the local edits waiting to be uploaded: whether it is open,
 // whether an upload it started runs, and how the last one went
 // ({ "<title>": result }, see outbox.upload; error: why it did not start)
-const outboxScreen = { open: false, uploading: false, results: null, error: null };
+const outboxScreen = { open: false, uploading: false, resolving: null, results: null, error: null };
 // Whether the servers were running at the last update, to notice a crash
 let serversWereRunning = false;
 
@@ -70,9 +70,59 @@ const outboxView = new OverlayView({
 const wikiView = new WikiView({
   onChange: () => {
     updateWindowTitle();
-    sendToPage('wiki-changed', wikiView.describe());
-  }
+    sendToPage('wiki-changed', wikiInfo());
+  },
+  onNavigate: url => resolutionNavigated(url)
 });
+
+// A conflict being resolved in the wiki's own edit page (see
+// resolveFromScreen): { title, againstCurrent, seenForm }, or null
+let resolving = null;
+
+const RESOLVE_NOTICE = 'שמרו את הדף כדי לסיים; בתיבה העליונה הטקסט שבאתר, בתחתונה הטקסט שלכם';
+const RESOLVE_NOTICE_UNKNOWN = 'לא ידוע על איזו גרסה נעשתה העריכה, ולכן ההבדלים שמוצגים הם מה שיישמר במקום הטקסט שבאתר. שמרו את הדף כדי לסיים';
+
+// What the bar shows of the wiki: the page, and the guidance while a conflict
+// is resolved
+function wikiInfo() {
+  const info = wikiView.describe();
+  return resolving ? { ...info, notice: `${resolving.title}: ${resolving.againstCurrent ? RESOLVE_NOTICE_UNKNOWN : RESOLVE_NOTICE}` } : info;
+}
+
+// Whether `url` is the edit page (as a submitted form) of `title`
+function isEditFormOf(url, title) {
+  try {
+    const { searchParams } = new URL(url);
+    return searchParams.get('action') === 'submit' && String(searchParams.get('title') || '').replace(/_/g, ' ') === title;
+  } catch (error) {
+    return false;
+  }
+}
+
+// The resolution ends when the wiki leaves the edit page: saved (MediaWiki
+// shows the page), or left without saving. A scan then finds what became of
+// the edit; leaving without saving changes nothing.
+function resolutionNavigated(url) {
+  if (!resolving) {
+    return;
+  }
+  if (isEditFormOf(url, resolving.title)) {
+    resolving.seenForm = true;
+    return;
+  }
+  if (resolving.seenForm) {
+    endResolution();
+  }
+}
+
+function endResolution() {
+  if (!resolving) {
+    return;
+  }
+  resolving = null;
+  sendToPage('wiki-changed', wikiInfo());
+  outbox.scan().catch(error => console.error('Looking for local edits failed:', error.message));
+}
 
 // Hebrew user interface for what Chromium draws itself: the menu bar (right to
 // left), context menus, dialogs and form validation messages
@@ -336,6 +386,7 @@ function syncState() {
     wikiView.show(mainWindow, status.phpPort);
   } else {
     wikiView.hide();
+    resolving = null;
   }
   // The screen of the local edits goes with the wiki: over the app page it
   // would hide the buttons that start the servers again
@@ -606,6 +657,7 @@ function outboxScreenState() {
     allowedTitles: outbox.UPLOAD_ALLOWED_TITLES,
     uploading: outboxScreen.uploading,
     refreshing: status.refreshing,
+    resolving: outboxScreen.resolving,
     results: outboxScreen.results,
     error: outboxScreen.error
   };
@@ -675,6 +727,65 @@ function entryTitle(value) {
 
 function invalidTitle() {
   return { success: false, error: 'אין בדף הזה עריכה מקומית שממתינה להעלאה' };
+}
+
+// MediaWiki's check that the form came through as Unicode (EditPage::UNICODE_CHECK)
+const UNICODE_CHECK = 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ';
+
+// Resolve the conflict of an edit in the local wiki's own edit page, as the
+// user asks (decided 8 December 2026): the site's current revision is brought
+// here (outbox.prepareResolution), then the screen closes and the wiki shows
+// the edit page of the title, sent as a form: the edit's text, its summary,
+// the local revision it was made on (editRevId; never wpEdittime, which
+// MediaWiki does not move on after a conflict) and "show changes" (wpDiff,
+// which needs no edit token; the page that comes back has the user's own).
+// Saved there, MediaWiki merges it into the site's revision, or shows its
+// conflict screen. Tried against a real local MediaWiki 1.46.2.
+async function resolveFromScreen(value) {
+  const title = entryTitle(value);
+  if (!title) {
+    return invalidTitle();
+  }
+  const entry = outbox.getStatus().entries.find(item => item.title === title);
+  if (!entry.resolvable) {
+    return { success: false, error: 'את ההתנגשות הזו אי אפשר לפתור בטופס העריכה המקומי' };
+  }
+  if (outboxScreen.uploading || outboxScreen.resolving || outbox.getStatus().refreshing) {
+    return { success: false, error: 'העלאה או ייבוא אחרים עדיין מתבצעים' };
+  }
+  outboxScreen.resolving = title;
+  sendOutbox();
+  let prepared;
+  try {
+    prepared = await outbox.prepareResolution(title);
+  } catch (error) {
+    return { success: false, error: error.message };
+  } finally {
+    outboxScreen.resolving = null;
+    sendOutbox();
+  }
+  if (!wikiView.isShown()) {
+    return { success: false, error: 'הוויקי אינו מוצג' };
+  }
+  closeOutbox({ refocus: false });
+  resolving = { title, againstCurrent: prepared.againstCurrent, seenForm: false };
+  sendToPage('wiki-changed', wikiInfo());
+  try {
+    await wikiView.openEditForm(title, {
+      wpTextbox1: prepared.text,
+      wpSummary: prepared.summary,
+      editRevId: String(prepared.editRevId),
+      wpDiff: '1',
+      wpUltimateParam: '1',
+      wpUnicodeCheck: UNICODE_CHECK
+    });
+  } catch (error) {
+    resolving = null;
+    sendToPage('wiki-changed', wikiInfo());
+    return { success: false, error: `לא הצלחתי לפתוח את טופס העריכה: ${error.message}` };
+  }
+  wikiView.focus();
+  return { success: true };
 }
 
 // Upload the edits the user chose, after asking: `chosen` is
@@ -1039,7 +1150,7 @@ ipcMain.handle('wiki-navigate', (event, where) => {
   if (!outboxScreen.open) {
     wikiView.focus();
   }
-  return wikiView.describe();
+  return wikiInfo();
 });
 
 // The screen of the local edits waiting to be uploaded (opened from the menu).
@@ -1061,6 +1172,7 @@ handleFrom(outboxPage, 'outbox-describe', async (event, value) => {
 });
 handleFrom(outboxPage, 'outbox-upload', (event, chosen) => uploadFromScreen(chosen));
 handleFrom(outboxPage, 'outbox-discard', (event, title) => discardFromScreen(title));
+handleFrom(outboxPage, 'outbox-resolve', (event, title) => resolveFromScreen(title));
 handleFrom(outboxPage, 'outbox-refresh', (event, title) => refreshFromScreen(title));
 handleFrom(outboxPage, 'outbox-refresh-diff', async (event, value) => {
   const record = refreshRecord(value);

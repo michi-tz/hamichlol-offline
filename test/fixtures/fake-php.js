@@ -366,7 +366,30 @@ if (args[0] === '-r') {
     process.exit(1);
   }
   const [host, port] = valueAfter('-S').split(':');
+  const escapeHtml = text => String(text).replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`);
   http.createServer((request, response) => {
+    const address = new URL(request.url, 'http://127.0.0.1');
+    // The edit page, as a submitted form shows it (a minimal stand-in for
+    // MediaWiki's): the text in its box, the fields it came with
+    if (request.method === 'POST' && address.pathname === '/index.php' && address.searchParams.get('action') === 'submit') {
+      let body = '';
+      request.setEncoding('utf8');
+      request.on('data', chunk => { body += chunk; });
+      request.on('end', () => {
+        const form = new URLSearchParams(body);
+        response.setHeader('Content-Type', 'text/html; charset=utf-8');
+        response.end(`<!DOCTYPE html><html dir="rtl" lang="he"><head><meta charset="utf-8"><title>עריכת הדף "${escapeHtml(address.searchParams.get('title'))}"</title></head>
+<body style="font-family: Arial; padding: 16px"><h1>עריכת הדף "${escapeHtml(address.searchParams.get('title'))}"</h1>
+<form id="editform" method="post" action="/index.php?title=${encodeURIComponent(address.searchParams.get('title'))}&amp;action=submit">
+<input type="hidden" name="editRevId" value="${escapeHtml(form.get('editRevId'))}">
+<input type="hidden" name="wpDiff" value="${escapeHtml(form.get('wpDiff'))}">
+<input type="hidden" name="wpUnicodeCheck" value="${escapeHtml(form.get('wpUnicodeCheck'))}">
+<input name="wpSummary" value="${escapeHtml(form.get('wpSummary'))}">
+<textarea id="wpTextbox1" name="wpTextbox1" rows="10" cols="60">${escapeHtml(form.get('wpTextbox1'))}</textarea>
+<button type="submit" name="wpSave" value="1">שמירה</button></form></body></html>`);
+      });
+      return;
+    }
     response.setHeader('Content-Type', 'application/json');
     const answer = localApi(new URL(request.url, 'http://127.0.0.1'));
     if (answer) {

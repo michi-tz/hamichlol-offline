@@ -65,7 +65,8 @@ class FakeWebContents extends EventEmitter {
     return Promise.resolve();
   }
 
-  loadURL(url) {
+  loadURL(url, options) {
+    this.loads = [...(this.loads || []), { url, options }];
     this.history = this.history.slice(0, this.historyIndex + 1).concat(url);
     this.historyIndex = this.history.length - 1;
     this.url = url;
@@ -1149,7 +1150,7 @@ describe('Electron main process', function() {
 
     it('should take requests on its channels from its own page alone', async function() {
       const strangers = [fake.windows[0].webContents, wikiContents(), new FakeWebContents({}), undefined];
-      for (const channel of ['hide-outbox', 'outbox-state', 'outbox-scan', 'outbox-describe', 'outbox-upload', 'outbox-discard', 'outbox-refresh', 'outbox-refresh-diff', 'outbox-refresh-dismiss', 'outbox-copy', 'outbox-open-site', 'outbox-login']) {
+      for (const channel of ['hide-outbox', 'outbox-state', 'outbox-scan', 'outbox-describe', 'outbox-upload', 'outbox-discard', 'outbox-refresh', 'outbox-refresh-diff', 'outbox-refresh-dismiss', 'outbox-resolve', 'outbox-copy', 'outbox-open-site', 'outbox-login']) {
         for (const sender of strangers) {
           const error = await Promise.resolve().then(() => fake.handlers[channel]({ sender }, 'בהתנגשות')).then(() => null, e => e);
           expect(error, channel).to.be.an('error');
@@ -1335,6 +1336,74 @@ describe('Electron main process', function() {
       expect(await invoke('outbox-refresh-dismiss', 'ירושלים')).to.deep.equal({ success: true });
       state = await invoke('outbox-state');
       expect(state.status.refreshes.map(item => item.title)).to.deep.equal([EXPERIMENTS]);
+    });
+
+    it('should resolve a conflict in the wiki\'s own edit page: the form sent by POST, the screen closed, the guidance in the bar', async function() {
+      const outbox = require('../src/sync/outbox');
+      const prepared = [];
+      outbox.prepareResolution = async title => {
+        prepared.push(title);
+        expect((await invoke('outbox-state')).resolving).to.equal(title);
+        return { title, text: 'הטקסט שלי & עוד=דבר', summary: 'תקציר', editRevId: 100, againstCurrent: false };
+      };
+      const scans = [];
+      outbox.scan = async () => {
+        scans.push('scan');
+      };
+      // Only a conflict that can be resolved so, of the list
+      for (const value of [undefined, null, 7, ['בהתנגשות'], 'לא קיים', '__proto__', 'ירושלים']) {
+        expect(await invoke('outbox-resolve', value), JSON.stringify(value)).to.include({ success: false });
+      }
+      expect(prepared).to.deep.equal([]);
+
+      const window = fake.windows[0];
+      const sentBefore = window.sent.length;
+      expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
+      expect(prepared).to.deep.equal(['בהתנגשות']);
+      // The screen is closed, the wiki shows the edit page, sent as a form
+      expect(view()).to.be.undefined;
+      const contents = wikiContents();
+      const load = contents.loads[contents.loads.length - 1];
+      const port = new URL(load.url).port;
+      expect(load.url).to.equal(`http://127.0.0.1:${port}/index.php?title=${encodeURIComponent('בהתנגשות').replace(/%20/g, '+')}&action=submit`);
+      expect(load.url).to.not.include(encodeURIComponent('הטקסט שלי'));
+      expect(load.options.extraHeaders).to.equal('Content-Type: application/x-www-form-urlencoded');
+      const fields = Object.fromEntries(new URLSearchParams(Buffer.from(load.options.postData[0].bytes).toString('utf8')));
+      expect(fields).to.deep.equal({
+        wpTextbox1: 'הטקסט שלי & עוד=דבר',
+        wpSummary: 'תקציר',
+        editRevId: '100',
+        wpDiff: '1',
+        wpUltimateParam: '1',
+        wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ'
+      });
+      expect(fields).to.not.have.property('wpEdittime');
+      // The guidance, in the bar
+      const notices = () => window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
+      expect(notices().pop()).to.equal('בהתנגשות: שמרו את הדף כדי לסיים; בתיבה העליונה הטקסט שבאתר, בתחתונה הטקסט שלכם');
+      expect(await invoke('wiki-navigate', 'none')).to.have.property('notice');
+
+      // The conflict screen comes back to the same page (a save that did not
+      // merge): still resolving
+      contents.loadURL(`http://127.0.0.1:${port}/index.php?title=${encodeURIComponent('בהתנגשות')}&action=submit`);
+      expect(notices().pop()).to.be.a('string');
+      expect(scans).to.deep.equal([]);
+      // Saved: MediaWiki shows the page. The guidance goes, and a scan looks
+      // at what became of the edit
+      contents.loadURL(`http://127.0.0.1:${port}/index.php/${encodeURIComponent('בהתנגשות')}`);
+      expect(notices().pop()).to.be.undefined;
+      expect(scans).to.deep.equal(['scan']);
+    });
+
+    it('should say why a conflict cannot be resolved now, and leave the screen open', async function() {
+      const outbox = require('../src/sync/outbox');
+      outbox.prepareResolution = async () => {
+        throw new Error('לא הצלחתי לייבא את הדף מהאתר: אין חיבור');
+      };
+      expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: false, error: 'לא הצלחתי לייבא את הדף מהאתר: אין חיבור' });
+      expect(view()).to.not.be.undefined;
+      expect((await invoke('outbox-state')).resolving).to.be.null;
+      expect(wikiContents().loads.filter(load => load.options)).to.deep.equal([]);
     });
 
     it('should open the page on the site in the system browser', async function() {

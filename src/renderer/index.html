@@ -588,6 +588,21 @@
       padding: 0 6px;
     }
 
+    /* While a conflict is resolved in the wiki's edit page: what to do there */
+    .bar-notice {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 13px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      background: #fef3e2;
+      color: #92400e;
+    }
+    .bar-notice[hidden] { display: none; }
+
     .bar-status {
       display: flex;
       align-items: center;
@@ -724,6 +739,7 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11l8-7 8 7"/><path d="M6 9.5V20h12V9.5"/></svg>
     </button>
     <div class="bar-title" id="wikiTitle"></div>
+    <div class="bar-notice" id="wikiNotice" role="status" hidden></div>
     <div class="bar-status running" id="serversIndicator" role="status">
       <span class="dot" aria-hidden="true"></span>
       <span class="spinner" aria-hidden="true"></span>
@@ -1199,8 +1215,16 @@
     });
 
     // The page shown in the wiki
+    const wikiNotice = document.getElementById('wikiNotice');
     function showWikiPage(info) {
       wikiTitle.textContent = info && info.title ? info.title : '';
+      // A conflict resolved in the wiki's edit page: the guidance in place of
+      // the title (text only)
+      const notice = info && typeof info.notice === 'string' ? info.notice : '';
+      wikiNotice.textContent = notice;
+      wikiNotice.title = notice;
+      wikiNotice.hidden = !notice;
+      wikiTitle.hidden = Boolean(notice);
       wikiButtons.back.disabled = !(info && info.canGoBack);
       wikiButtons.forward.disabled = !(info && info.canGoForward);
     }

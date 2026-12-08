@@ -803,6 +803,77 @@ describe('Application window (dev mode)', function() {
       await screen.waitForSelector('#mergedBox', { state: 'hidden' });
     });
 
+    it('should resolve a conflict in the wiki\'s own edit page: the screen closes, the form has the text, the bar says what to do', async function() {
+      // The page changed on the site since: its current revision is newer
+      // than the local edit, so it can be the current one here
+      site.pages['תל אביב'] = { revid: 9005, timestamp: '2026-12-06T09:00:00Z', text: 'תל אביב היא עיר גדולה.' };
+      await launch(env(), [RESOLVE]);
+      await startWithEdits();
+      const screen = await openScreen();
+      await screen.click('#loginBtn');
+      await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
+      await screen.click('.entry[data-title="תל אביב"]');
+      await screen.waitForSelector('#resolveBtn', { state: 'visible' });
+      expect(await screen.textContent('#detailLines')).to.include('טופס העריכה של הוויקי המקומי');
+      if (SCREENS) {
+        await saveScreenshot('7-conflict-resolve-button');
+      }
+      // Ones that cannot be resolved so have no button (none here): the
+      // resolvable one has it
+      await screen.click('#resolveBtn');
+      for (let i = 0; i < 100 && await screenInfo(); i++) {
+        await page.waitForTimeout(100);
+      }
+      expect(await screenInfo()).to.be.null;
+      // The site's revision was asked for and imported
+      expect(site.requests.filter(request => request.params.export === '1').map(request => request.params.titles)).to.deep.equal(['תל אביב']);
+
+      // The wiki shows the edit page, sent by POST, with the edit's text
+      const wikiPage = async () => app.evaluate(async ({ BrowserWindow, WebContentsView }) => {
+        const view = BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
+          child.webContents.getURL().startsWith('http://127.0.0.1:'));
+        return view ? {
+          url: view.webContents.getURL(),
+          text: await view.webContents.executeJavaScript("document.getElementById('wpTextbox1') ? document.getElementById('wpTextbox1').value : null"),
+          editRevId: await view.webContents.executeJavaScript("document.querySelector('input[name=editRevId]') ? document.querySelector('input[name=editRevId]').value : null")
+        } : null;
+      });
+      let shown = null;
+      for (let i = 0; i < 100 && !(shown && shown.text); i++) {
+        await page.waitForTimeout(100);
+        shown = await wikiPage();
+      }
+      expect(shown.text).to.equal('תל אביב-יפו היא עיר בחוף הים.');
+      expect(shown.url).to.match(/action=submit$/);
+      expect(shown.url).to.not.include(encodeURIComponent('תל אביב-יפו'));
+      // Its base is not known: against the revision imported now
+      const local = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
+      expect(shown.editRevId).to.equal(String(local.pages.find(item => item.id === 5).latest));
+      // The guidance, in the bar, in place of the title
+      await page.waitForSelector('#wikiNotice', { state: 'visible' });
+      expect(await page.textContent('#wikiNotice')).to.equal('תל אביב: לא ידוע על איזו גרסה נעשתה העריכה, ולכן ההבדלים שמוצגים הם מה שיישמר במקום הטקסט שבאתר. שמרו את הדף כדי לסיים');
+      expect(await page.isVisible('#wikiTitle')).to.be.false;
+      if (SCREENS) {
+        fs.mkdirSync(SCREENS, { recursive: true });
+        await page.waitForTimeout(300);
+        // The bar (the app's page), and the wiki's view below it
+        const [bar, wiki] = await app.evaluate(async ({ BrowserWindow, WebContentsView }) => {
+          const window = BrowserWindow.getAllWindows()[0];
+          const view = window.contentView.children.find(child => child instanceof WebContentsView && child.webContents.getURL().startsWith('http://127.0.0.1:'));
+          return [(await window.capturePage({ x: 0, y: 0, width: window.getContentSize()[0], height: 48 })).toPNG().toString('base64'),
+            (await view.webContents.capturePage()).toPNG().toString('base64')];
+        });
+        fs.writeFileSync(path.join(SCREENS, '8-resolve-bar.png'), Buffer.from(bar, 'base64'));
+        fs.writeFileSync(path.join(SCREENS, '9-resolve-edit-page.png'), Buffer.from(wiki, 'base64'));
+      }
+
+      // Left without saving: the guidance goes, the edit stays a conflict
+      await page.click('#wikiHomeBtn');
+      await page.waitForSelector('#wikiNotice', { state: 'hidden' });
+      const kept = JSON.parse(fs.readFileSync(path.join(dataDir, 'sync-outbox.json'), 'utf8')).entries['תל אביב'];
+      expect(kept).to.include({ status: 'conflict', localRev: 501 });
+    });
+
     it('should rebuild a diff from its allowlist alone, whatever it holds', async function() {
       await launch(env(), [RESOLVE]);
       await startWithEdits();

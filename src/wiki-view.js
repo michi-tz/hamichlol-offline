@@ -77,11 +77,13 @@ function errorPage(homeUrl, description) {
 
 class WikiView {
   // `onChange` is called when the page shown in the view changes (title, history)
-  constructor({ onChange = () => {} } = {}) {
+  // `onNavigate(url)` when the main frame has gone to another page
+  constructor({ onChange = () => {}, onNavigate = () => {} } = {}) {
     this.window = null;
     this.view = null;
     this.port = null;
     this.onChange = onChange;
+    this.onNavigate = onNavigate;
     this.layout = this.layout.bind(this);
   }
 
@@ -152,6 +154,11 @@ class WikiView {
     for (const event of ['page-title-updated', 'did-navigate', 'did-navigate-in-page']) {
       contents.on(event, () => this.onChange());
     }
+    contents.on('did-navigate', () => {
+      if (this.view === view) {
+        this.onNavigate(contents.getURL());
+      }
+    });
 
     view.setBackgroundColor('#ffffff');
     window.contentView.addChildView(view);
@@ -194,6 +201,25 @@ class WikiView {
     }
     const [width, height] = this.window.getContentSize();
     this.view.setBounds({ x: 0, y: WIKI_BAR_HEIGHT, width, height: Math.max(0, height - WIKI_BAR_HEIGHT) });
+  }
+
+  // The local wiki's edit page of `title`, sent `fields` (a form, by POST, in
+  // the view's own session): the edit page as a submitted form shows it.
+  // Only to this computer's wiki; the text never goes in the address.
+  // Resolves when the page has loaded; rejects when it could not.
+  openEditForm(title, fields) {
+    if (!this.view) {
+      return Promise.reject(new Error('הוויקי אינו מוצג'));
+    }
+    const url = `${this.homeUrl()}index.php?${new URLSearchParams({ title, action: 'submit' })}`;
+    if (!isWikiUrl(url, this.port)) {
+      return Promise.reject(new Error('כתובת שאינה של הוויקי המקומי'));
+    }
+    const body = new URLSearchParams(fields).toString();
+    return this.view.webContents.loadURL(url, {
+      postData: [{ type: 'rawData', bytes: Buffer.from(body, 'utf8') }],
+      extraHeaders: 'Content-Type: application/x-www-form-urlencoded'
+    });
   }
 
   // Navigation for the menu and the bar

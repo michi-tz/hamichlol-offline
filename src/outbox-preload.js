@@ -12,6 +12,8 @@ contextBridge.exposeInMainWorld('outboxApi', {
   // [{ title, localRev }]: the revisions the screen showed
   upload: chosen => ipcRenderer.invoke('outbox-upload', chosen),
   discard: title => ipcRenderer.invoke('outbox-discard', title),
+  // Resolve a conflict in the local wiki's own edit page
+  resolve: title => ipcRenderer.invoke('outbox-resolve', title),
   // The uploads the site merged (status.refreshes): import the page again
   // from the site, show the site's text against what was sent, take it off
   // the list

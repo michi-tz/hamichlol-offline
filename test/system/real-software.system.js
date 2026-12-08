@@ -734,6 +734,173 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     expect(latest.revid).to.equal(merged.newrevid);
   });
 
+  // A conflict resolved in the local wiki's own edit page (8 December 2026),
+  // the whole loop without the site: an import stands for the site. The base
+  // imported, a local edit on it (a conflict, as the site would answer), a
+  // newer revision of the site imported over it; then the edit page sent as
+  // main.js sends it (resolveFromScreen), saved from the form that comes back,
+  // and the scan takes the result for a new edit on the imported revision.
+  // With changes that overlap (the conflict screen), changes a line apart
+  // (merged at once), and the same without diff3 (the conflict screen).
+  it('should resolve a conflict in the local edit page, and take the result for an edit on the site\'s revision', async function() {
+    const syncPackages = require('../../src/sync/packages');
+    const syncState = require('../../src/sync/state');
+    const outbox = require('../../src/sync/outbox');
+    const index = `http://127.0.0.1:${ports.phpPort}/index.php`;
+    const jar = new Map();
+    const keep = response => {
+      for (const cookie of response.headers.getSetCookie()) {
+        const [pair] = cookie.split(';');
+        const at = pair.indexOf('=');
+        jar.set(pair.slice(0, at), pair.slice(at + 1));
+      }
+    };
+    const cookies = () => [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
+    const apiAs = async (params, method = 'POST') => {
+      const body = new URLSearchParams({ format: 'json', formatversion: '2', ...params });
+      const response = await fetch(method === 'GET' ? `http://127.0.0.1:${ports.phpPort}/api.php?${body}` : `http://127.0.0.1:${ports.phpPort}/api.php`, {
+        method, headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: cookies() }, body: method === 'GET' ? undefined : body
+      });
+      keep(response);
+      return response.json();
+    };
+    // A form sent to the edit page: { status, html }
+    const submit = async (title, fields) => {
+      const response = await fetch(`${index}?${new URLSearchParams({ title, action: 'submit' })}`, {
+        method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: cookies() }, body: new URLSearchParams(fields)
+      });
+      keep(response);
+      return { status: response.status, html: await response.text() };
+    };
+    const decode = text => text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&amp;/g, '&');
+    // What the edit form holds, as a browser would send it on "save"
+    const formOf = html => {
+      const form = (/<form[^>]*id=["']editform["'][\s\S]*?<\/form>/.exec(html) || [''])[0];
+      const fields = {};
+      for (const [tag] of form.matchAll(/<input[^>]*>/g)) {
+        const attribute = name => {
+          const found = new RegExp(`\\s${name}=(?:"([^"]*)"|'([^']*)')`).exec(tag);
+          return found ? decode(found[1] !== undefined ? found[1] : found[2]) : null;
+        };
+        const type = attribute('type') || 'text';
+        if (attribute('name') && (['hidden', 'text'].includes(type) || (type === 'checkbox' && /\schecked/.test(tag)))) {
+          fields[attribute('name')] = attribute('value') || '';
+        }
+      }
+      for (const [, name, text] of form.matchAll(/<textarea[^>]*name=["']([^"']*)["'][^>]*>([\s\S]*?)<\/textarea>/g)) {
+        fields[name] = decode(text).replace(/^\n/, '');
+      }
+      return { found: Boolean(form), fields, conflict: /id=["']wpTextbox2["']/.test(html) };
+    };
+    const { logintoken } = (await apiAs({ action: 'query', meta: 'tokens', type: 'login' }, 'GET')).query.tokens;
+    expect((await apiAs({ action: 'clientlogin', username: CONFIG.adminUser, password: CONFIG.adminPassword, logintoken, loginreturnurl: `${index}` })).clientlogin.status).to.equal('PASS');
+    const { csrftoken } = (await apiAs({ action: 'query', meta: 'tokens' }, 'GET')).query.tokens;
+
+    const LINES = ['שורה א', 'שורה ב', 'שורה ג', 'שורה ד', 'שורה ה'];
+    const lines = (...changes) => LINES.map((line, i) => changes[i] || line).join('\n');
+    const escape = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    let nextRev = 95000;
+    // The "site's" revision `text` of `title`, imported
+    const importRevision = async (title, pageId, timestamp, text) => {
+      nextRev += 1;
+      const file = path.join(dataDir, `פתרון-${nextRev}.xml`);
+      fs.writeFileSync(file, `<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0.11" xml:lang="he">
+  <siteinfo><sitename>המכלול</sitename><dbname>hamichlol_main-mw_</dbname>
+    <base>https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99</base>
+    <generator>MediaWiki ${getStatus().tools.mediawiki.version}</generator><case>first-letter</case></siteinfo>
+  <page><title>${escape(title)}</title><ns>0</ns><id>${pageId}</id>
+    <revision><id>${nextRev}</id><timestamp>${timestamp}</timestamp>
+      <contributor><username>עורך באתר</username><id>77</id></contributor><comment>מהאתר</comment>
+      <model>wikitext</model><format>text/x-wiki</format>
+      <text xml:space="preserve">${escape(text)}</text><sha1>${sha1Base36(text)}</sha1></revision></page>
+</mediawiki>
+`);
+      await syncPackages.importExportFile(file);
+      return nextRev;
+    };
+    const topOf = async title => (await apiAs({ action: 'query', prop: 'revisions', titles: title, rvprop: 'ids|content|user', rvslots: 'main' }, 'GET')).query.pages[0].revisions[0];
+    const entryOf = title => syncState.readOutbox(dataDir).entries[title];
+
+    // One page through the loop: `mine` the local edit, `theirs` the site's
+    // newer revision. Resolves with the form that came back from "save".
+    async function conflictOn(title, pageId, mine, theirs) {
+      await importRevision(title, pageId, '2026-01-01T10:00:00Z', lines());
+      const base = (await topOf(title)).revid;
+      const edit = await apiAs({ action: 'edit', title, text: mine, summary: 'עריכה מקומית', token: csrftoken });
+      expect(edit.edit, JSON.stringify(edit)).to.include({ result: 'Success' });
+      await outbox.scan();
+      expect(entryOf(title)).to.include({ status: 'pending', baseLocalRev: base });
+      // The site answered editconflict
+      const kept = syncState.readOutbox(dataDir);
+      Object.assign(kept.entries[title], { status: 'conflict', conflict: 'changedOnSite' });
+      syncState.writeOutbox(dataDir, kept);
+      // Its newer revision, imported: the page's current one here
+      const siteRev = await importRevision(title, pageId, '2030-01-01T10:00:00Z', theirs);
+      const imported = await topOf(title);
+      expect(imported.slots.main.content).to.equal(theirs);
+      await outbox.scan();
+      expect(entryOf(title)).to.include({ status: 'conflict', conflict: 'changedOnSite' });
+
+      // The edit page, sent as main.js sends it
+      const shown = await submit(title, {
+        wpTextbox1: mine, wpSummary: 'עריכה מקומית', editRevId: String(base), wpDiff: '1', wpUltimateParam: '1', wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ'
+      });
+      expect(shown.status).to.equal(200);
+      const form = formOf(shown.html);
+      expect(form.found, shown.html.slice(0, 500)).to.be.true;
+      // The text, the base, the user's token, the summary; no edit time
+      expect(form.fields.wpTextbox1.replace(/\n$/, '')).to.equal(mine);
+      expect(form.fields).to.include({ editRevId: String(base), wpSummary: 'עריכה מקומית' });
+      expect(form.fields.wpEditToken).to.match(/[0-9a-f]{32,}\+\\$/);
+      expect(form.fields.wpEdittime || '').to.equal('');
+      // Not taken over by VisualEditor
+      expect(shown.html).to.match(/"wgAction":"submit"/);
+      const saved = await submit(title, { ...form.fields, wpSave: '1' });
+      return { saved, siteRev, imported };
+    }
+
+    // Overlapping: MediaWiki's conflict screen. Its upper box holds the
+    // site's text, the lower one the user's; the resolution saved from it
+    const overlap = await conflictOn('פתרון חופף', 96001, lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+    expect(overlap.saved.status).to.equal(200);
+    const screen = formOf(overlap.saved.html);
+    expect(screen.conflict).to.be.true;
+    expect(screen.fields.wpTextbox1.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה באתר'));
+    expect(screen.fields.wpTextbox2.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה מקומית'));
+    expect(screen.fields.editRevId).to.equal(String(overlap.imported.revid));
+    const resolvedText = lines(null, null, null, null, 'שורה ה באתר ומקומית');
+    const resolved = await submit('פתרון חופף', { ...screen.fields, wpTextbox1: resolvedText, wpSave: '1' });
+    expect(resolved.status).to.equal(302);
+    const top = await topOf('פתרון חופף');
+    expect(top.parentid).to.equal(overlap.imported.revid);
+    expect(top.slots.main.content).to.equal(resolvedText);
+    await outbox.scan();
+    expect(entryOf('פתרון חופף')).to.deep.include({
+      localRev: top.revid, base: { rev: overlap.siteRev, timestamp: '2030-01-01T10:00:00Z' }, baseLocalRev: overlap.imported.revid, status: 'pending', conflict: null
+    });
+
+    // A line apart: merged and saved at once
+    const apart = await conflictOn('פתרון ממוזג', 96002, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+    expect(apart.saved.status).to.equal(302);
+    expect((await topOf('פתרון ממוזג')).slots.main.content).to.equal(lines('שורה א מקומית', null, null, null, 'שורה ה באתר'));
+    await outbox.scan();
+    expect(entryOf('פתרון ממוזג')).to.deep.include({ base: { rev: apart.siteRev, timestamp: '2030-01-01T10:00:00Z' }, status: 'pending' });
+
+    // The same without diff3 (as, likely, on Windows): the conflict screen
+    const settings = getPaths().localSettings;
+    const before = fs.readFileSync(settings, 'utf8');
+    fs.writeFileSync(settings, `${before}\n$wgDiff3 = '${path.join(dataDir, 'no-diff3')}';\n`);
+    // PHP's opcode cache looks at the file again after 2 seconds
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    try {
+      const without = await conflictOn('פתרון בלי diff3', 96003, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+      expect(without.saved.status).to.equal(200);
+      expect(formOf(without.saved.html).conflict).to.be.true;
+    } finally {
+      fs.writeFileSync(settings, before);
+    }
+  });
+
   it('should listen on the loopback interface only', async function() {
     if (process.platform !== 'linux') {
       this.skip();

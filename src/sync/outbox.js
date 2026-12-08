@@ -104,6 +104,13 @@ const CONFLICTS = {
   pageReplaced: 'בשם הדף יש עכשיו דף אחר בוויקי המקומי (למשל הפניה שנשארה אחרי העברה)'
 };
 
+// The conflicts the user can resolve in the local wiki's own edit page
+// (prepareResolution): the edit's text against a revision of the site
+// imported here. Not a page the site deleted (nothing to merge with), nor a
+// new page whose title the site has (another page, not a version of this
+// one), nor an edit whose page is gone here (pageState).
+const RESOLVABLE = ['changedOnSite', 'siteRevisionImported', 'newerImported', 'baseUnknown'];
+
 // The site's errors of an edit that mean a conflict
 const CONFLICT_ERRORS = {
   editconflict: 'changedOnSite',
@@ -177,6 +184,11 @@ function reasonOf(entry) {
   return entry.pageState || entry.conflict;
 }
 
+// Whether the conflict of `entry` can be resolved in the local edit page
+function resolvable(entry) {
+  return Boolean(entry) && entry.status === 'conflict' && !entry.pageState && RESOLVABLE.includes(entry.conflict);
+}
+
 // What the page and the menu show: { pending, conflicts, entries, busy,
 // problem, refreshes (the uploads the site merged, and their re-import: see
 // refreshPages), refreshing (a re-import runs), refreshNote (what it waits
@@ -189,6 +201,7 @@ function getStatus() {
       ...entry,
       conflictMessage: reasonOf(entry) ? CONFLICTS[reasonOf(entry)] || reasonOf(entry) : null,
       uploadable: uploadable(entry),
+      resolvable: resolvable(entry),
       allowed: uploadAllowed(entry.title)
     }));
   return {
@@ -419,6 +432,14 @@ async function runScan() {
     if (entry.baseUnknown && !entry.base && entry.conflict === 'baseUnknown') {
       return { kind: 'repair' };
     }
+    // A conflict the user may have resolved in the local edit page: a new
+    // local revision, while the page's record names a revision of the site
+    // other than the edit's base (an import since). Whether it was made on
+    // that revision is seen below (strictly).
+    if (resolvable(entry) && Number(top.rev_id) !== entry.localRev && edit.record && edit.record.sha1 &&
+      (!entry.base || edit.record.rev !== entry.base.rev)) {
+      return { kind: 'resolve' };
+    }
     // Recorded before the local revision of the base was kept: found once
     // (only to show the edit against it; the base itself is not read again)
     if (entry.baseLocalRev === undefined) {
@@ -429,10 +450,11 @@ async function runScan() {
   for (const edit of edits) {
     edit.walk = walk(edit);
   }
-  const fromOf = edit => (edit.walk.kind === 'back' ? edit.walk.from : edit.anchor ? edit.anchor.localRev : 0);
+  const fromOf = edit => (edit.walk.kind === 'back' ? edit.walk.from : edit.anchor && edit.walk.kind !== 'resolve' ? edit.anchor.localRev : 0);
   const needed = edits.filter(edit => edit.walk.kind === 'back' ||
-    (['new', 'repair', 'fill'].includes(edit.walk.kind) &&
-      findBase(edit.top, new Map(), edit.anchor, edit.record, { strict: edit.walk.kind === 'repair' }).needsChain));
+    (['new', 'repair', 'fill', 'resolve'].includes(edit.walk.kind) &&
+      findBase(edit.top, new Map(), edit.walk.kind === 'resolve' ? null : edit.anchor, edit.record,
+        { strict: ['repair', 'resolve'].includes(edit.walk.kind) }).needsChain));
   const chain = new Map();
   if (needed.length > 0) {
     const more = localWiki.parseRows(await localWiki.runSql([CHAIN_MARKER, chainStatement(needed.map(edit => [edit.top.page_id, fromOf(edit)]))]));
@@ -454,6 +476,32 @@ async function runScan() {
       summary: localWiki.fromHex(top.summary) || ''
     };
     seen.add(title);
+    // A new edit of this page, on the base `found` (findBase)
+    const newEntry = found => {
+      const baseUnknown = !found.base && found.baseUnknown !== false;
+      return {
+        title,
+        pageId: Number(top.page_id),
+        ...latest,
+        base: found.base || null,
+        baseUnknown,
+        baseLocalRev: found.baseLocalRev === undefined ? null : found.baseLocalRev,
+        status: baseUnknown ? 'conflict' : 'pending',
+        conflict: baseUnknown ? 'baseUnknown' : null,
+        pageState: null,
+        // Made on an edit the user gave up on, of this page: its changes go
+        // up with this one
+        includesDiscarded: givenUp(top.page_id).some(rev => reaches(top, chain, rev)),
+        // Made on an edit the site took into a merge, before the page was
+        // imported again: the changes of that edit are on the site already
+        afterMerge: mergedUp(top.page_id).some(rev => reaches(top, chain, rev)),
+        // An earlier revision of this edit was sent, and no answer came:
+        // the site may have it already (set by upload)
+        sentUnconfirmed: false,
+        lastError: null,
+        firstSeen: now
+      };
+    };
     switch (edit.walk.kind) {
       case 'replaced':
         // Another page has the title (a redirect left by a move, say): the
@@ -488,37 +536,29 @@ async function runScan() {
         entry.baseLocalRev = same && found.baseLocalRev !== undefined ? found.baseLocalRev : null;
         break;
       }
+      case 'resolve': {
+        // The rule that closes a conflict (resolved in the local edit page):
+        // the new local revision's nearest revision not made here is the one
+        // the record names now, by its time and its SHA-1 both. Then it is a
+        // new edit, pending on that revision of the site, and the conflict is
+        // closed. Otherwise (edited again without the import, say) the
+        // conflict stays, with the newest text.
+        const found = findBase(top, chain, null, record, { strict: true });
+        if (found.base && found.base.rev === record.rev) {
+          entry = newEntry(found);
+          outbox.entries[title] = entry;
+        } else {
+          Object.assign(entry, latest);
+        }
+        break;
+      }
       case 'same':
         // Edited again: the newest text goes up, on the base of the first edit
         Object.assign(entry, latest);
         break;
-      default: {
-        const found = findBase(top, chain, anchor, record);
-        const baseUnknown = !found.base && found.baseUnknown !== false;
-        // Made on an edit the user gave up on, of this page: its changes go
-        // up with this one
-        entry = {
-          title,
-          pageId: Number(top.page_id),
-          ...latest,
-          base: found.base || null,
-          baseUnknown,
-          baseLocalRev: found.baseLocalRev === undefined ? null : found.baseLocalRev,
-          status: baseUnknown ? 'conflict' : 'pending',
-          conflict: baseUnknown ? 'baseUnknown' : null,
-          pageState: null,
-          includesDiscarded: givenUp(top.page_id).some(rev => reaches(top, chain, rev)),
-          // Made on an edit the site took into a merge, before the page was
-          // imported again: the changes of that edit are on the site already
-          afterMerge: mergedUp(top.page_id).some(rev => reaches(top, chain, rev)),
-          // An earlier revision of this edit was sent, and no answer came:
-          // the site may have it already (set by upload)
-          sentUnconfirmed: false,
-          lastError: null,
-          firstSeen: now
-        };
+      default:
+        entry = newEntry(findBase(top, chain, anchor, record));
         outbox.entries[title] = entry;
-      }
     }
     // An import since brought another revision of the site
     if (record && (!entry.base || record.rev !== entry.base.rev)) {
@@ -1053,6 +1093,110 @@ function dismissRefresh(title) {
   return true;
 }
 
+// The conflict of `title` resolved in the local wiki's own edit page (decided
+// by the planner on the owner's behalf, 8 December 2026). This prepares it:
+// the page's current revision of the site is brought here first (the site is
+// asked which it is; imported unless the record names it already), and must
+// be the page's current revision here. Resolves with what the edit page is
+// to be opened with:
+//   { title, text, summary, editRevId, againstCurrent }
+// editRevId: the local revision the edit was made on (its base), so that
+// MediaWiki merges the edit into the site's revision, or shows its conflict
+// screen. Where that revision is not known (baseUnknown), the current one,
+// and againstCurrent: the form shows what saving would change in the site's
+// text. Saved, the new local revision is made on the site's revision; the
+// scan then takes it for a new edit on that base (see runScan, 'resolve').
+// Rejects (Hebrew) when the conflict cannot be resolved so now.
+function prepareResolution(title, { onProgress = () => {} } = {}) {
+  const run = refreshQueue.then(async () => {
+    refreshRunning += 1;
+    events.emit('change');
+    try {
+      return await runPrepare(title, note => {
+        refreshNote = note;
+        events.emit('change');
+        onProgress(note);
+      });
+    } finally {
+      refreshRunning -= 1;
+      refreshNote = null;
+      events.emit('change');
+    }
+  });
+  refreshQueue = run.catch(() => {});
+  return run;
+}
+
+async function runPrepare(title, onProgress) {
+  const entryOf = () => (typeof title === 'string' ? syncState.readOutbox(dataPath()).entries[title] : null);
+  const entry = entryOf();
+  if (!entry) {
+    throw new Error('אין בדף הזה עריכה מקומית שממתינה להעלאה');
+  }
+  if (!resolvable(entry)) {
+    throw new Error('את ההתנגשות של העריכה הזו אי אפשר לפתור בטופס העריכה המקומי');
+  }
+  const status = serverManager.getStatus();
+  if (status.devMode) {
+    throw new Error('במצב פיתוח האפליקציה אינה פונה לאתר');
+  }
+  if (status.syncBlocked) {
+    throw new Error(status.syncBlocked.message);
+  }
+  if (!status.running) {
+    throw new Error('יש להפעיל את השרתים לפני פתרון התנגשות');
+  }
+  if (!account.getStatus().loggedIn) {
+    throw new Error('כדי לפתור התנגשות צריך להתחבר לאתר: הגרסה הנוכחית של הדף מתבקשת ממנו');
+  }
+  // The site's current revision of the page: asked, never guessed
+  const current = await siteRevision({ title });
+  if (!current) {
+    throw new Error('הדף לא נמצא באתר (אולי נמחק), ולכן אין גרסה לפתור מולה');
+  }
+  let record = syncState.readPages(dataPath())[title];
+  let imported;
+  if (record && record.rev === current.revid && record.sha1) {
+    imported = { title, revision: { id: record.rev, timestamp: record.timestamp, sha1: record.sha1 } };
+  } else {
+    if (!refresher) {
+      throw new Error('ייבוא מהאתר אינו זמין');
+    }
+    onProgress('מייבא את הדף מהאתר...');
+    const [result] = await refresher([{ title, minRev: current.revid }], { onProgress });
+    if (!result || !result.refreshed) {
+      throw new Error(`לא הצלחתי לייבא את הדף מהאתר: ${(result && result.error) || 'סיבה לא ידועה'}`);
+    }
+    imported = result;
+    record = syncState.readPages(dataPath())[title];
+  }
+  // The site's revision must be the page's current one here: the edit page
+  // merges into the current revision
+  const outcome = await importedOutcome(imported);
+  if (outcome.status !== 'done') {
+    throw new Error(outcome.status === 'underLocal'
+      ? `${REFRESH_STATUS.underLocal}. לכן אי אפשר לפתור את ההתנגשות בטופס העריכה המקומי: אפשר להעתיק את הטקסט או לוותר על העריכה`
+      : outcome.error);
+  }
+  if (!record || !record.sha1 || record.rev !== Number(imported.revision.id)) {
+    throw new Error('הגרסה שיובאה לא נרשמה כגרסה של האתר');
+  }
+  // As the import's scans left it
+  const now = entryOf();
+  if (!resolvable(now)) {
+    throw new Error('העריכה השתנתה בזמן הייבוא. יש לעיין בה שוב');
+  }
+  const { text } = await localWiki.revisionText(now.localRev);
+  const againstCurrent = now.conflict === 'baseUnknown' || !now.baseLocalRev;
+  return {
+    title,
+    text,
+    summary: now.summary || '',
+    editRevId: againstCurrent ? outcome.importedLocalRev : now.baseLocalRev,
+    againstCurrent
+  };
+}
+
 function uploadBatch(items, onProgress) {
   return serial('upload', async () => {
     const status = serverManager.getStatus();
@@ -1188,6 +1332,6 @@ async function localText(title) {
 }
 
 module.exports = {
-  events, configure, scan, upload, refreshPages, retryRefreshes, describeRefresh, dismissRefresh, setRefresher, REFRESH_STATUS, discard, describeEdit, localText, getStatus, uploadAllowed, restricted, UPLOAD_ALLOWED_TITLES, EDIT_TAG, CONFLICTS,
+  events, configure, scan, upload, prepareResolution, RESOLVABLE, refreshPages, retryRefreshes, describeRefresh, dismissRefresh, setRefresher, REFRESH_STATUS, discard, describeEdit, localText, getStatus, uploadAllowed, restricted, UPLOAD_ALLOWED_TITLES, EDIT_TAG, CONFLICTS,
   _internal: { scanStatement, chainStatement, findBase, reaches, uploadAllowed, SCAN_MARKER, CHAIN_MARKER, LOCAL_ADDRESSES, SYSTEM_USERS }
 };

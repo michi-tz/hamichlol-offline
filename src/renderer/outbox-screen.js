@@ -311,6 +311,16 @@ function choose(title) {
   render();
 }
 
+// Why a conflict has no "resolve" button (see RESOLVABLE in outbox.js)
+const UNRESOLVABLE = {
+  deletedOnSite: 'אין כאן כפתור פתרון: הדף נמחק מהאתר, ולכן אין גרסה למזג איתה. אפשר להעתיק את הטקסט או לוותר על העריכה',
+  existsOnSite: 'אין כאן כפתור פתרון: באתר יש דף אחר בשם הזה, ולא גרסה של הדף שנוצר כאן. אפשר לפתוח אותו באתר, להעתיק את הטקסט או לוותר על העריכה',
+  pageGone: 'אין כאן כפתור פתרון: הדף נמחק או הועבר בוויקי המקומי. כשהוא יחזור לשם הזה אפשר יהיה לפתור',
+  pageReplaced: 'אין כאן כפתור פתרון: בשם הזה יש עכשיו דף אחר בוויקי המקומי. כשהדף של העריכה יחזור לשם הזה אפשר יהיה לפתור',
+  mergedOnSite: 'אין כאן כפתור פתרון: העריכה כבר עלתה ומוזגה באתר. אחרי שהדף ייובא מחדש מהאתר אפשר לוותר עליה'
+};
+const reasonKey = entry => entry.pageState || entry.conflict;
+
 function renderDetail() {
   if (shownRefresh) {
     const record = (state.status.refreshes || []).find(item => item.title === shownRefresh);
@@ -324,6 +334,7 @@ function renderDetail() {
         : 'הטקסט שנשמר באתר שונה מהטקסט ששלחת, או שהיה צריך לבדוק אותו'));
       $('copyBtn').hidden = true;
       $('discardBtn').hidden = true;
+      $('resolveBtn').hidden = true;
       return;
     }
     shownRefresh = null;
@@ -362,10 +373,19 @@ function renderDetail() {
   if (entry.lastError) {
     lines.append(element('div', 'line error', `הניסיון האחרון נכשל: ${entry.lastError.message}`));
   }
-  // The two ways out of a conflict, for now; never an upload over the site
+  // The ways out of a conflict; never an upload over the site
   $('copyBtn').hidden = entry.uploadable;
   $('discardBtn').hidden = entry.uploadable;
   $('discardBtn').disabled = state.uploading;
+  $('resolveBtn').hidden = !entry.resolvable;
+  $('resolveBtn').disabled = Boolean(state.uploading || state.refreshing || state.resolving || state.blocked);
+  if (state.resolving === entry.title) {
+    lines.append(element('div', 'line muted', 'מביא את הגרסה הנוכחית של הדף מהאתר...'));
+  } else if (entry.resolvable) {
+    lines.append(element('div', 'line muted', 'פתרון: הגרסה הנוכחית של הדף מיובאת מהאתר, וטופס העריכה של הוויקי המקומי נפתח עם הטקסט שלכם. בשמירה מדיה־ויקי ממזגת את השינויים, או מציגה את שתי הגרסאות כדי שתמזגו אותן בעצמכם'));
+  } else if (!entry.uploadable && UNRESOLVABLE[reasonKey(entry)]) {
+    lines.append(element('div', 'line muted', UNRESOLVABLE[reasonKey(entry)]));
+  }
 
   const key = `${entry.title}\n${entry.localRev}\n${entry.baseLocalRev}`;
   if (key === shownKey) {
@@ -439,6 +459,16 @@ $('copyBtn').addEventListener('click', async () => {
   }
   const outcome = await api.copy(selected);
   $('actionStatus').textContent = outcome.success ? 'הטקסט המקומי הועתק. אפשר להדביק אותו בעריכה של הדף באתר' : outcome.error;
+});
+$('resolveBtn').addEventListener('click', async () => {
+  if (!selected) {
+    return;
+  }
+  $('actionStatus').textContent = '';
+  const outcome = await api.resolve(selected);
+  if (!outcome.success) {
+    $('actionStatus').textContent = outcome.error;
+  }
 });
 $('discardBtn').addEventListener('click', async () => {
   if (!selected) {
