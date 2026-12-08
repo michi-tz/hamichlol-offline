@@ -86,7 +86,8 @@ const RESOLVE_NOTICE_TWO_COLUMNS = 'שמרו את הדף כדי לסיים; במ
 // When the site's text was put on top of the page for the resolution (the
 // site's revision is older than the edit): what the page shows until it is saved
 const RESOLVE_NOTICE_SITE_COPY = 'הדף המקומי מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה וממתינה לפתרון';
-const RESOLVE_NOTICE_UNKNOWN = 'לא ידוע על איזו גרסה נעשתה העריכה, ולכן ההבדלים שמוצגים הם מה שיישמר במקום הטקסט שבאתר. שמרו את הדף כדי לסיים';
+// No local revision the edit was made on is known: saving replaces the site's text
+const RESOLVE_NOTICE_UNKNOWN = 'האפליקציה לא יכלה לדעת על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר במה שכתוב בטופס. ההבדלים שמוצגים הם מה שישתנה. שמרו את הדף כדי לסיים';
 
 // What the bar shows of the wiki: the page, and the guidance while a conflict
 // is resolved
@@ -774,6 +775,11 @@ async function resolveFromScreen(value) {
   } finally {
     outboxScreen.resolving = null;
     sendOutbox();
+  }
+  // Nothing to resolve (the edit's text is the site's, or it was made on the
+  // site's text): no form, and the screen says so
+  if (prepared.settled) {
+    return { success: true, settled: prepared.settled, message: prepared.message };
   }
   if (!wikiView.isShown()) {
     return { success: false, error: 'הוויקי אינו מוצג' };

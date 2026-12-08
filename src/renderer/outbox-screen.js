@@ -472,6 +472,9 @@ $('resolveBtn').addEventListener('click', async () => {
   const outcome = await api.resolve(selected);
   if (!outcome.success) {
     $('actionStatus').textContent = outcome.error;
+  } else if (outcome.message) {
+    // Settled with no form
+    $('actionStatus').textContent = outcome.message;
   }
 });
 $('discardBtn').addEventListener('click', async () => {

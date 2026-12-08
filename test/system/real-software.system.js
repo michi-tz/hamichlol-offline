@@ -982,7 +982,38 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
       return { saved, siteRev, copy: copy.localRev, local, base };
     }
 
-    return { submit, page, formOf, topOf, entryOf, lines, conflictOn, siteCopyOn, outbox };
+    // An edit whose base is not known (the page's record went: which revision
+    // of the site the local one it was made on is, is not known), and the
+    // site's newer revision imported: the edit page opened on the local
+    // revision the edit was made on, as prepareResolution opens it since the
+    // owner's decision of 8 December 2026. Resolves with the form back from "save".
+    async function unknownBaseOn(title, pageId, mine, theirs) {
+      await importRevision(title, pageId, '2026-01-01T10:00:00Z', lines());
+      const base = (await topOf(title)).revid;
+      const pagesFile = path.join(dataDir, 'sync-pages.json');
+      const records = JSON.parse(fs.readFileSync(pagesFile, 'utf8'));
+      delete records[title];
+      fs.writeFileSync(pagesFile, JSON.stringify(records));
+      const edit = await apiAs({ action: 'edit', title, text: mine, summary: 'עריכה מקומית', token: csrftoken });
+      expect(edit.edit, JSON.stringify(edit)).to.include({ result: 'Success' });
+      await outbox.scan();
+      expect(entryOf(title)).to.include({ status: 'conflict', conflict: 'baseUnknown', baseLocalRev: base });
+      const siteRev = await importRevision(title, pageId, '2030-01-01T10:00:00Z', theirs);
+      const imported = await topOf(title);
+      expect(imported.slots.main.content).to.equal(theirs);
+      await outbox.scan();
+      expect(entryOf(title)).to.include({ status: 'conflict', conflict: 'baseUnknown', baseLocalRev: base });
+      const shown = await submit(title, {
+        wpTextbox1: mine, wpSummary: 'עריכה מקומית', editRevId: String(entryOf(title).baseLocalRev), wpDiff: '1', hamichlolResolve: '1', wpUltimateParam: '1', wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ'
+      });
+      expect(shown.status, shown.says()).to.equal(200);
+      const form = formOf(shown.html);
+      expect(form.fields).to.include({ editRevId: String(base) });
+      const saved = await submit(title, { ...form.fields, wpSave: '1' });
+      return { saved, siteRev, imported, base };
+    }
+
+    return { submit, page, formOf, topOf, entryOf, lines, conflictOn, siteCopyOn, unknownBaseOn, outbox };
   }
 
   // The module that offers the switch to VisualEditor on a page
@@ -1090,6 +1121,39 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     expect(entryOf('ישנה מהאתר, מרוחק')).to.deep.include({
       localRev: merged.revid, base: { rev: apart.siteRev, timestamp: '2026-06-01T10:00:00Z' }, baseLocalRev: apart.copy, status: 'pending', conflict: null
     });
+  });
+
+  it('should merge an edit whose base was not known from the local revision it was made on', async function() {
+    const { submit, formOf, topOf, entryOf, lines, unknownBaseOn, outbox } = await editPageKit();
+
+    // A line apart: merged into the site's revision where install.php found
+    // a diff3, not saved over it
+    const apart = await unknownBaseOn('בסיס לא ידוע, מרוחק', 96021, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+    if (installerDiff3()) {
+      expect(apart.saved.status, apart.saved.says()).to.equal(302);
+      const merged = await topOf('בסיס לא ידוע, מרוחק');
+      expect(merged.parentid).to.equal(apart.imported.revid);
+      expect(merged.slots.main.content).to.equal(lines('שורה א מקומית', null, null, null, 'שורה ה באתר'));
+      await outbox.scan();
+      expect(entryOf('בסיס לא ידוע, מרוחק')).to.deep.include({
+        localRev: merged.revid, base: { rev: apart.siteRev, timestamp: '2030-01-01T10:00:00Z' }, baseUnknown: false, baseLocalRev: apart.imported.revid, status: 'pending', conflict: null
+      });
+    } else {
+      expect(apart.saved.status, apart.saved.says()).to.equal(200);
+      expect(formOf(apart.saved.html).conflict).to.be.true;
+    }
+
+    // Overlapping: MediaWiki's conflict screen, not a save over the site's text
+    const overlap = await unknownBaseOn('בסיס לא ידוע, חופף', 96022, lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+    expect(overlap.saved.status, overlap.saved.says()).to.equal(200);
+    const screen = formOf(overlap.saved.html);
+    expect(screen.conflict).to.be.true;
+    expect(screen.fields.wpTextbox1.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה באתר'));
+    expect((await topOf('בסיס לא ידוע, חופף')).revid).to.equal(overlap.imported.revid);
+    const resolved = await submit('בסיס לא ידוע, חופף', { ...screen.fields, wpTextbox1: lines(null, null, null, null, 'שורה ה משניהם'), wpSave: '1' });
+    expect(resolved.status, resolved.says()).to.equal(302);
+    await outbox.scan();
+    expect(entryOf('בסיס לא ידוע, חופף')).to.deep.include({ base: { rev: overlap.siteRev, timestamp: '2030-01-01T10:00:00Z' }, status: 'pending', conflict: null });
   });
 
   // TwoColConflict, which the app downloads next to MediaWiki (a clone of

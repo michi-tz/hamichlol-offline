@@ -869,12 +869,13 @@ describe('Application window (dev mode)', function() {
       expect(shown.text).to.equal('תל אביב-יפו היא עיר בחוף הים.');
       expect(shown.url).to.match(/action=submit$/);
       expect(shown.url).to.not.include(encodeURIComponent('תל אביב-יפו'));
-      // Its base is not known: against the revision imported now
-      const local = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
-      expect(shown.editRevId).to.equal(String(local.pages.find(item => item.id === 5).latest));
+      // Which revision of the site its base is was not known, but the local
+      // revision it was made on is (500): MediaWiki merges from that one
+      // (the owner's decision, 8 December 2026)
+      expect(shown.editRevId).to.equal('500');
       // The guidance, in the bar, in place of the title
       await page.waitForSelector('#wikiNotice', { state: 'visible' });
-      expect(await page.textContent('#wikiNotice')).to.equal('תל אביב: לא ידוע על איזו גרסה נעשתה העריכה, ולכן ההבדלים שמוצגים הם מה שיישמר במקום הטקסט שבאתר. שמרו את הדף כדי לסיים');
+      expect(await page.textContent('#wikiNotice')).to.equal('תל אביב: שמרו את הדף כדי לסיים; בתיבה העליונה הטקסט שבאתר, בתחתונה הטקסט שלכם');
       expect(await page.isVisible('#wikiTitle')).to.be.false;
       if (SCREENS) {
         fs.mkdirSync(SCREENS, { recursive: true });

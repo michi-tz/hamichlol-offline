@@ -1453,6 +1453,32 @@ describe('Electron main process', function() {
       expect(notices.pop()).to.equal('בהתנגשות: שמרו את הדף כדי לסיים; בתיבה העליונה הטקסט שבאתר, בתחתונה הטקסט שלכם. הדף המקומי מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה וממתינה לפתרון');
     });
 
+    it('should say plainly that saving replaces the site\'s text when the revision the edit was made on is not known', async function() {
+      const outbox = require('../src/sync/outbox');
+      outbox.prepareResolution = async title => ({ title, text: 'טקסט', summary: '', editRevId: 300, againstCurrent: true });
+      outbox.scan = async () => {};
+      const window = fake.windows[0];
+      const sentBefore = window.sent.length;
+      expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
+      const notices = window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
+      expect(notices.pop()).to.equal('בהתנגשות: האפליקציה לא יכלה לדעת על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר במה שכתוב בטופס. ההבדלים שמוצגים הם מה שישתנה. שמרו את הדף כדי לסיים');
+    });
+
+    it('should open no form when the site\'s revision showed nothing to resolve, and say so on the screen', async function() {
+      const outbox = require('../src/sync/outbox');
+      const message = 'העריכה נעשתה על הטקסט של הגרסה הנוכחית שבאתר, ולכן אין התנגשות. היא ממתינה להעלאה';
+      outbox.prepareResolution = async title => ({ title, settled: 'pending', message });
+      outbox.scan = async () => {};
+      const loadsBefore = wikiContents().loads.length;
+      expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true, settled: 'pending', message });
+      // The screen stays, and the wiki shows no edit page
+      expect(view()).to.not.be.undefined;
+      expect((await invoke('outbox-state')).resolving).to.be.null;
+      expect(wikiContents().loads.slice(loadsBefore).filter(load => load.options)).to.deep.equal([]);
+      const window = fake.windows[0];
+      expect(window.sent.filter(([channel, info]) => channel === 'wiki-changed' && info.notice)).to.satisfy(sent => sent.every(([, info]) => !info.notice.includes(message)));
+    });
+
     it('should say why a conflict cannot be resolved now, and leave the screen open', async function() {
       const outbox = require('../src/sync/outbox');
       outbox.prepareResolution = async () => {

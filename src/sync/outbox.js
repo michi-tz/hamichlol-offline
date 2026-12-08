@@ -1134,12 +1134,16 @@ function dismissRefresh(title) {
 // be the page's current revision here. Resolves with what the edit page is
 // to be opened with:
 //   { title, text, summary, editRevId, againstCurrent }
-// editRevId: the local revision the edit was made on (its base), so that
+// editRevId: the local revision the edit was made on (baseLocalRev), so that
 // MediaWiki merges the edit into the site's revision, or shows its conflict
-// screen. Where that revision is not known (baseUnknown), the current one,
-// and againstCurrent: the form shows what saving would change in the site's
-// text. Saved, the new local revision is made on the site's revision; the
-// scan then takes it for a new edit on that base (see runScan, 'resolve').
+// screen; also for an edit whose base was not known (baseUnknown: which
+// revision of the site that local revision is). Where no such revision is
+// known, the current one, and againstCurrent: the form shows what saving
+// would change in the site's text. Saved, the new local revision is made on
+// the site's revision; the scan then takes it for a new edit on that base
+// (see runScan, 'resolve' and 'repair').
+// Or, where the site's revision shows nothing to resolve (settleHere):
+//   { title, settled: 'uploaded' | 'pending', message }
 // Rejects (Hebrew) when the conflict cannot be resolved so now.
 function prepareResolution(title, { onProgress = () => {} } = {}) {
   const run = refreshQueue.then(async () => {
@@ -1212,6 +1216,13 @@ async function runPrepare(title, onProgress) {
   if (!record || !record.sha1 || record.rev !== Number(imported.revision.id)) {
     throw new Error('הגרסה שיובאה לא נרשמה כגרסה של האתר');
   }
+  // Nothing to resolve, seen here now that the site's revision is here:
+  // settled with no form
+  const settled = await serial('settle', () => settleHere(entry, record));
+  if (settled) {
+    events.emit('change');
+    return settled;
+  }
   // The site's revision must be the page's current one here: the edit page
   // merges into the current revision. Older than the edit by the clock, the
   // import put it under the edit: then its text is put on top, as a revision
@@ -1232,7 +1243,8 @@ async function runPrepare(title, onProgress) {
       return made;
     });
     if (copy.sameText) {
-      throw new Error('הטקסט של העריכה זהה לגרסה הנוכחית שבאתר, ולכן אין מה להעלות. העריכה הוסרה מהרשימה');
+      events.emit('change');
+      return { title, settled: 'uploaded', message: SETTLED_SAME_TEXT };
     }
     outcome = { status: 'done', importedLocalRev: copy.localRev };
     siteCopy = true;
@@ -1245,7 +1257,11 @@ async function runPrepare(title, onProgress) {
     throw new Error('העריכה השתנתה בזמן הייבוא. יש לעיין בה שוב');
   }
   const { text } = await localWiki.revisionText(now.localRev);
-  const againstCurrent = now.conflict === 'baseUnknown' || !now.baseLocalRev;
+  // Against the local revision the edit was made on, also when it is not
+  // known which revision of the site that one is (baseUnknown): MediaWiki
+  // merges the edit's changes from it into the site's revision. Against the
+  // current one only where no such revision is known
+  const againstCurrent = !now.baseLocalRev || !(await baseTextSha1(now.baseLocalRev, title));
   return {
     title,
     text,
@@ -1254,6 +1270,82 @@ async function runPrepare(title, onProgress) {
     againstCurrent,
     siteCopy
   };
+}
+
+const SETTLED_SAME_TEXT = 'הטקסט של העריכה זהה לגרסה הנוכחית שבאתר, ולכן אין מה להעלות. העריכה הוסרה מהרשימה';
+const SETTLED_ON_SITE_TEXT = 'העריכה נעשתה על הטקסט של הגרסה הנוכחית שבאתר, ולכן אין התנגשות. היא ממתינה להעלאה';
+
+const textSha1 = text => crypto.createHash('sha1').update(text, 'utf8').digest('hex');
+
+// The SHA-1 (hexadecimal) of the text of the local revision `revId`
+async function localTextSha1(revId) {
+  return textSha1((await localWiki.revisionText(revId)).text);
+}
+
+// The same for the local revision an edit of `title` was made on
+// (baseLocalRev), or null where it is no revision of that page here (gone,
+// or another page's): no revision to merge from
+async function baseTextSha1(revId, title) {
+  let found;
+  try {
+    found = await localWiki.revisionText(revId);
+  } catch (error) {
+    return null;
+  }
+  return found.title === title ? textSha1(found.text) : null;
+}
+
+// With the site's current revision here (`record`, after the import), what
+// needs no form (in the scans' queue, after a scan; `entry` as the
+// resolution began). Resolves with { title, settled, message }, or null for
+// the edit page:
+// - the edit's text is the site's text: nothing to upload, as when the site
+//   answers nochange; taken for uploaded (an anchor), and off the list
+//   (settled: 'uploaded');
+// - an edit whose base was not known (the owner's decision, 8 December 2026),
+//   made on a local revision whose text is the site's revision's, by the
+//   SHA-1 of its text here, while the edit is the page's current revision:
+//   made on the site's current text, so no conflict. Pending on the site's
+//   revision (settled: 'pending'), which the scans keep as for any edit
+//   whose base is fixed: they do not walk it again (runScan, 'same'), and a
+//   newer import marks it as it marks any.
+// Where the site's revision was imported on top of the edit (newer), the
+// second goes through the edit page all the same: an edit that is not the
+// page's current revision is a conflict to the scans (newerImported). The
+// merge there is MediaWiki's, from the edit's local revision.
+async function settleHere(entry, record) {
+  const { title } = entry;
+  await runScan();
+  const outbox = syncState.readOutbox(dataPath());
+  const latest = outbox.entries[title];
+  if (!latest || latest.localRev !== entry.localRev) {
+    throw new Error('העריכה השתנתה מאז שהתחיל הפתרון. יש לעיין בה שוב');
+  }
+  if (!resolvable(latest)) {
+    // The import showed the edit's base (its revision was the site's)
+    if (latest.status === 'pending' && latest.base && latest.base.rev === record.rev) {
+      return { title, settled: 'pending', message: SETTLED_ON_SITE_TEXT };
+    }
+    throw new Error('העריכה השתנתה בזמן הייבוא. יש לעיין בה שוב');
+  }
+  const wanted = base36ToHex(record.sha1);
+  if (await localTextSha1(latest.localRev) === wanted) {
+    outbox.anchors[title] = { localRev: latest.localRev, siteRev: record.rev, siteTimestamp: record.timestamp };
+    delete outbox.entries[title];
+    syncState.writeOutbox(dataPath(), outbox);
+    return { title, settled: 'uploaded', message: SETTLED_SAME_TEXT };
+  }
+  if (latest.conflict === 'baseUnknown' && latest.baseLocalRev) {
+    const top = await currentLocalRevision(title);
+    if (top && top.revid === latest.localRev && await baseTextSha1(latest.baseLocalRev, title) === wanted) {
+      Object.assign(latest, {
+        base: { rev: record.rev, timestamp: record.timestamp }, baseUnknown: false, status: 'pending', conflict: null, lastError: null
+      });
+      syncState.writeOutbox(dataPath(), outbox);
+      return { title, settled: 'pending', message: SETTLED_ON_SITE_TEXT };
+    }
+  }
+  return null;
 }
 
 // The local wiki's system user that edit.php saves as, and the summary of the
