@@ -742,7 +742,10 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
   // and the scan takes the result for a new edit on the imported revision.
   // With changes that overlap (the conflict screen), changes a line apart
   // (merged at once), and the same without diff3 (the conflict screen).
-  it('should resolve a conflict in the local edit page, and take the result for an edit on the site\'s revision', async function() {
+  // Logged in to the local wiki as its administrator, with what the tests of
+  // conflict resolution use: the edit page sent as main.js sends it, and the
+  // form that comes back, as a browser would send it on "save"
+  async function editPageKit() {
     const syncPackages = require('../../src/sync/packages');
     const syncState = require('../../src/sync/state');
     const outbox = require('../../src/sync/outbox');
@@ -859,6 +862,18 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
       return { saved, siteRev, imported };
     }
 
+    return { submit, formOf, topOf, entryOf, lines, conflictOn, outbox };
+  }
+
+  // Whether the local wiki can merge (MediaWiki's $wgDiff3, as install.php set it)
+  function wikiHasDiff3() {
+    const found = /^\$wgDiff3\s*=\s*["']([^"']*)["']/m.exec(fs.readFileSync(getPaths().localSettings, 'utf8'));
+    return Boolean(found && found[1] && fs.existsSync(found[1]));
+  }
+
+  it('should resolve a conflict in the local edit page, and take the result for an edit on the site\'s revision', async function() {
+    const { submit, formOf, topOf, entryOf, lines, conflictOn, outbox } = await editPageKit();
+
     // Overlapping: MediaWiki's conflict screen. Its upper box holds the
     // site's text, the lower one the user's; the resolution saved from it
     const overlap = await conflictOn('פתרון חופף', 96001, lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
@@ -879,8 +894,14 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
       localRev: top.revid, base: { rev: overlap.siteRev, timestamp: '2030-01-01T10:00:00Z' }, baseLocalRev: overlap.imported.revid, status: 'pending', conflict: null
     });
 
-    // A line apart: merged and saved at once
+    // A line apart: merged and saved at once, where the wiki has diff3 (on
+    // Windows it has none, and the conflict screen comes, as below)
     const apart = await conflictOn('פתרון ממוזג', 96002, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+    if (!wikiHasDiff3()) {
+      expect(apart.saved.status).to.equal(200);
+      expect(formOf(apart.saved.html).conflict).to.be.true;
+      return;
+    }
     expect(apart.saved.status).to.equal(302);
     expect((await topOf('פתרון ממוזג')).slots.main.content).to.equal(lines('שורה א מקומית', null, null, null, 'שורה ה באתר'));
     await outbox.scan();
@@ -899,6 +920,54 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     } finally {
       fs.writeFileSync(settings, before);
     }
+  });
+
+  // TwoColConflict, which the app downloads next to MediaWiki (a clone of
+  // its branch here, as the CI workflow makes one): the conflict screen of the
+  // resolution is the extension's, and saving the choice made there works
+  it('should show TwoColConflict\'s conflict screen once the extension is there, and take the resolution saved from it', async function() {
+    const source = process.env.HAMICHLOL_TEST_TWOCOLCONFLICT_DIR;
+    if (!source || !fs.existsSync(path.join(source, 'extension.json'))) {
+      skipUnlessRequired(this, 'HAMICHLOL_TEST_TWOCOLCONFLICT_DIR does not point at a clone of TwoColConflict');
+    }
+    const { mediaWikiPath } = getPaths();
+    const target = path.join(mediaWikiPath, 'extensions', 'TwoColConflict');
+    fs.cpSync(source, target, { recursive: true, filter: file => path.basename(file) !== '.git' });
+    // A start with the new settings runs update.php, as for a wiki that got it
+    await stopServers();
+    ports = await startServers();
+    const settings = fs.readFileSync(path.join(mediaWikiPath, 'HamichlolSettings.php'), 'utf8');
+    expect(settings).to.include("wfLoadExtension( 'TwoColConflict' );").and.to.include('$wgTwoColConflictBetaFeature = false;');
+    expect(getStatus().syncBlocked).to.be.null;
+
+    const { submit, formOf, topOf, entryOf, lines, conflictOn, outbox } = await editPageKit();
+    const mine = lines(null, null, null, null, 'שורה ה מקומית');
+    const theirs = lines(null, null, null, null, 'שורה ה באתר');
+    const { saved, siteRev, imported } = await conflictOn('פתרון בשני טורים', 96004, mine, theirs);
+    expect(saved.status).to.equal(200);
+    // The extension's screen, in place of MediaWiki's two boxes
+    expect(saved.html).to.include('mw-twocolconflict-split-view');
+    const screen = formOf(saved.html);
+    expect(screen.conflict).to.be.false;
+    expect(screen.fields.editRevId).to.equal(String(imported.revid));
+    const rows = Object.keys(screen.fields).filter(name => /^mw-twocolconflict-split-content\[\d+\]\[(your|other|copy)\]$/.test(name));
+    expect(rows.some(name => name.endsWith('[your]'))).to.be.true;
+    expect(rows.some(name => name.endsWith('[other]'))).to.be.true;
+    // The user's side of every conflicting row, as the radio buttons send it
+    const choice = {};
+    for (const [, row] of saved.html.matchAll(/name=["']mw-twocolconflict-side-selector\[(\d+)\]["']/g)) {
+      choice[`mw-twocolconflict-side-selector[${row}]`] = 'your';
+    }
+    expect(Object.keys(choice)).not.to.be.empty;
+    const resolved = await submit('פתרון בשני טורים', { ...screen.fields, ...choice, wpSave: '1' });
+    expect(resolved.status, resolved.html.slice(0, 300)).to.equal(302);
+    const top = await topOf('פתרון בשני טורים');
+    expect(top.parentid).to.equal(imported.revid);
+    expect(top.slots.main.content).to.equal(mine);
+    await outbox.scan();
+    expect(entryOf('פתרון בשני טורים')).to.deep.include({
+      localRev: top.revid, base: { rev: siteRev, timestamp: '2030-01-01T10:00:00Z' }, baseLocalRev: imported.revid, status: 'pending', conflict: null
+    });
   });
 
   it('should listen on the loopback interface only', async function() {

@@ -1395,6 +1395,30 @@ describe('Electron main process', function() {
       expect(scans).to.deep.equal(['scan']);
     });
 
+    it('should describe TwoColConflict\'s two columns in the guidance when the wiki loads it', async function() {
+      const outbox = require('../src/sync/outbox');
+      outbox.prepareResolution = async title => ({ title, text: 'טקסט', summary: '', editRevId: 100, againstCurrent: false });
+      outbox.scan = async () => {};
+      const { mediaWikiPath } = require('../src/server-manager').getPaths();
+      const settingsFile = path.join(mediaWikiPath, 'HamichlolSettings.php');
+      const settingsBefore = fs.existsSync(settingsFile) ? fs.readFileSync(settingsFile, 'utf8') : null;
+      fs.mkdirSync(mediaWikiPath, { recursive: true });
+      fs.writeFileSync(settingsFile, "<?php\nwfLoadExtension( 'TwoColConflict' );\n");
+      const window = fake.windows[0];
+      const sentBefore = window.sent.length;
+      try {
+        expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
+      } finally {
+        if (settingsBefore === null) {
+          fs.rmSync(settingsFile);
+        } else {
+          fs.writeFileSync(settingsFile, settingsBefore);
+        }
+      }
+      const notices = window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
+      expect(notices.pop()).to.equal('בהתנגשות: שמרו את הדף כדי לסיים; במסך ההתנגשות, מימין הטקסט שבאתר ומשמאל הטקסט שלכם, ובכל שורה בוחרים מה יישמר');
+    });
+
     it('should say why a conflict cannot be resolved now, and leave the screen open', async function() {
       const outbox = require('../src/sync/outbox');
       outbox.prepareResolution = async () => {

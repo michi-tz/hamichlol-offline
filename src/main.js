@@ -5,6 +5,7 @@ const path = require('path');
 const serverManager = require('./server-manager');
 const { APP_NAME, buildMenuTemplate } = require('./menu');
 const { WikiView, WIKI_BAR_HEIGHT } = require('./wiki-view');
+const wikiSettings = require('./wiki-settings');
 const { NotificationsPanel } = require('./notifications-panel');
 const { OverlayView, belowBarBounds, isRightToLeft } = require('./overlay-view');
 const syncPackages = require('./sync/packages');
@@ -80,13 +81,19 @@ const wikiView = new WikiView({
 let resolving = null;
 
 const RESOLVE_NOTICE = 'שמרו את הדף כדי לסיים; בתיבה העליונה הטקסט שבאתר, בתחתונה הטקסט שלכם';
+// TwoColConflict's screen: two columns, the site's on the right (RTL), and a choice per row
+const RESOLVE_NOTICE_TWO_COLUMNS = 'שמרו את הדף כדי לסיים; במסך ההתנגשות, מימין הטקסט שבאתר ומשמאל הטקסט שלכם, ובכל שורה בוחרים מה יישמר';
 const RESOLVE_NOTICE_UNKNOWN = 'לא ידוע על איזו גרסה נעשתה העריכה, ולכן ההבדלים שמוצגים הם מה שיישמר במקום הטקסט שבאתר. שמרו את הדף כדי לסיים';
 
 // What the bar shows of the wiki: the page, and the guidance while a conflict
 // is resolved
 function wikiInfo() {
   const info = wikiView.describe();
-  return resolving ? { ...info, notice: `${resolving.title}: ${resolving.againstCurrent ? RESOLVE_NOTICE_UNKNOWN : RESOLVE_NOTICE}` } : info;
+  if (!resolving) {
+    return info;
+  }
+  const guidance = resolving.againstCurrent ? RESOLVE_NOTICE_UNKNOWN : resolving.twoColumns ? RESOLVE_NOTICE_TWO_COLUMNS : RESOLVE_NOTICE;
+  return { ...info, notice: `${resolving.title}: ${guidance}` };
 }
 
 // Whether `url` is the edit page (as a submitted form) of `title`
@@ -473,12 +480,13 @@ async function runOperation(action, task, errorLabel) {
   }
 }
 
-// Start the servers; then, without waiting, look for a newer PHP release,
-// which is used from the next start, and for local edits waiting to be
-// uploaded (made while the app last ran)
+// Start the servers; then, without waiting, look for a newer PHP release and
+// for missing downloaded extensions (TwoColConflict), both used from the next
+// start, and for local edits waiting to be uploaded (made while the app last ran)
 async function startServers() {
   const result = await serverManager.startServers();
   serverManager.updatePhp().catch(error => console.error('PHP update check failed:', error.message));
+  serverManager.updateDownloadedExtensions().catch(error => console.error('Extension download failed:', error.message));
   outbox.scan().catch(error => console.error('Looking for local edits failed:', error.message));
   retryRefreshes();
   return result;
@@ -768,7 +776,12 @@ async function resolveFromScreen(value) {
     return { success: false, error: 'הוויקי אינו מוצג' };
   }
   closeOutbox({ refocus: false });
-  resolving = { title, againstCurrent: prepared.againstCurrent, seenForm: false };
+  resolving = {
+    title,
+    againstCurrent: prepared.againstCurrent,
+    twoColumns: wikiSettings.loadsDownloadedExtension(getPaths().mediaWikiPath, 'TwoColConflict'),
+    seenForm: false
+  };
   sendToPage('wiki-changed', wikiInfo());
   try {
     await wikiView.openEditForm(title, {

@@ -60,6 +60,23 @@ describe('App-managed wiki settings', function() {
       expect(loaded(buildSettings(mw))).to.deep.equal(wikiSettings.EXTENSIONS);
     });
 
+    it('should enable the downloaded TwoColConflict for everyone, only when it is there, and so ask for the schema update', function() {
+      tree(['Cite']);
+      const without = buildSettings(mw);
+      expect(without).not.to.include('TwoColConflict');
+
+      tree(['Cite', 'TwoColConflict']);
+      const withIt = buildSettings(mw);
+      // Not in the list of the release's extensions
+      expect(loaded(withIt)).to.deep.equal(['Cite']);
+      expect(withIt).to.include("wfLoadExtension( 'TwoColConflict' );\n$wgTwoColConflictBetaFeature = false;");
+      expect(wikiSettings.settingsHash(withIt)).not.to.equal(wikiSettings.settingsHash(without));
+      // Which conflict screen the wiki shows: as the file written says
+      expect(wikiSettings.loadsDownloadedExtension(mw, 'TwoColConflict')).to.be.false;
+      writeSettings(mw);
+      expect(wikiSettings.loadsDownloadedExtension(mw, 'TwoColConflict')).to.be.true;
+    });
+
     it('should leave CodeEditor off without WikiEditor, which it needs', function() {
       tree(['CodeEditor', 'Scribunto']);
 

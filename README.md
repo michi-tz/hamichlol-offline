@@ -154,8 +154,9 @@ npm run dist
    **פתרון התנגשות**: ברוב הסיבות יש כפתור "פתור את ההתנגשות" (ולשאר כתוב במסך למה אין). הכפתור דורש התחברות
    לאתר. האפליקציה שואלת את האתר מה הגרסה הנוכחית של הדף ומייבאת אותה. אחר כך המסך נסגר, והוויקי המקומי מציג את
    טופס העריכה של הדף עם הטקסט שלכם, מול הגרסה מהאתר. בסרגל העליון כתוב "שמרו את הדף כדי לסיים". כששומרים, מדיה־ויקי
-   ממזגת את השינויים בעצמה, או מציגה את מסך ההתנגשות שלה: בתיבה העליונה הטקסט שבאתר, בתחתונה הטקסט שלכם, ומה
-   שבתיבה העליונה הוא מה שיישמר. אחרי השמירה העריכה חוזרת לרשימה כעריכה ממתינה, על הגרסה החדשה מהאתר, ועולה בדרך
+   ממזגת את השינויים בעצמה, או מציגה מסך התנגשות. עם TwoColConflict (ראו "הרחבות והגדרות האתר"): מימין הטקסט שבאתר,
+   משמאל הטקסט שלכם, ובכל שורה שונה בוחרים מה יישמר. בלעדיה, המסך הרגיל של MediaWiki: בתיבה העליונה הטקסט שבאתר,
+   בתחתונה הטקסט שלכם, ומה שבתיבה העליונה הוא מה שיישמר. ההנחיה בסרגל מתאימה למסך שמוצג. אחרי השמירה העריכה חוזרת לרשימה כעריכה ממתינה, על הגרסה החדשה מהאתר, ועולה בדרך
    הרגילה. יציאה מהטופס בלי שמירה לא משנה דבר. **מגבלה**: אם הגרסה שבאתר נעשתה לפני העריכה המקומית, הייבוא מכניס
    אותה מתחת לעריכה, ואי אפשר לפתור בדרך הזו (המסך אומר זאת). בלי `diff3` במחשב (כנראה בחלונות) גם שינויים שלא
    חופפים מגיעים למסך ההתנגשות.
@@ -205,7 +206,8 @@ npm run dist
 ### הרחבות והגדרות האתר
 
 כדי שדף שיובא מאתר המכלול ייראה כמו באתר, האפליקציה מפעילה את ההרחבות שהאתר משתמש בהן, מתוך אלה שכלולות
-בחבילת MediaWiki עצמה (שום הרחבה לא יורדת ממקום אחר), ואת ההגדרות של האתר שמשפיעות על ייבוא ועל תצוגה.
+בחבילת MediaWiki עצמה, ואת ההגדרות של האתר שמשפיעות על ייבוא ועל תצוגה. הרחבה אחת יורדת ממקום אחר: TwoColConflict
+(ראו בהמשך).
 
 הכול נמצא בקובץ אחד שהאפליקציה מנהלת: `HamichlolSettings.php` בתיקיית MediaWiki (נוצר ב-`src/wiki-settings.js`).
 `LocalSettings.php` שייך למשתמש: האפליקציה רק מוסיפה בסופו, פעם אחת, שורה שטוענת את הקובץ, ולא משנה בו דבר אחר
@@ -222,6 +224,24 @@ npm run dist
 |------|--------|
 | תצוגת דפים, תבניות ויחידות | ParserFunctions, ‏Scribunto, ‏Cite, ‏TemplateStyles, ‏TemplateData, ‏CategoryTree, ‏ImageMap, ‏InputBox, ‏Poem, ‏Math, ‏SyntaxHighlight, ‏Gadgets, ‏PageImages, ‏MultimediaViewer |
 | עריכה | WikiEditor, ‏CodeEditor, ‏VisualEditor |
+| פתרון התנגשויות | TwoColConflict (לא בחבילה; יורדת בנפרד, ומופעלת רק כשהיא קיימת) |
+
+**TwoColConflict** מציגה מסך התנגשות בשני טורים: מימין הטקסט הנוכחי של הדף, משמאל הטקסט של המשתמש, ובכל שורה שונה בוחרים מה יישמר.
+זה המסך שבו נפתרת התנגשות עם האתר (ראו "עריכות שממתינות להעלאה"). היא חריגה, באישור הבעלים (8 בדצמבר 2026), מהכלל
+שרק הרחבות מתוך החבילה מופעלות. היא מופעלת לכל המשתמשים, לא כ"תכונת בטא" (`$wgTwoColConflictBetaFeature = false`).
+
+- **ההורדה**: הענף של ההרחבה שמתאים לגרסת MediaWiki (‏`REL1_46` ל-1.46), כקובץ zip מהמראה של ויקימדיה ב-GitHub
+  (`github.com/wikimedia/mediawiki-extensions-TwoColConflict`). אין לה סכום ביקורת שפורסם. האפליקציה בודקת שב-`extension.json`
+  שם ההרחבה נכון ושה-`requires` שלו מקבל את גרסת MediaWiki של הוויקי. תיקייה שנפרסה עד הסוף בלבד מועברת למקומה
+  (`extensions/TwoColConflict`), וקובץ `hamichlol-download.json` בתוכה רושם לאיזה ענף היא הורדה.
+- **מתי**: בהתקנה חדשה, מיד אחרי MediaWiki. בוויקי שכבר מותקן, ברקע אחרי הפעלת השרתים, והיא נכנסת לשימוש בהפעלה הבאה:
+  התוכן של `HamichlolSettings.php` משתנה, ולכן `update.php` רץ עם עותק של מסד הנתונים, כמו בכל שינוי של ההגדרות. בשדרוג
+  MediaWiki לענף חדש יורד הענף החדש של ההרחבה.
+- **כשל**: הורדה שנכשלה או קובץ שלא עבר את הבדיקות נרשמים ביומן בלבד. הוויקי עובד בלעדיה, עם מסך ההתנגשות הרגיל של MediaWiki,
+  וההתקנה, השדרוג והסנכרון לא נעצרים. ניסיון נוסף אוטומטי יש רק אחרי יום (`extension-downloads.json` בתיקיית הנתונים).
+- תיקיית `TwoColConflict` שהאפליקציה לא הורידה (בלי `hamichlol-download.json`) נשארת כמו שהיא.
+- **פערים ידועים**: ההורדה מ-GitHub נוסתה מסביבת הפיתוח פעם אחת (הקובץ זהה לשכפול של הענף), ולא ב-Windows או במק.
+  בעריכה הראשונה שמגיעה למסך ההתנגשות מוצג חלון הסבר של ההרחבה ("מיזוג גרסאות מתנגשות").
 
 הרחבות שקיימות באתר ובחבילה אבל אינן מופעלות: AbuseFilter, ‏CheckUser, ‏ConfirmEdit ו-Nuke (הגנה מפני משתמשים אחרים, שאין בעותק
 אישי), Echo, ‏Thanks ו-DiscussionTools (התראות ודפי שיחה של ויקי משותף; ההודעות מהאתר יגיעו מהאתר עצמו), Linter, ‏ReplaceText
@@ -444,17 +464,20 @@ sudo apt install php-cli php-mysql php-intl php-mbstring php-xml mariadb-server
 שב-`src/versions.js`. לכן מורידים את הגרסה שהאפליקציה עצמה מורידה (הכתובת מודפסת ב-`node scripts/mediawiki-release.js`),
 פורסים אותה ומפנים אליה את `HAMICHLOL_MEDIAWIKI_DIR`. בדיקת השדרוג צריכה בנוסף את הגרסה הישנה פרוסה
 ב-`HAMICHLOL_TEST_OLD_MEDIAWIKI_DIR` ואת קובץ ה-zip של הגרסה החדשה ב-`HAMICHLOL_TEST_MEDIAWIKI_ZIP`
-(הוא מוגש לאפליקציה במקום ההורדה), ואחרת היא מדולגת:
+(הוא מוגש לאפליקציה במקום ההורדה), ואחרת היא מדולגת. בדיקת מסך ההתנגשות של TwoColConflict צריכה שכפול של הענף
+שלה ב-`HAMICHLOL_TEST_TWOCOLCONFLICT_DIR`, ואחרת היא מדולגת:
 
 ```bash
 eval "$(node scripts/mediawiki-release.js 1.43.11)"   # version, url, old_version, old_url
 mkdir -p ~/mediawiki-releases && cd ~/mediawiki-releases
 curl -fLO "$url" && curl -fLO "$old_url"
+git clone --depth 1 --branch "REL$(echo "${version%.*}" | tr . _)" https://github.com/wikimedia/mediawiki-extensions-TwoColConflict.git
 unzip -q "mediawiki-$version.zip" && tar -xzf "mediawiki-$old_version.tar.gz"
 cd -
 HAMICHLOL_MEDIAWIKI_DIR=~/mediawiki-releases/mediawiki-$version \
 HAMICHLOL_TEST_OLD_MEDIAWIKI_DIR=~/mediawiki-releases/mediawiki-$old_version \
 HAMICHLOL_TEST_MEDIAWIKI_ZIP=~/mediawiki-releases/mediawiki-$version.zip \
+HAMICHLOL_TEST_TWOCOLCONFLICT_DIR=~/mediawiki-releases/mediawiki-extensions-TwoColConflict \
 npm run test:system
 ```
 

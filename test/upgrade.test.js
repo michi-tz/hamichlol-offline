@@ -28,7 +28,7 @@ const {
   readLines,
   setEnv
 } = require('./helpers');
-const { DOWNLOADS } = require('../src/versions');
+const { DOWNLOADS, EXTENSION_DOWNLOADS, extensionBranch } = require('../src/versions');
 const serverManager = require('../src/server-manager');
 const wikiSettings = require('../src/wiki-settings');
 
@@ -392,6 +392,74 @@ describe('Upgrading an installed wiki', function() {
 
       expect(snapshot()).to.deep.equal(before);
       expect(fs.existsSync(path.join(getPaths().mediaWikiPath, wikiSettings.SETTINGS_FILE))).to.be.false;
+    });
+  });
+
+  describe('The downloaded TwoColConflict extension', function() {
+    const oldBranch = extensionBranch(OLD_VERSION);
+    const newBranch = extensionBranch(NEW_VERSION);
+    const extensionZip = (branch, requires) => zipOf({
+      [`mediawiki-extensions-TwoColConflict-${branch}/extension.json`]: JSON.stringify({ name: 'TwoColConflict', requires: { MediaWiki: requires } }),
+      [`mediawiki-extensions-TwoColConflict-${branch}/includes/Code.php`]: `<?php // ${branch}`
+    });
+    const extensionDir = () => path.join(getPaths().mediaWikiPath, 'extensions', 'TwoColConflict');
+    let savedExtensionUrls;
+
+    beforeEach(function() {
+      savedExtensionUrls = EXTENSION_DOWNLOADS.TwoColConflict.urls;
+      EXTENSION_DOWNLOADS.TwoColConflict.urls = branch => [`${baseUrl}/TwoColConflict/${branch}.zip`];
+      // The old wiki has the one of its own branch, as the app downloaded it
+      fs.mkdirSync(extensionDir(), { recursive: true });
+      fs.writeFileSync(path.join(extensionDir(), 'extension.json'), JSON.stringify({ name: 'TwoColConflict', requires: { MediaWiki: '>= 1.43' } }));
+      fs.writeFileSync(path.join(extensionDir(), serverManager._internal.EXTENSION_STAMP_FILE), JSON.stringify({ branch: oldBranch }));
+    });
+
+    afterEach(function() {
+      EXTENSION_DOWNLOADS.TwoColConflict.urls = savedExtensionUrls;
+    });
+
+    it('should get the branch of the new release, and enable it in the settings the upgrade\'s update.php covers', async function() {
+      files[`/TwoColConflict/${newBranch}.zip`] = extensionZip(newBranch, `>= ${NEW_VERSION.split('.').slice(0, 2).join('.')}`);
+
+      await upgradeMediaWiki();
+
+      expect(requests).to.deep.equal(['/mediawiki.zip', `/TwoColConflict/${newBranch}.zip`]);
+      expect(fs.readFileSync(path.join(extensionDir(), 'includes', 'Code.php'), 'utf8')).to.equal(`<?php // ${newBranch}`);
+      expect(readJson(path.join(extensionDir(), serverManager._internal.EXTENSION_STAMP_FILE)).branch).to.equal(newBranch);
+      const { mediaWikiPath } = getPaths();
+      const settings = fs.readFileSync(path.join(mediaWikiPath, wikiSettings.SETTINGS_FILE), 'utf8');
+      expect(settings).to.include("wfLoadExtension( 'TwoColConflict' );").and.to.include('$wgTwoColConflictBetaFeature = false;');
+      expect(wikiSettings.readSchemaStamp(mediaWikiPath)).to.equal(wikiSettings.settingsHash(settings));
+    });
+
+    it('should upgrade the wiki all the same, without it, when the download fails', async function() {
+      await upgradeMediaWiki();
+
+      expect(version()).to.equal(NEW_VERSION);
+      expect(fs.existsSync(extensionDir())).to.be.false;
+      expect(fs.readdirSync(path.join(getPaths().mediaWikiPath, 'extensions'))).to.deep.equal(['Cite']);
+      expect(fs.readFileSync(path.join(getPaths().mediaWikiPath, wikiSettings.SETTINGS_FILE), 'utf8')).not.to.include('TwoColConflict');
+    });
+
+    it('should refuse an archive of another branch, and upgrade without it', async function() {
+      files[`/TwoColConflict/${newBranch}.zip`] = extensionZip(newBranch, '>= 99.0');
+
+      await upgradeMediaWiki();
+
+      expect(version()).to.equal(NEW_VERSION);
+      expect(fs.existsSync(extensionDir())).to.be.false;
+      expect(leftovers()).to.deep.equal([]);
+    });
+
+    it('should leave the old wiki with its own when the upgrade fails', async function() {
+      files[`/TwoColConflict/${newBranch}.zip`] = extensionZip(newBranch, `>= ${NEW_VERSION.split('.').slice(0, 2).join('.')}`);
+      const before = snapshot();
+      process.env.FAKE_PHP_UPDATE_FAILS = '1';
+
+      await failure(upgradeMediaWiki());
+
+      expect(snapshot()).to.deep.equal(before);
+      expect(readJson(path.join(extensionDir(), serverManager._internal.EXTENSION_STAMP_FILE)).branch).to.equal(oldBranch);
     });
   });
 

@@ -16,8 +16,9 @@ const {
   removeDir,
   setEnv
 } = require('./helpers');
-const { DOWNLOADS } = require('../src/versions');
-const { setDataPath, getPaths, getStatus, downloadServers, stopServers, _internal } = require('../src/server-manager');
+const { DOWNLOADS, EXTENSION_DOWNLOADS } = require('../src/versions');
+const wikiSettings = require('../src/wiki-settings');
+const { setDataPath, getPaths, getStatus, downloadServers, stopServers, updateDownloadedExtensions, _internal } = require('../src/server-manager');
 
 // Read with Unix line endings whatever the checkout converted them to
 const PHP_INI_DEVELOPMENT = Buffer.from(
@@ -739,6 +740,110 @@ describe('Downloads', function() {
     });
 
     // The newest release of the MediaWiki branch, from the listing of releases.wikimedia.org
+    describe('The TwoColConflict extension, downloaded next to MediaWiki', function() {
+      let savedExtensionUrls;
+      const extensionDir = () => path.join(getPaths().mediaWikiPath, 'extensions', 'TwoColConflict');
+      const stamp = () => JSON.parse(fs.readFileSync(path.join(extensionDir(), _internal.EXTENSION_STAMP_FILE), 'utf8'));
+      // As GitHub's branch archive: everything under one folder named after the branch
+      const extensionZip = ({ name = 'TwoColConflict', requires = '>= 9.9', branch = 'REL9_9' } = {}) => zipOf({
+        [`mediawiki-extensions-TwoColConflict-${branch}/extension.json`]: JSON.stringify({ name, requires: { MediaWiki: requires } }),
+        [`mediawiki-extensions-TwoColConflict-${branch}/i18n/he.json`]: '{}'
+      });
+      const settings = () => wikiSettings.buildSettings(getPaths().mediaWikiPath);
+
+      beforeEach(function() {
+        savedExtensionUrls = EXTENSION_DOWNLOADS.TwoColConflict.urls;
+        EXTENSION_DOWNLOADS.TwoColConflict.urls = branch => [`${baseUrl}/TwoColConflict/${branch}.zip`];
+      });
+
+      afterEach(function() {
+        EXTENSION_DOWNLOADS.TwoColConflict.urls = savedExtensionUrls;
+      });
+
+      it('should download the branch of the MediaWiki release, and the settings should enable it for everyone', async function() {
+        files['/TwoColConflict/REL9_9.zip'] = extensionZip();
+
+        await downloadAsWindows();
+
+        expect(requests).to.include('/TwoColConflict/REL9_9.zip');
+        expect(fs.existsSync(path.join(extensionDir(), 'i18n', 'he.json'))).to.be.true;
+        expect(stamp().branch).to.equal('REL9_9');
+        expect(settings()).to.include("wfLoadExtension( 'TwoColConflict' );").and.to.include('$wgTwoColConflictBetaFeature = false;');
+        expect(fs.readdirSync(path.join(getPaths().mediaWikiPath, 'extensions'))).to.deep.equal(['TwoColConflict']);
+      });
+
+      it('should leave a working download without it when it cannot be downloaded', async function() {
+        await downloadAsWindows();
+
+        expect(requests).to.include('/TwoColConflict/REL9_9.zip');
+        expect(getStatus()).to.include({ downloaded: true });
+        expect(fs.existsSync(path.join(getPaths().mediaWikiPath, 'index.php'))).to.be.true;
+        expect(fs.readdirSync(path.join(getPaths().mediaWikiPath, 'extensions'))).to.deep.equal([]);
+        expect(settings()).not.to.include('TwoColConflict');
+      });
+
+      it('should refuse an archive for another branch of MediaWiki, or of another extension', async function() {
+        await downloadAsWindows();
+        for (const archive of [extensionZip({ requires: '>= 10.0' }), extensionZip({ name: 'Other' }), zipOf({ 'x/README': '' })]) {
+          files['/TwoColConflict/REL9_9.zip'] = archive;
+          expect(await _internal.ensureDownloadedExtensions(getPaths().mediaWikiPath)).to.deep.equal({ TwoColConflict: 'failed' });
+          expect(fs.readdirSync(path.join(getPaths().mediaWikiPath, 'extensions'))).to.deep.equal([]);
+        }
+      });
+
+      it('should get it for a wiki that is already installed, in the background, and try again a day after a failure', async function() {
+        await downloadAsWindows();
+        fs.writeFileSync(getPaths().localSettings, '<?php\n');
+        requests = [];
+
+        // It failed with the download of MediaWiki: not asked again at every start
+        expect(await updateDownloadedExtensions()).to.deep.equal({ TwoColConflict: 'skipped' });
+        expect(requests).to.deep.equal([]);
+
+        files['/TwoColConflict/REL9_9.zip'] = extensionZip();
+        const tomorrow = Date.now() + 25 * 60 * 60 * 1000;
+        expect(await _internal.ensureDownloadedExtensions(getPaths().mediaWikiPath, { throttled: true, now: tomorrow }))
+          .to.deep.equal({ TwoColConflict: 'downloaded' });
+        expect(stamp().branch).to.equal('REL9_9');
+        // There: nothing more to download
+        expect(await updateDownloadedExtensions()).to.deep.equal({ TwoColConflict: 'present' });
+        expect(requests).to.deep.equal(['/TwoColConflict/REL9_9.zip']);
+      });
+
+      it('should take it from the old tree when that one is of the same branch', async function() {
+        files['/TwoColConflict/REL9_9.zip'] = extensionZip();
+        await downloadAsWindows();
+        const newTree = path.join(tempDir, 'new-tree');
+        fs.mkdirSync(path.join(newTree, 'includes'), { recursive: true });
+        fs.copyFileSync(path.join(getPaths().mediaWikiPath, 'includes', 'Defines.php'), path.join(newTree, 'includes', 'Defines.php'));
+        requests = [];
+
+        expect(await _internal.ensureDownloadedExtensions(newTree, { from: getPaths().mediaWikiPath })).to.deep.equal({ TwoColConflict: 'present' });
+        expect(requests).to.deep.equal([]);
+        expect(fs.existsSync(path.join(newTree, 'extensions', 'TwoColConflict', 'i18n', 'he.json'))).to.be.true;
+      });
+
+      it('should leave alone a TwoColConflict the app did not download', async function() {
+        await downloadAsWindows();
+        fs.mkdirSync(extensionDir(), { recursive: true });
+        fs.writeFileSync(path.join(extensionDir(), 'extension.json'), '{"name":"TwoColConflict","mine":true}');
+        requests = [];
+
+        expect(await _internal.ensureDownloadedExtensions(getPaths().mediaWikiPath)).to.deep.equal({ TwoColConflict: 'not-ours' });
+        expect(requests).to.deep.equal([]);
+        expect(fs.readFileSync(path.join(extensionDir(), 'extension.json'), 'utf8')).to.include('"mine":true');
+      });
+
+      it('should read the MediaWiki versions extension.json asks for', function() {
+        const { meetsRequirement } = _internal;
+        expect(meetsRequirement('1.46.2', '>= 1.46')).to.be.true;
+        expect(meetsRequirement('1.46.2', '>= 1.46.0 < 1.47')).to.be.true;
+        expect(meetsRequirement('1.46.2', '>= 1.47')).to.be.false;
+        expect(meetsRequirement('1.46.2', '^1.46')).to.be.false;
+        expect(meetsRequirement('1.46.2', undefined)).to.be.false;
+      });
+    });
+
     describe('The newest MediaWiki release', function() {
       const { MEDIAWIKI_BRANCH } = require('../src/versions');
       const pinned = () => DOWNLOADS.mediawiki.version;

@@ -80,4 +80,30 @@ const DOWNLOADS = {
   }
 };
 
-module.exports = { DOWNLOADS, PHP_BRANCH, MEDIAWIKI_BRANCH, phpZipName };
+// Extensions that are not in MediaWiki's release archive, downloaded next to
+// it. Only TwoColConflict, the owner's exception (8 December 2026) to "only
+// extensions in the release archive": its two-column edit conflict screen is
+// where a conflict with the site is resolved.
+//   The archive is the extension's branch (REL1_46 for MediaWiki 1.46) from
+// Wikimedia's mirror on GitHub: one zip file at an address that follows the
+// branch name, unpacked like MediaWiki itself. Wikimedia's extension
+// distributor (extdist) also has branch archives, but as .tar.gz files whose
+// name holds a commit (found through mediawiki.org's API), so two requests and
+// an unpacker the app does not have. Neither publishes a checksum; the app
+// checks that extension.json names the extension and that its `requires`
+// accepts the wiki's MediaWiki version.
+const EXTENSION_DOWNLOADS = {
+  TwoColConflict: {
+    urls: branch => [
+      `https://github.com/wikimedia/mediawiki-extensions-TwoColConflict/archive/refs/heads/${branch}.zip`
+    ]
+  }
+};
+
+// The branch of an extension that goes with MediaWiki `version` ("1.46.2" -> "REL1_46"), or null
+function extensionBranch(version) {
+  const match = /^(\d+)\.(\d+)\./.exec(version || '');
+  return match ? `REL${match[1]}_${match[2]}` : null;
+}
+
+module.exports = { DOWNLOADS, EXTENSION_DOWNLOADS, PHP_BRANCH, MEDIAWIKI_BRANCH, phpZipName, extensionBranch };

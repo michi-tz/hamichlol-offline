@@ -12,7 +12,9 @@
 //
 // Goal: pages imported from the Hamichlol site (www.hamichlol.org.il, MediaWiki
 // 1.46.2) render as they do there, using only extensions that ship inside the
-// MediaWiki release archive. Nothing is downloaded from elsewhere.
+// MediaWiki release archive. The one exception is TwoColConflict (the owner's
+// decision, 8 December 2026), which the app downloads next to MediaWiki (see
+// EXTENSION_DOWNLOADS in versions.js) and enables only when it is there.
 //
 // Extensions that add database tables need update.php: the app runs it when
 // the generated file changes (see server-manager's syncWikiSettings), and
@@ -67,6 +69,11 @@ const EXTENSIONS = [
   'CodeEditor', //         editing modules, CSS and JSON (needs WikiEditor)
   'VisualEditor' //        visual editing; Parsoid runs inside MediaWiki, no service
 ];
+
+// Not in the release archive; enabled when the app downloaded it (or the user
+// put it there). The edit conflict screen in two columns, on for every user
+// rather than as a beta feature.
+const DOWNLOADED_EXTENSIONS = ['TwoColConflict'];
 
 // On the site but not enabled here:
 //   AbuseFilter, CheckUser, ConfirmEdit, Nuke - protection against other
@@ -156,7 +163,7 @@ function phpArrayLines(entries, indent = '\t') {
 
 // Extensions of EXTENSIONS that are present in `mediaWikiDir`.
 function availableExtensions(mediaWikiDir) {
-  return EXTENSIONS.filter(name => fs.existsSync(path.join(mediaWikiDir, 'extensions', name, 'extension.json')));
+  return [...EXTENSIONS, ...DOWNLOADED_EXTENSIONS].filter(name => fs.existsSync(path.join(mediaWikiDir, 'extensions', name, 'extension.json')));
 }
 
 // Content of HamichlolSettings.php for the MediaWiki tree in `mediaWikiDir`.
@@ -176,9 +183,16 @@ function buildSettings(mediaWikiDir) {
     '',
     '## Extensions bundled with MediaWiki that the Hamichlol site uses',
     'wfLoadExtensions( [',
-    ...loaded.map(name => `\t${phpString(name)},`),
+    ...loaded.filter(name => EXTENSIONS.includes(name)).map(name => `\t${phpString(name)},`),
     '] );',
     '',
+    ...(extensions.includes('TwoColConflict') ? [
+      '## Not in the release archive: downloaded by the app (the owner\'s exception, 8 December 2026)',
+      '# The edit conflict screen in two columns, for every user (not a beta feature)',
+      "wfLoadExtension( 'TwoColConflict' );",
+      '$wgTwoColConflictBetaFeature = false;',
+      ''
+    ] : []),
     '## Namespaces as on the site, so imported titles land in the same namespace',
     '# The name of namespace 4 install.php derived from the site name stays an alias,',
     "# so links to the wiki's own project pages keep working",
@@ -225,6 +239,13 @@ function buildSettings(mediaWikiDir) {
     ''
   ];
   return lines.join('\n');
+}
+
+// Whether the settings file in `mediaWikiDir`, as it is now, loads one of
+// DOWNLOADED_EXTENSIONS (for TwoColConflict: which conflict screen the wiki shows)
+function loadsDownloadedExtension(mediaWikiDir, name) {
+  const source = readIfExists(path.join(mediaWikiDir, SETTINGS_FILE));
+  return Boolean(source) && DOWNLOADED_EXTENSIONS.includes(name) && source.includes(`wfLoadExtension( ${phpString(name)} );`);
 }
 
 // Fingerprint of a settings file's content, for SCHEMA_STAMP_FILE.
@@ -499,12 +520,14 @@ module.exports = {
   SCHEMA_FAILURE_FILE,
   INCLUDE_MARKER,
   EXTENSIONS,
+  DOWNLOADED_EXTENSIONS,
   EXTRA_NAMESPACES,
   NAMESPACE_ALIASES,
   PROJECT_NAMESPACE,
   BUNDLED_PROGRAMS,
   availableExtensions,
   buildSettings,
+  loadsDownloadedExtension,
   addInclude,
   removeInclude,
   settingsHash,

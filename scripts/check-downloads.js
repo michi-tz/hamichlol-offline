@@ -2,7 +2,7 @@
 // Checks that every download URL in src/versions.js is reachable.
 // Usage: npm run check-downloads
 
-const { DOWNLOADS } = require('../src/versions');
+const { DOWNLOADS, EXTENSION_DOWNLOADS, MEDIAWIKI_BRANCH, extensionBranch } = require('../src/versions');
 
 async function check(url) {
   try {
@@ -28,6 +28,16 @@ async function check(url) {
     }
     if (!available) {
       allComponentsAvailable = false;
+    }
+  }
+
+  // Downloaded next to MediaWiki; the wiki works without them (see versions.js)
+  const branch = extensionBranch(`${MEDIAWIKI_BRANCH}.0`);
+  for (const [name, { urls }] of Object.entries(EXTENSION_DOWNLOADS)) {
+    console.log(`${name} ${branch}`);
+    for (const url of urls(branch)) {
+      const result = await check(url);
+      console.log(`  ${result.ok ? 'OK  ' : 'FAIL'} ${result.text}  ${url}`);
     }
   }
 
