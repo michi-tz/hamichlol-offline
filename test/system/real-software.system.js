@@ -750,6 +750,14 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     const syncState = require('../../src/sync/state');
     const outbox = require('../../src/sync/outbox');
     const index = `http://127.0.0.1:${ports.phpPort}/index.php`;
+    // A save that fails says why: the exception on the page, and in
+    // cache/exception.log (which describeFailure reads)
+    const localSettings = getPaths().localSettings;
+    if (!fs.readFileSync(localSettings, 'utf8').includes('$wgShowExceptionDetails')) {
+      fs.appendFileSync(localSettings, "\n$wgShowExceptionDetails = true;\n$wgDebugLogGroups['exception'] = __DIR__ . '/cache/exception.log';\n");
+      // PHP's opcode cache looks at the file again after 2 seconds
+      await new Promise(resolve => setTimeout(resolve, 3000));
+    }
     const jar = new Map();
     const keep = response => {
       for (const cookie of response.headers.getSetCookie()) {
@@ -773,7 +781,10 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
         method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: cookies() }, body: new URLSearchParams(fields)
       });
       keep(response);
-      return { status: response.status, html: await response.text() };
+      const html = await response.text();
+      // For an assertion's message: the status, and what the page and the log say
+      const says = () => `HTTP ${response.status}\n${html.slice(0, 1500)}\n${describeFailure(html)}`;
+      return { status: response.status, html, says };
     };
     const decode = text => text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&amp;/g, '&');
     // What the edit form holds, as a browser would send it on "save"
@@ -865,10 +876,12 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     return { submit, formOf, topOf, entryOf, lines, conflictOn, outbox };
   }
 
-  // Whether the local wiki can merge (MediaWiki's $wgDiff3, as install.php set it)
-  function wikiHasDiff3() {
-    const found = /^\$wgDiff3\s*=\s*["']([^"']*)["']/m.exec(fs.readFileSync(getPaths().localSettings, 'utf8'));
-    return Boolean(found && found[1] && fs.existsSync(found[1]));
+  // The diff3 install.php found for the local wiki (in LocalSettings.php), or null
+  function installerDiff3() {
+    const found = /^\$wgDiff3\s*=\s*"((?:[^"\\]|\\.)*)"/m.exec(fs.readFileSync(getPaths().localSettings, 'utf8'));
+    // Written by LocalSettingsGenerator::escapePhpString
+    const file = found ? found[1].replace(/\\(.)/g, (all, character) => ({ n: '\n', r: '\r', t: '\t' }[character] || character)) : '';
+    return file && fs.existsSync(file) ? file : null;
   }
 
   it('should resolve a conflict in the local edit page, and take the result for an edit on the site\'s revision', async function() {
@@ -877,7 +890,7 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     // Overlapping: MediaWiki's conflict screen. Its upper box holds the
     // site's text, the lower one the user's; the resolution saved from it
     const overlap = await conflictOn('פתרון חופף', 96001, lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
-    expect(overlap.saved.status).to.equal(200);
+    expect(overlap.saved.status, overlap.saved.says()).to.equal(200);
     const screen = formOf(overlap.saved.html);
     expect(screen.conflict).to.be.true;
     expect(screen.fields.wpTextbox1.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה באתר'));
@@ -885,7 +898,7 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     expect(screen.fields.editRevId).to.equal(String(overlap.imported.revid));
     const resolvedText = lines(null, null, null, null, 'שורה ה באתר ומקומית');
     const resolved = await submit('פתרון חופף', { ...screen.fields, wpTextbox1: resolvedText, wpSave: '1' });
-    expect(resolved.status).to.equal(302);
+    expect(resolved.status, resolved.says()).to.equal(302);
     const top = await topOf('פתרון חופף');
     expect(top.parentid).to.equal(overlap.imported.revid);
     expect(top.slots.main.content).to.equal(resolvedText);
@@ -894,28 +907,56 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
       localRev: top.revid, base: { rev: overlap.siteRev, timestamp: '2030-01-01T10:00:00Z' }, baseLocalRev: overlap.imported.revid, status: 'pending', conflict: null
     });
 
-    // A line apart: merged and saved at once, where the wiki has diff3 (on
-    // Windows it has none, and the conflict screen comes, as below)
+    // A line apart: merged and saved at once on Linux and macOS. On Windows
+    // the app switches the merge off (HamichlolSettings.php): the conflict
+    // screen, as for overlapping changes
+    const settings = getPaths().localSettings;
     const apart = await conflictOn('פתרון ממוזג', 96002, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
-    if (!wikiHasDiff3()) {
-      expect(apart.saved.status).to.equal(200);
+    if (process.platform === 'win32') {
+      expect(fs.readFileSync(path.join(getPaths().mediaWikiPath, 'HamichlolSettings.php'), 'utf8')).to.include('$wgDiff3 = false;');
+      expect(apart.saved.status, apart.saved.says()).to.equal(200);
+      expect(formOf(apart.saved.html).conflict).to.be.true;
+
+      // What the diff3 install.php found does there, for the record (CI's log):
+      // a save with it answered HTTP 500 (8 December 2026)
+      const found = installerDiff3();
+      console.log(`diff3 found by install.php: ${found}`);
+      if (found) {
+        const before = fs.readFileSync(settings, 'utf8');
+        fs.writeFileSync(settings, `${before}\n$wgDiff3 = '${found.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}';\n`);
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        try {
+          const tried = await conflictOn('פתרון עם diff3 של חלונות', 96005, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+          console.log(`a save that needs a merge, with that diff3: ${tried.saved.says().slice(0, 8000)}`);
+        } catch (error) {
+          console.log(`a save that needs a merge, with that diff3, failed: ${error.stack}`);
+        } finally {
+          fs.writeFileSync(settings, before);
+          await new Promise(resolve => setTimeout(resolve, 3000));
+        }
+      }
+      return;
+    }
+    expect(fs.readFileSync(path.join(getPaths().mediaWikiPath, 'HamichlolSettings.php'), 'utf8')).not.to.include('wgDiff3');
+    if (!installerDiff3()) {
+      // No GNU diff3 on this computer: install.php left the merge off
+      expect(apart.saved.status, apart.saved.says()).to.equal(200);
       expect(formOf(apart.saved.html).conflict).to.be.true;
       return;
     }
-    expect(apart.saved.status).to.equal(302);
+    expect(apart.saved.status, apart.saved.says()).to.equal(302);
     expect((await topOf('פתרון ממוזג')).slots.main.content).to.equal(lines('שורה א מקומית', null, null, null, 'שורה ה באתר'));
     await outbox.scan();
     expect(entryOf('פתרון ממוזג')).to.deep.include({ base: { rev: apart.siteRev, timestamp: '2030-01-01T10:00:00Z' }, status: 'pending' });
 
-    // The same without diff3 (as, likely, on Windows): the conflict screen
-    const settings = getPaths().localSettings;
+    // The same without diff3: the conflict screen
     const before = fs.readFileSync(settings, 'utf8');
     fs.writeFileSync(settings, `${before}\n$wgDiff3 = '${path.join(dataDir, 'no-diff3')}';\n`);
     // PHP's opcode cache looks at the file again after 2 seconds
     await new Promise(resolve => setTimeout(resolve, 3000));
     try {
       const without = await conflictOn('פתרון בלי diff3', 96003, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
-      expect(without.saved.status).to.equal(200);
+      expect(without.saved.status, without.saved.says()).to.equal(200);
       expect(formOf(without.saved.html).conflict).to.be.true;
     } finally {
       fs.writeFileSync(settings, before);
@@ -960,7 +1001,7 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     }
     expect(Object.keys(choice)).not.to.be.empty;
     const resolved = await submit('פתרון בשני טורים', { ...screen.fields, ...choice, wpSave: '1' });
-    expect(resolved.status, resolved.html.slice(0, 300)).to.equal(302);
+    expect(resolved.status, resolved.says()).to.equal(302);
     const top = await topOf('פתרון בשני טורים');
     expect(top.parentid).to.equal(imported.revid);
     expect(top.slots.main.content).to.equal(mine);
