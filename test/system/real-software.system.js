@@ -907,37 +907,12 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
       localRev: top.revid, base: { rev: overlap.siteRev, timestamp: '2030-01-01T10:00:00Z' }, baseLocalRev: overlap.imported.revid, status: 'pending', conflict: null
     });
 
-    // A line apart: merged and saved at once on Linux and macOS. On Windows
-    // the app switches the merge off (HamichlolSettings.php): the conflict
-    // screen, as for overlapping changes
+    // A line apart: merged and saved at once where install.php found a GNU
+    // diff3 (on the Windows runner too, 8 December 2026); the conflict screen
+    // where it found none
     const settings = getPaths().localSettings;
     const apart = await conflictOn('פתרון ממוזג', 96002, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
-    if (process.platform === 'win32') {
-      expect(fs.readFileSync(path.join(getPaths().mediaWikiPath, 'HamichlolSettings.php'), 'utf8')).to.include('$wgDiff3 = false;');
-      expect(apart.saved.status, apart.saved.says()).to.equal(200);
-      expect(formOf(apart.saved.html).conflict).to.be.true;
-
-      // What the diff3 install.php found does there, for the record (CI's log):
-      // a save with it answered HTTP 500 (8 December 2026)
-      const found = installerDiff3();
-      console.log(`diff3 found by install.php: ${found}`);
-      if (found) {
-        const before = fs.readFileSync(settings, 'utf8');
-        fs.writeFileSync(settings, `${before}\n$wgDiff3 = '${found.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}';\n`);
-        await new Promise(resolve => setTimeout(resolve, 3000));
-        try {
-          const tried = await conflictOn('פתרון עם diff3 של חלונות', 96005, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
-          console.log(`a save that needs a merge, with that diff3: ${tried.saved.says().slice(0, 8000)}`);
-        } catch (error) {
-          console.log(`a save that needs a merge, with that diff3, failed: ${error.stack}`);
-        } finally {
-          fs.writeFileSync(settings, before);
-          await new Promise(resolve => setTimeout(resolve, 3000));
-        }
-      }
-      return;
-    }
-    expect(fs.readFileSync(path.join(getPaths().mediaWikiPath, 'HamichlolSettings.php'), 'utf8')).not.to.include('wgDiff3');
+    console.log(`diff3 found by install.php: ${installerDiff3()}`);
     if (!installerDiff3()) {
       // No GNU diff3 on this computer: install.php left the merge off
       expect(apart.saved.status, apart.saved.says()).to.equal(200);

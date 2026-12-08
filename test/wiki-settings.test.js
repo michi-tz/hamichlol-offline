@@ -77,14 +77,6 @@ describe('App-managed wiki settings', function() {
       expect(wikiSettings.loadsDownloadedExtension(mw, 'TwoColConflict')).to.be.true;
     });
 
-    it('should switch the three-way merge (diff3) off on Windows only, so a save never answers HTTP 500 there', function() {
-      tree(['Cite']);
-      expect(buildSettings(mw, 'win32')).to.include('$wgDiff3 = false;');
-      for (const platform of ['linux', 'darwin']) {
-        expect(buildSettings(mw, platform)).not.to.include('wgDiff3');
-      }
-    });
-
     it('should leave CodeEditor off without WikiEditor, which it needs', function() {
       tree(['CodeEditor', 'Scribunto']);
 

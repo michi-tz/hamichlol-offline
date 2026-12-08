@@ -166,9 +166,8 @@ function availableExtensions(mediaWikiDir) {
   return [...EXTENSIONS, ...DOWNLOADED_EXTENSIONS].filter(name => fs.existsSync(path.join(mediaWikiDir, 'extensions', name, 'extension.json')));
 }
 
-// Content of HamichlolSettings.php for the MediaWiki tree in `mediaWikiDir`,
-// on `platform` (process.platform).
-function buildSettings(mediaWikiDir, platform = process.platform) {
+// Content of HamichlolSettings.php for the MediaWiki tree in `mediaWikiDir`.
+function buildSettings(mediaWikiDir) {
   const extensions = availableExtensions(mediaWikiDir);
   // CodeEditor cannot be loaded without WikiEditor
   const loaded = extensions.filter(name => name !== 'CodeEditor' || extensions.includes('WikiEditor'));
@@ -222,13 +221,6 @@ function buildSettings(mediaWikiDir, platform = process.platform) {
     '# Off on the site too: {{#len:}} and the other string functions stay unparsed there',
     '$wgPFEnableStringFunctions = false;',
     '',
-    ...(platform === 'win32' ? [
-      '## No three-way merge on Windows: with the diff3.exe the installer finds there',
-      '## (Git for Windows has one), saving an edit that needs a merge answered HTTP 500',
-      '## (CI, 8 December 2026). Without it, MediaWiki shows its conflict screen instead.',
-      '$wgDiff3 = false;',
-      ''
-    ] : []),
     '## Offline: nothing may wait for a service on the network',
     '$wgUseInstantCommons = false;',
     '$wgPingback = false;',
