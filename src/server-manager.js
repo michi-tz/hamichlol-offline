@@ -382,7 +382,15 @@ function dbServerArgs(database, port) {
     `--port=${port}`,
     `--bind-address=${LOOPBACK_HOST}`,
     // Valid for both MariaDB and MySQL
-    `--innodb-buffer-pool-size=${bufferPoolSizeMb(os.totalmem())}M`
+    `--innodb-buffer-pool-size=${bufferPoolSizeMb(os.totalmem())}M`,
+    // MariaDB 11.6 and later turn snapshot isolation on by default: a
+    // transaction that writes a row another one changed since it read it then
+    // fails (error 1020, "Record has changed since last read"). MediaWiki was
+    // written for InnoDB's classic REPEATABLE READ and does not expect it: a
+    // save while the background work after an import touches the same page
+    // answered HTTP 500 (CI on Windows, 8 December 2026; see the sketch).
+    // "loose": a server without the setting (MySQL, older MariaDB) ignores it.
+    '--loose-innodb-snapshot-isolation=OFF'
   ];
   if (process.platform === 'win32') {
     args.push('--console');

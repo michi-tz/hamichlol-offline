@@ -187,6 +187,52 @@ describe('Real installed software', function() {
     expect(query.general.server).to.equal(`http://127.0.0.1:${ports.phpPort}`);
   });
 
+  // MariaDB 11.6 and later turn innodb_snapshot_isolation on by default:
+  // then a transaction that read a row, and writes it after another
+  // connection changed it, fails with error 1020 ("Record has changed since
+  // last read"), which MediaWiki takes for a failed query (HTTP 500). The app
+  // starts the server with it off. Shown here on a row of the wiki's page
+  // table, from two connections: as the wiki's request and the background
+  // work after an import would
+  it('should start the database without snapshot isolation, so a save never fails on a row changed meanwhile', function() {
+    const script = path.join(dataDir, 'snapshot-isolation.php');
+    fs.writeFileSync(script, `<?php
+mysqli_report( MYSQLI_REPORT_OFF );
+$connect = function () {
+  return new mysqli( '127.0.0.1', getenv( 'T_USER' ), getenv( 'T_PASSWORD' ), getenv( 'T_DB' ), (int)getenv( 'T_PORT' ) );
+};
+$a = $connect();
+$b = $connect();
+$global = $a->query( 'SELECT @@GLOBAL.innodb_snapshot_isolation' );
+$result = [ 'server' => $global ? (int)$global->fetch_row()[0] : null ];
+$page = (int)$a->query( 'SELECT MIN(page_id) FROM mw_page' )->fetch_row()[0];
+// A write of the same value changes nothing: every write here is new
+$stamp = 20260101000000;
+foreach ( [ 'asStarted' => null, 'on' => 1 ] as $name => $value ) {
+  if ( $value !== null ) {
+    $a->query( "SET SESSION innodb_snapshot_isolation = $value" );
+  }
+  $a->query( 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ' );
+  $a->begin_transaction();
+  $a->query( "SELECT page_touched FROM mw_page WHERE page_id = $page" )->fetch_row();
+  $stamp += 2;
+  $b->query( "UPDATE mw_page SET page_touched = '" . ( $stamp - 1 ) . "' WHERE page_id = $page" );
+  $done = $a->query( "UPDATE mw_page SET page_touched = '$stamp' WHERE page_id = $page" );
+  $result[$name] = $done ? 0 : $a->errno;
+  $a->rollback();
+}
+echo json_encode( $result );
+`);
+    const { phpExe, phpIni } = getPaths();
+    const [php, ini] = fs.existsSync(phpExe) && fs.existsSync(phpIni) ? [phpExe, ['-c', phpIni]] : [systemTools.findSystemPhp().exe, []];
+    const output = execFileSync(php, [...ini, script], {
+      env: { ...process.env, T_USER: CONFIG.dbUser, T_PASSWORD: CONFIG.dbPassword, T_DB: CONFIG.dbName, T_PORT: String(ports.mysqlPort) }
+    }).toString();
+    const result = JSON.parse(output.slice(output.indexOf('{')));
+    // Off as the app starts it; on, the write fails (on a server that has the setting)
+    expect(result).to.deep.equal({ server: 0, asStarted: 0, on: 1020 });
+  });
+
   it('should enable the bundled extensions and the site\'s namespaces', async function() {
     const { query } = await api('action=query&meta=siteinfo&siprop=general|namespaces|namespacealiases|extensions&formatversion=2');
 
