@@ -227,6 +227,29 @@ describe('Application window (dev mode)', function() {
       return text.split('\n').slice(1).map(line => (/#[0-9A-F]{6}/i.exec(line) || [''])[0]);
     });
   }
+  // The same, read again until `done(regions)` holds or `timeout` ms passed:
+  // a view shows on the screen only once its page has painted, a little after
+  // it is added. Resolves with the last reading (null where the screen cannot
+  // be read), for the test to assert on.
+  async function screenRegionsWhen(regions, done, timeout = 5000) {
+    const deadline = Date.now() + timeout;
+    for (;;) {
+      const read = await screenRegions(regions);
+      if (!read || done(read) || Date.now() > deadline) {
+        return read;
+      }
+    }
+  }
+  // The regions once the screen is settled (two readings in a row alike):
+  // what was just shown may still be painting
+  async function settledScreenRegions(regions, timeout = 5000) {
+    let last = await screenRegions(regions);
+    return last && screenRegionsWhen(regions, read => {
+      const same = read.every((region, index) => changedPixels(last[index], region) === 0);
+      last = read;
+      return same;
+    }, timeout);
+  }
   // How many of the small picture's pixels differ by more than a little
   function changedPixels(before, after) {
     const value = hex => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16));
@@ -323,7 +346,7 @@ describe('Application window (dev mode)', function() {
       const shown = await wikiView();
       // The left and right strips of the window, before the panel opens over the wiki
       const strips = [[0.02, 0.2, 0.25, 0.6], [0.73, 0.2, 0.25, 0.6]];
-      const before = await screenRegions(strips);
+      const before = await settledScreenRegions(strips);
       await page.evaluate(() => require('electron').ipcRenderer.invoke('show-notifications', 'alert'));
       await panelPage();
       // The wiki fills the window; the panel lies over it, below the bar
@@ -337,7 +360,7 @@ describe('Application window (dev mode)', function() {
       expect(over.bounds.width).to.equal(380);
       // On the screen: the left of the window changed (the panel is there,
       // over the wiki), its right did not (the wiki, as it was)
-      const after = await screenRegions(strips);
+      const after = before && await screenRegionsWhen(strips, read => changedPixels(before[0], read[0]) > 5);
       if (before && after) {
         expect(changedPixels(before[0], after[0]), 'pixels changed at the left').to.be.above(5);
         expect(changedPixels(before[1], after[1]), 'pixels changed at the right').to.equal(0);
@@ -638,7 +661,7 @@ describe('Application window (dev mode)', function() {
       await page.waitForFunction(() => document.body.classList.contains('wiki-mode'));
       // The bar, and the two sides of the wiki, before the screen opens
       const regions = [[0.3, 0.01, 0.4, 0.04], [0.02, 0.2, 0.25, 0.6], [0.73, 0.2, 0.25, 0.6]];
-      const before = await screenRegions(regions);
+      const before = await settledScreenRegions(regions);
       const screen = await openScreen();
 
       // Over the whole window below the bar, at the top of the views
@@ -647,7 +670,7 @@ describe('Application window (dev mode)', function() {
       expect(info.bounds).to.deep.equal({ x: 0, y: 48, width: info.contentSize[0], height: info.contentSize[1] - 48 });
       // On the screen: both sides covered, the bar as it was; the list at the
       // right (the page is right to left), the diff at the left
-      const after = await screenRegions(regions);
+      const after = before && await screenRegionsWhen(regions, read => changedPixels(before[1], read[1]) > 5 && changedPixels(before[2], read[2]) > 5);
       if (before && after) {
         expect(changedPixels(before[0], after[0]), 'pixels changed in the bar').to.equal(0);
         expect(changedPixels(before[1], after[1]), 'pixels changed at the left').to.be.above(5);
@@ -722,7 +745,7 @@ describe('Application window (dev mode)', function() {
         await page.waitForTimeout(50);
       }
       expect(await screenInfo()).to.be.null;
-      const closed = await screenRegions(regions);
+      const closed = before && await screenRegionsWhen(regions, read => changedPixels(before[1], read[1]) === 0);
       if (before && closed) {
         expect(changedPixels(before[1], closed[1]), 'the wiki at the left, after closing').to.equal(0);
       }
