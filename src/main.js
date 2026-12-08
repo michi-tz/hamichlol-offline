@@ -793,6 +793,8 @@ async function resolveFromScreen(value) {
       wpSummary: prepared.summary,
       editRevId: String(prepared.editRevId),
       wpDiff: '1',
+      // No VisualEditor on this form (HamichlolSettings.php)
+      [wikiSettings.RESOLVE_FIELD]: '1',
       wpUltimateParam: '1',
       wpUnicodeCheck: UNICODE_CHECK
     });

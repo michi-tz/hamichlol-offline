@@ -28,6 +28,13 @@ const fs = require('fs');
 const path = require('path');
 
 const SETTINGS_FILE = 'HamichlolSettings.php';
+// The field of the edit form the app posts to resolve a conflict (main.js):
+// no VisualEditor on that form
+const RESOLVE_FIELD = 'hamichlolResolve';
+// Around the lines of the downloaded extensions, which need no update.php
+// (see settingsHash)
+const DOWNLOADED_BLOCK_START = '## Not in the release archive: downloaded by the app (the owner\'s exception, 8 December 2026)';
+const DOWNLOADED_BLOCK_END = '## End of the downloaded extensions';
 // Which settings file update.php last ran for, successfully
 const SCHEMA_STAMP_FILE = 'HamichlolSettings.schema.json';
 // Which settings file the update failed for, and since when the wiki runs
@@ -187,10 +194,11 @@ function buildSettings(mediaWikiDir) {
     '] );',
     '',
     ...(extensions.includes('TwoColConflict') ? [
-      '## Not in the release archive: downloaded by the app (the owner\'s exception, 8 December 2026)',
+      DOWNLOADED_BLOCK_START,
       '# The edit conflict screen in two columns, for every user (not a beta feature)',
       "wfLoadExtension( 'TwoColConflict' );",
       '$wgTwoColConflictBetaFeature = false;',
+      DOWNLOADED_BLOCK_END,
       ''
     ] : []),
     '## Namespaces as on the site, so imported titles land in the same namespace',
@@ -221,6 +229,19 @@ function buildSettings(mediaWikiDir) {
     '# Off on the site too: {{#len:}} and the other string functions stay unparsed there',
     '$wgPFEnableStringFunctions = false;',
     '',
+    '## Resolving a conflict: the app posts the edit form with the field hamichlolResolve.',
+    '## No VisualEditor there: its switch would take the text box into an editor that saves',
+    '## over the current revision, without the three-way merge the form makes.',
+    "$wgHooks['VisualEditorBeforeEditor'][] = static function () {",
+    `\treturn !\\MediaWiki\\Context\\RequestContext::getMain()->getRequest()->getCheck( ${phpString(RESOLVE_FIELD)} );`,
+    '};',
+    '# The field goes on in the form, through the conflict screen to the save',
+    "$wgHooks['EditPage::showEditForm:fields'][] = static function ( $editPage, $output ) {",
+    `\tif ( $output->getRequest()->getCheck( ${phpString(RESOLVE_FIELD)} ) ) {`,
+    `\t\t$output->addHTML( \\MediaWiki\\Html\\Html::hidden( ${phpString(RESOLVE_FIELD)}, '1' ) );`,
+    '\t}',
+    '};',
+    '',
     '## Offline: nothing may wait for a service on the network',
     '$wgUseInstantCommons = false;',
     '$wgPingback = false;',
@@ -248,9 +269,16 @@ function loadsDownloadedExtension(mediaWikiDir, name) {
   return Boolean(source) && DOWNLOADED_EXTENSIONS.includes(name) && source.includes(`wfLoadExtension( ${phpString(name)} );`);
 }
 
-// Fingerprint of a settings file's content, for SCHEMA_STAMP_FILE.
+// Fingerprint of a settings file's content, for SCHEMA_STAMP_FILE: of what
+// may need update.php. The block of the downloaded extensions is left out:
+// TwoColConflict has no tables, and an optional download must never cost a
+// copy of the database and update.php at the next start, nor block
+// synchronisation when that update fails. The file is still rewritten with it.
 function settingsHash(content) {
-  return crypto.createHash('sha256').update(content).digest('hex');
+  const start = content.indexOf(DOWNLOADED_BLOCK_START);
+  const end = content.indexOf(DOWNLOADED_BLOCK_END);
+  const schemaPart = start !== -1 && end > start ? content.slice(0, start) + content.slice(end + `${DOWNLOADED_BLOCK_END}\n\n`.length) : content;
+  return crypto.createHash('sha256').update(schemaPart).digest('hex');
 }
 
 function readIfExists(file) {
@@ -531,6 +559,7 @@ module.exports = {
   addInclude,
   removeInclude,
   settingsHash,
+  RESOLVE_FIELD,
   makeProgramsExecutable,
   LUA_INTERPRETER_FILE,
   fixWindowsLuaLaunch,

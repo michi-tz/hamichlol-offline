@@ -295,8 +295,10 @@ function isRecorded(timestamp, sha1, record) {
 // SHA-1, and it must match (for an edit whose base was unknown). `copy`: the
 // page's copy of a site's revision put on top here to resolve a conflict
 // (siteCopies; see bringSiteRevisionUp), which stands for that revision of
-// the site, as an anchor does; strictly, only while the record names it, by
-// its time and its SHA-1 both.
+// the site, as an anchor does, but only while the record of this title names
+// that revision, by its time and its SHA-1 both: the copy is the page's, and
+// a page moved here since (another title, no record or another one) is not
+// the site's page of the copy. Otherwise the base is not known.
 // baseLocalRev: the local revision the base is (the anchor's, or the nearest
 // one not made here, also when it is not known to be the site's), which the
 // edit is shown against; null for a new page.
@@ -311,7 +313,7 @@ function findBase(top, chain, anchor, record, { strict = false, copy = null } = 
     if (copy && parentId === copy.localRev) {
       const named = Boolean(record) && record.rev === copy.siteRev && record.timestamp === copy.siteTimestamp &&
         Boolean(record.sha1) && record.sha1 === copy.sha1;
-      if (strict && !named) {
+      if (!named) {
         return { base: null, baseUnknown: true, baseLocalRev: parentId };
       }
       return { base: { rev: copy.siteRev, timestamp: copy.siteTimestamp }, baseUnknown: false, baseLocalRev: parentId };
@@ -561,7 +563,13 @@ async function runScan() {
         // page's copy of the site's revision (siteCopies), put on top for the
         // resolution when the import went under the edit: then it must stand
         // for the revision the record names, by its time and SHA-1 both.
+        // A revision whose text is the site's revision's (a null revision
+        // the user made on it: a protection, a move away and back) resolves
+        // nothing: the edit stays as it was, with its own text.
         const found = findBase(top, chain, null, record, { strict: true, copy: copyOf(top.page_id) });
+        if (top.sha1 === record.sha1) {
+          break;
+        }
         if (found.base && found.base.rev === record.rev) {
           entry = newEntry(found);
           outbox.entries[title] = entry;
@@ -1155,6 +1163,11 @@ function prepareResolution(title, { onProgress = () => {} } = {}) {
 
 async function runPrepare(title, onProgress) {
   const entryOf = () => (typeof title === 'string' ? syncState.readOutbox(dataPath()).entries[title] : null);
+  if (!entryOf()) {
+    throw new Error('אין בדף הזה עריכה מקומית שממתינה להעלאה');
+  }
+  // The edit as the local wiki has it now: its newest revision
+  await scan();
   const entry = entryOf();
   if (!entry) {
     throw new Error('אין בדף הזה עריכה מקומית שממתינה להעלאה');
@@ -1206,7 +1219,21 @@ async function runPrepare(title, onProgress) {
   let outcome = await importedOutcome(imported);
   let siteCopy = false;
   if (outcome.status === 'underLocal') {
-    const copy = await bringSiteRevisionUp(entry, record, onProgress);
+    // In the scans' queue (an import scans, so it is done before): the edit
+    // looked at again, and nothing saved over a revision made since
+    const copy = await serial('siteCopy', async () => {
+      await runScan();
+      const latest = entryOf();
+      if (!latest || latest.localRev !== entry.localRev || !resolvable(latest)) {
+        throw new Error('העריכה השתנתה מאז שהתחיל הפתרון. יש לעיין בה שוב');
+      }
+      const made = await bringSiteRevisionUp(latest, record, onProgress);
+      await runScan();
+      return made;
+    });
+    if (copy.sameText) {
+      throw new Error('הטקסט של העריכה זהה לגרסה הנוכחית שבאתר, ולכן אין מה להעלות. העריכה הוסרה מהרשימה');
+    }
     outcome = { status: 'done', importedLocalRev: copy.localRev };
     siteCopy = true;
   } else if (outcome.status !== 'done') {
@@ -1254,8 +1281,15 @@ function recordSiteCopy(pageId, localRev, record) {
 // takes for the user's edit; and remembered (siteCopies, by page) as standing
 // for that revision of the site, once its SHA-1 is checked to be the site's.
 // A copy already on top (asked again, or recorded before the app stopped) is
-// taken as it is, never made twice. Resolves with { localRev }; rejects
-// (Hebrew) with nothing changed when the text cannot be copied exactly.
+// taken as it is, never made twice. The page's current revision must be the
+// edit itself, or a revision of the system user (a copy, of this or an older
+// revision of the site): nothing is saved over a revision made since.
+// The edit's text may be the site's text already: then there is nothing to
+// upload, as when the site answers nochange, and the edit is taken for
+// uploaded (an anchor). Resolves with { localRev } or { sameText: true };
+// rejects (Hebrew) when the text cannot be copied exactly: with nothing
+// changed, but for a saved revision that came out other than the site's
+// text, which is left on top (and is not taken for a copy).
 async function bringSiteRevisionUp(entry, record, onProgress) {
   const wanted = base36ToHex(record.sha1);
   const top = await currentLocalRevision(entry.title);
@@ -1265,6 +1299,15 @@ async function bringSiteRevisionUp(entry, record, onProgress) {
   if (top.user === SITE_COPY_USER && top.sha1 === wanted) {
     recordSiteCopy(entry.pageId, top.revid, record);
     return { localRev: top.revid };
+  }
+  if (top.revid !== entry.localRev && top.user !== SITE_COPY_USER) {
+    throw new Error('בדף המקומי יש גרסה חדשה מהעריכה. יש לעיין בה שוב');
+  }
+  if (top.revid === entry.localRev && top.sha1 === wanted) {
+    const outbox = syncState.readOutbox(dataPath());
+    outbox.anchors[entry.title] = { localRev: entry.localRev, siteRev: record.rev, siteTimestamp: record.timestamp };
+    syncState.writeOutbox(dataPath(), outbox);
+    return { sameText: true };
   }
   // The site's revision as imported here: by its time and its SHA-1
   const { query } = await localWiki.api({
@@ -1286,13 +1329,17 @@ async function bringSiteRevisionUp(entry, record, onProgress) {
     throw new Error('הוויקי המקומי היה משנה את הטקסט של הגרסה שבאתר בשמירה (למשל חתימה או "subst"), ולכן אי אפשר להציג אותה מעל העריכה. אפשר להעתיק את הטקסט או לוותר על העריכה');
   }
   onProgress('מציג את הגרסה שבאתר בדף המקומי...');
-  await serverManager.runMaintenance('edit', ['--summary', SITE_COPY_SUMMARY, '--nocreate', entry.title], {
+  // "--": a title may start with "-"
+  await serverManager.runMaintenance('edit', ['--summary', SITE_COPY_SUMMARY, '--nocreate', '--', entry.title], {
     label: 'edit.php',
     input: Readable.from([Buffer.from(text, 'utf8')])
   });
   const saved = await currentLocalRevision(entry.title);
-  if (!saved || saved.user !== SITE_COPY_USER || saved.sha1 !== wanted || saved.revid === top.revid) {
-    throw new Error('הגרסה שבאתר לא נשמרה בדף המקומי כפי שהיא');
+  if (!saved || saved.revid === top.revid) {
+    throw new Error('הגרסה שבאתר לא נשמרה בדף המקומי');
+  }
+  if (saved.user !== SITE_COPY_USER || saved.sha1 !== wanted) {
+    throw new Error('בראש הדף המקומי נשמרה גרסה שהטקסט שלה שונה מהגרסה שבאתר, ולכן היא לא משמשת לפתרון. העריכה שלך שמורה בהיסטוריה של הדף');
   }
   recordSiteCopy(entry.pageId, saved.revid, record);
   return { localRev: saved.revid };

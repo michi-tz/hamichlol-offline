@@ -120,7 +120,8 @@ async function apiPost(params) {
 // What saving `text` as page `title` would store: MediaWiki's pre-save
 // transform (signatures, subst:, the pipe trick, trailing blanks at the end)
 async function preSaveText(title, text) {
-  const { parse } = await apiPost({ action: 'parse', onlypst: '1', title, contentmodel: 'wikitext', text });
+  // The title's own content model (ApiParse takes it from the title)
+  const { parse } = await apiPost({ action: 'parse', onlypst: '1', title, text });
   if (!parse || typeof parse.text !== 'string') {
     throw new Error('הוויקי המקומי לא החזיר את הטקסט כפי שיישמר');
   }

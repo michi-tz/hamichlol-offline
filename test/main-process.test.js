@@ -1374,6 +1374,8 @@ describe('Electron main process', function() {
         wpSummary: 'תקציר',
         editRevId: '100',
         wpDiff: '1',
+        // VisualEditor kept off this form (HamichlolSettings.php)
+        hamichlolResolve: '1',
         wpUltimateParam: '1',
         wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ'
       });
@@ -1417,6 +1419,27 @@ describe('Electron main process', function() {
       }
       const notices = window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
       expect(notices.pop()).to.equal('בהתנגשות: שמרו את הדף כדי לסיים; במסך ההתנגשות, מימין הטקסט שבאתר ומשמאל הטקסט שלכם, ובכל שורה בוחרים מה יישמר');
+    });
+
+    it('should end the resolution when the page leaves the form within the page (history.pushState)', async function() {
+      const outbox = require('../src/sync/outbox');
+      outbox.prepareResolution = async title => ({ title, text: 'טקסט', summary: '', editRevId: 100, againstCurrent: false });
+      const scans = [];
+      outbox.scan = async () => {
+        scans.push('scan');
+      };
+      const window = fake.windows[0];
+      const sentBefore = window.sent.length;
+      expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
+      const notices = () => window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
+      expect(notices().pop()).to.be.a('string');
+      const contents = wikiContents();
+      const port = new URL(contents.url).port;
+      // As VisualEditor goes to the page without a load
+      contents.url = `http://127.0.0.1:${port}/index.php?title=${encodeURIComponent('בהתנגשות')}&veaction=edit`;
+      contents.emit('did-navigate-in-page', {}, contents.url, true);
+      expect(notices().pop()).to.be.undefined;
+      expect(scans).to.deep.equal(['scan']);
     });
 
     it('should say in the bar that the page shows the site\'s text when it was put on top for the resolution', async function() {

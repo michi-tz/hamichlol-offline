@@ -154,8 +154,15 @@ class WikiView {
     for (const event of ['page-title-updated', 'did-navigate', 'did-navigate-in-page']) {
       contents.on(event, () => this.onChange());
     }
+    // Also within the page (history.pushState, as VisualEditor does): the
+    // address changes without a load
     contents.on('did-navigate', () => {
       if (this.view === view) {
+        this.onNavigate(contents.getURL());
+      }
+    });
+    contents.on('did-navigate-in-page', (event, url, isMainFrame) => {
+      if (this.view === view && isMainFrame) {
         this.onNavigate(contents.getURL());
       }
     });

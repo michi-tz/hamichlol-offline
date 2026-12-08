@@ -228,6 +228,37 @@ function localApi(url) {
 const sha1Base36 = text => BigInt(`0x${require('crypto').createHash('sha1').update(text, 'utf8').digest('hex')}`).toString(36).padStart(31, '0');
 const fullTitle = (names, page) => `${names[page.ns] ? `${names[page.ns]}:` : ''}${page.title.replace(/_/g, ' ')}`;
 
+// edit.php's arguments, read as MediaWiki's maintenance scripts read them:
+// options (those that take a value, the next argument), until "--", after
+// which everything is an argument; an unknown option is an error
+function editArguments(scriptArgs) {
+  const withValue = ['summary', 'user', 'slot'];
+  const flags = ['minor', 'bot', 'autosummary', 'no-rc', 'nocreate', 'createonly', 'parse-title'];
+  const options = {};
+  const positional = [];
+  for (let at = 0; at < scriptArgs.length; at++) {
+    const arg = scriptArgs[at];
+    if (arg === '--') {
+      positional.push(...scriptArgs.slice(at + 1));
+      break;
+    }
+    if (arg.startsWith('-')) {
+      const name = arg.replace(/^--?/, '');
+      if (withValue.includes(name)) {
+        options[name] = scriptArgs[++at];
+      } else if (flags.includes(name)) {
+        options[name] = true;
+      } else {
+        console.error(`edit.php: unknown option ${arg}`);
+        process.exit(1);
+      }
+      continue;
+    }
+    positional.push(arg);
+  }
+  return { options, positional };
+}
+
 // What edit.php does to the wiki in $FAKE_PHP_WIKI: the text it read becomes
 // the page's new current revision, by the system user
 function editInWiki(title, text, summary) {
@@ -305,7 +336,12 @@ function runSyncScript(script, scriptArgs) {
       importIntoWiki(entry.input);
     }
     if (script === 'edit' && process.env.FAKE_PHP_FAIL_SCRIPT !== script) {
-      editInWiki(scriptArgs[scriptArgs.length - 1], entry.input || '', valueAfter('--summary') || '');
+      const { options, positional } = editArguments(scriptArgs);
+      if (positional.length !== 1) {
+        console.error(`edit.php: expected one title, got ${JSON.stringify(positional)}`);
+        process.exit(1);
+      }
+      editInWiki(positional[0], entry.input || '', options.summary || '');
     }
     if (process.env.FAKE_PHP_HANG_SCRIPT === script) {
       setInterval(() => {}, 1000);
@@ -443,7 +479,10 @@ if (args[0] === '-r') {
           response.end(JSON.stringify({ errors: [{ code: 'badrequest', text: 'Not handled by the fake' }] }));
           return;
         }
-        const text = form.get('text').replace(/\s+$/, '').replace(/~~~~/g, '[[משתמש:127.0.0.1|127.0.0.1]]');
+        // The model: the one asked for, or the title's (a module, in
+        // namespace 828, is Lua, which has no transform)
+        const model = form.get('contentmodel') || (/^יחידה:/.test(form.get('title')) ? 'Scribunto' : 'wikitext');
+        const text = model !== 'wikitext' ? form.get('text') : form.get('text').replace(/\s+$/, '').replace(/~~~~/g, '[[משתמש:127.0.0.1|127.0.0.1]]');
         response.end(JSON.stringify({ parse: { title: form.get('title'), text } }));
       });
       return;

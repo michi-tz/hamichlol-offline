@@ -832,6 +832,12 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
       const says = () => `HTTP ${response.status}\n${html.slice(0, 1500)}\n${describeFailure(html)}`;
       return { status: response.status, html, says };
     };
+    // A page of the local wiki, as the logged-in browser gets it
+    const page = async params => {
+      const response = await fetch(`${index}?${new URLSearchParams(params)}`, { headers: { Cookie: cookies() } });
+      keep(response);
+      return response.text();
+    };
     const decode = text => text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&amp;/g, '&');
     // What the edit form holds, as a browser would send it on "save"
     const formOf = html => {
@@ -903,7 +909,7 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
 
       // The edit page, sent as main.js sends it
       const shown = await submit(title, {
-        wpTextbox1: mine, wpSummary: 'עריכה מקומית', editRevId: String(base), wpDiff: '1', wpUltimateParam: '1', wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ'
+        wpTextbox1: mine, wpSummary: 'עריכה מקומית', editRevId: String(base), wpDiff: '1', hamichlolResolve: '1', wpUltimateParam: '1', wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ'
       });
       expect(shown.status).to.equal(200);
       const form = formOf(shown.html);
@@ -913,9 +919,17 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
       expect(form.fields).to.include({ editRevId: String(base), wpSummary: 'עריכה מקומית' });
       expect(form.fields.wpEditToken).to.match(/[0-9a-f]{32,}\+\\$/);
       expect(form.fields.wpEdittime || '').to.equal('');
-      // Not taken over by VisualEditor
+      // Not taken over by VisualEditor, and with no switch to it: its
+      // switch would save on the current revision, with no merge
       expect(shown.html).to.match(/"wgAction":"submit"/);
+      expect(shown.html).not.to.include(VE_INIT);
+      expect(form.fields.hamichlolResolve).to.equal('1');
       const saved = await submit(title, { ...form.fields, wpSave: '1' });
+      if (saved.status === 200) {
+        // The conflict screen keeps the form the app's, and VisualEditor off
+        expect(formOf(saved.html).fields.hamichlolResolve).to.equal('1');
+        expect(saved.html).not.to.include(VE_INIT);
+      }
       return { saved, siteRev, imported };
     }
 
@@ -954,17 +968,25 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
       expect((await topOf(title)).revid).to.equal(copy.localRev);
 
       const shown = await submit(title, {
-        wpTextbox1: mine, wpSummary: 'עריכה מקומית', editRevId: String(base), wpDiff: '1', wpUltimateParam: '1', wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ'
+        wpTextbox1: mine, wpSummary: 'עריכה מקומית', editRevId: String(base), wpDiff: '1', hamichlolResolve: '1', wpUltimateParam: '1', wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ'
       });
       expect(shown.status, shown.says()).to.equal(200);
       const form = formOf(shown.html);
       expect(form.fields.wpTextbox1.replace(/\n$/, '')).to.equal(mine);
+      expect(shown.html).not.to.include(VE_INIT);
       const saved = await submit(title, { ...form.fields, wpSave: '1' });
+      if (saved.status === 200) {
+        expect(formOf(saved.html).fields.hamichlolResolve).to.equal('1');
+        expect(saved.html).not.to.include(VE_INIT);
+      }
       return { saved, siteRev, copy: copy.localRev, local, base };
     }
 
-    return { submit, formOf, topOf, entryOf, lines, conflictOn, siteCopyOn, outbox };
+    return { submit, page, formOf, topOf, entryOf, lines, conflictOn, siteCopyOn, outbox };
   }
+
+  // The module that offers the switch to VisualEditor on a page
+  const VE_INIT = 'ext.visualEditor.desktopArticleTarget.init';
 
   // The diff3 install.php found for the local wiki (in LocalSettings.php), or null
   function installerDiff3() {
@@ -975,7 +997,10 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
   }
 
   it('should resolve a conflict in the local edit page, and take the result for an edit on the site\'s revision', async function() {
-    const { submit, formOf, topOf, entryOf, lines, conflictOn, outbox } = await editPageKit();
+    const { submit, page, formOf, topOf, entryOf, lines, conflictOn, outbox } = await editPageKit();
+
+    // A normal edit still offers VisualEditor: only the app's form is kept off it
+    expect(await page({ title: 'עמוד ראשי', action: 'edit' })).to.include(VE_INIT);
 
     // Overlapping: MediaWiki's conflict screen. Its upper box holds the
     // site's text, the lower one the user's; the resolution saved from it
@@ -1032,20 +1057,20 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     const { submit, formOf, topOf, entryOf, lines, siteCopyOn, outbox } = await editPageKit();
 
     // Overlapping: the conflict screen, then the resolution saved from it
-    const overlap = await siteCopyOn('ישנה מהאתר, חופף', 96011, lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+    const overlap = await siteCopyOn('-ישנה מהאתר, חופף', 96011, lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
     expect(overlap.saved.status, overlap.saved.says()).to.equal(200);
     const screen = formOf(overlap.saved.html);
     expect(screen.conflict).to.be.true;
     expect(screen.fields.wpTextbox1.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה באתר'));
     expect(screen.fields.editRevId).to.equal(String(overlap.copy));
     const resolvedText = lines(null, null, null, null, 'שורה ה באתר ומקומית');
-    const resolved = await submit('ישנה מהאתר, חופף', { ...screen.fields, wpTextbox1: resolvedText, wpSave: '1' });
+    const resolved = await submit('-ישנה מהאתר, חופף', { ...screen.fields, wpTextbox1: resolvedText, wpSave: '1' });
     expect(resolved.status, resolved.says()).to.equal(302);
-    const top = await topOf('ישנה מהאתר, חופף');
+    const top = await topOf('-ישנה מהאתר, חופף');
     expect(top.parentid).to.equal(overlap.copy);
     expect(top.slots.main.content).to.equal(resolvedText);
     await outbox.scan();
-    expect(entryOf('ישנה מהאתר, חופף')).to.deep.include({
+    expect(entryOf('-ישנה מהאתר, חופף')).to.deep.include({
       localRev: top.revid, base: { rev: overlap.siteRev, timestamp: '2026-06-01T10:00:00Z' }, baseLocalRev: overlap.copy,
       status: 'pending', conflict: null, includesDiscarded: false, afterMerge: false, showsSiteCopy: false
     });
