@@ -9,6 +9,7 @@ const { EventEmitter } = require('events');
 const fs = require('fs');
 const Module = require('module');
 const path = require('path');
+const { pathToFileURL } = require('url');
 
 const { VALID_CONFIG, makeTempDir, removeDir, delay, setEnv } = require('./helpers');
 const { findItem } = require('../src/menu');
@@ -57,8 +58,10 @@ class FakeWebContents extends EventEmitter {
     this.windowOpenHandler = handler;
   }
 
+  // As Electron does: a file URL, with forward slashes also on Windows
+  // (file:///C:/...), so the page's name ends the address there too
   loadFile(file) {
-    this.url = `file://${file}`;
+    this.url = pathToFileURL(file).href;
     return Promise.resolve();
   }
 
