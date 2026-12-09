@@ -1661,6 +1661,23 @@ describe('Sync: local edits waiting to be uploaded', function() {
         expect(outbox.getStatus().entries.find(entry => entry.title === 'ירושלים').resolvable).to.be.false;
       });
 
+      it('should keep the edit\'s own text when a null revision made on the site\'s revision is current, also after a newer import went under it', async function() {
+        await outbox.scan();
+        conflict('ירושלים', 'changedOnSite');
+        imported();
+        // A null revision on it (a protection, say): its text is its parent's
+        addRevision(1, { id: 103, timestamp: '20261208100000', sha1: 'sha1of102', text: 'מהאתר, חדש' });
+        await outbox.scan();
+        expect(entries()['ירושלים']).to.include({ localRev: 101, status: 'conflict' });
+        // A newer revision of the site, older than the null revision by the
+        // clock: imported under it, and the record names it
+        wiki.revisions.push({ id: 104, page: 1, parent: 102, timestamp: '20261207090000', local: false, sha1: 'sha1of104', text: 'מהאתר, חדש יותר' });
+        writeWiki();
+        syncState.recordPages(tempDir, [{ title: 'ירושלים', revId: 5006, timestamp: '2026-12-07T09:00:00Z', sha1: 'sha1of104' }]);
+        await outbox.scan();
+        expect(entries()['ירושלים']).to.include({ localRev: 101, status: 'conflict' });
+      });
+
       it('should take a revision made on the imported revision for an edit on it, for an edit whose base was unknown', async function() {
         await outbox.scan();
         expect(entries()['בסיס לא ידוע']).to.include({ conflict: 'baseUnknown' });
@@ -1801,6 +1818,87 @@ describe('Sync: local edits waiting to be uploaded', function() {
           const prepared = await outbox.prepareResolution('ירושלים');
           wiki = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
           expect(prepared).to.deep.include({ againstCurrent: true, editRevId: page(1).latest });
+        });
+
+        it('should take the edit for made on the site\'s text for any conflict, not only one whose base was not known', async function() {
+          conflict('ירושלים', 'changedOnSite');
+          // The site's text went back to the edit's base (100), older than the edit
+          site.pages['ירושלים'] = { revid: 5005, timestamp: '2026-12-03T09:00:00Z', text: 'מהאתר' };
+          const prepared = await outbox.prepareResolution('ירושלים');
+          expect(prepared).to.include({ settled: 'pending' });
+          expect(entries()['ירושלים']).to.deep.include({ base: { rev: 5005, timestamp: '2026-12-03T09:00:00Z' }, baseLocalRev: 100, status: 'pending', conflict: null });
+          expect(edits()).to.deep.equal([]);
+        });
+
+        it('should not take a revision of another page for the one the edit was made on (no merge from it, and no settling on its text)', async function() {
+          // Kept as it is by the scans (a conflict whose base is known): 400
+          // is a revision of another page, with the site's text
+          conflict('ירושלים', 'changedOnSite', { baseLocalRev: 400 });
+          site.pages['ירושלים'] = { revid: 5005, timestamp: '2026-12-03T09:00:00Z', text: 'כמו באתר' };
+          const prepared = await outbox.prepareResolution('ירושלים');
+          expect(prepared).to.not.have.property('settled');
+          expect(prepared).to.include({ againstCurrent: true, siteCopy: true });
+          expect(prepared.editRevId).to.not.equal(400);
+          expect(entries()['ירושלים']).to.include({ status: 'conflict' });
+        });
+
+        it('should not open the edit page on a revision of another page, whose text is another', async function() {
+          conflict('ירושלים', 'changedOnSite', { baseLocalRev: 400 });
+          site.pages['ירושלים'] = { revid: 5005, timestamp: '2026-12-06T09:00:00Z', text: 'מהאתר, חדש' };
+          const prepared = await outbox.prepareResolution('ירושלים');
+          wiki = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
+          expect(prepared).to.include({ againstCurrent: true, editRevId: page(1).latest });
+        });
+
+        it('should reject, not open the form for an overwrite, when the revision the edit was made on cannot be read', async function() {
+          conflict('ירושלים', 'changedOnSite');
+          site.pages['ירושלים'] = { revid: 5005, timestamp: '2026-12-06T09:00:00Z', text: 'מהאתר, חדש' };
+          // The instance outbox.js uses (other tests load the modules afresh)
+          const { localWiki } = outbox._internal;
+          const original = localWiki.revisionText;
+          localWiki.revisionText = async revId => {
+            if (revId === 100) {
+              localWiki.revisionText = original;
+              throw new Error('fetch failed');
+            }
+            return original(revId);
+          };
+          let error;
+          try {
+            await outbox.prepareResolution('ירושלים').catch(caught => { error = caught; });
+          } finally {
+            localWiki.revisionText = original;
+          }
+          expect(error && error.message).to.equal('fetch failed');
+        });
+
+        it('should refuse to settle an edit that changed since the resolution began', async function() {
+          conflict('ירושלים', 'changedOnSite');
+          const began = entries()['ירושלים'];
+          addRevision(1, { id: 150, timestamp: '20261206100000', text: 'עוד עריכה' });
+          const hex = require('crypto').createHash('sha1').update('מהאתר', 'utf8').digest('hex');
+          const record = { rev: 5000, timestamp: '2026-11-01T10:00:00Z', sha1: BigInt(`0x${hex}`).toString(36).padStart(31, '0') };
+          setRecord('ירושלים', record);
+          let error;
+          await outbox._internal.settleHere(began, record).catch(caught => { error = caught; });
+          expect(error && error.message).to.equal('העריכה השתנתה מאז שהתחיל הפתרון. יש לעיין בה שוב');
+        });
+
+        it('should take an edit the import showed the base of (its record had no SHA-1, and the site did not change) for pending, with no form', async function() {
+          const sha1 = BigInt(`0x${require('crypto').createHash('sha1').update('מהאתר', 'utf8').digest('hex')}`).toString(36).padStart(31, '0');
+          // The local wiki has the site's revision (so the import skips it),
+          // but the record does not say which it is
+          wiki.revisions.find(entry => entry.id === 100).sha1 = sha1;
+          writeWiki();
+          setRecord('ירושלים', { rev: 5000, timestamp: '2026-11-01T10:00:00Z' });
+          unknown();
+          const prepared = await outbox.prepareResolution('ירושלים');
+          expect(prepared).to.include({ settled: 'pending' });
+          expect(entries()['ירושלים']).to.deep.include({ base: { rev: 5000, timestamp: '2026-11-01T10:00:00Z' }, status: 'pending', conflict: null });
+          // Imported, and skipped: no second revision of the site
+          expect(site.requests.filter(request => request.params.export === '1')).to.have.lengthOf(1);
+          wiki = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
+          expect(wiki.revisions.filter(entry => entry.page === 1).map(entry => entry.id)).to.deep.equal([100, 101]);
         });
       });
 

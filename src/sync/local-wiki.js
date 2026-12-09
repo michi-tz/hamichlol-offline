@@ -143,7 +143,10 @@ async function revisionText(revId) {
   const revision = page && page.revisions && page.revisions[0];
   const main = revision && revision.slots && revision.slots.main;
   if (!main || typeof main.content !== 'string') {
-    throw new Error(`הגרסה המקומית ${revId} לא נמצאה בוויקי המקומי`);
+    const error = new Error(`הגרסה המקומית ${revId} לא נמצאה בוויקי המקומי`);
+    // No such revision (badrevids), as against a text that could not be read
+    error.missingRevision = Boolean(query && query.badrevids && query.badrevids[String(revId)]);
+    throw error;
   }
   return { title: page.title, text: main.content, timestamp: revision.timestamp };
 }

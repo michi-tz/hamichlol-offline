@@ -563,11 +563,12 @@ async function runScan() {
         // page's copy of the site's revision (siteCopies), put on top for the
         // resolution when the import went under the edit: then it must stand
         // for the revision the record names, by its time and SHA-1 both.
-        // A revision whose text is the site's revision's (a null revision
-        // the user made on it: a protection, a move away and back) resolves
-        // nothing: the edit stays as it was, with its own text.
+        // A revision whose text is the site's revision's, or its own
+        // parent's (a null revision the user made: a protection, a move away
+        // and back), resolves nothing, whatever the record is now: the edit
+        // stays as it was, with its own text.
         const found = findBase(top, chain, null, record, { strict: true, copy: copyOf(top.page_id) });
-        if (top.sha1 === record.sha1) {
+        if (top.sha1 === record.sha1 || (top.parent_sha1 && top.sha1 === top.parent_sha1)) {
           break;
         }
         if (found.base && found.base.rev === record.rev) {
@@ -1283,14 +1284,18 @@ async function localTextSha1(revId) {
 }
 
 // The same for the local revision an edit of `title` was made on
-// (baseLocalRev), or null where it is no revision of that page here (gone,
-// or another page's): no revision to merge from
+// (baseLocalRev), or null where it is no revision of that page here (no such
+// revision, or another page's): no revision to merge from. Any other failure
+// rejects: it must not turn a merge into an overwrite.
 async function baseTextSha1(revId, title) {
   let found;
   try {
     found = await localWiki.revisionText(revId);
   } catch (error) {
-    return null;
+    if (error.missingRevision) {
+      return null;
+    }
+    throw error;
   }
   return found.title === title ? textSha1(found.text) : null;
 }
@@ -1303,6 +1308,8 @@ async function baseTextSha1(revId, title) {
 //   answers nochange; taken for uploaded (an anchor), and off the list
 //   (settled: 'uploaded');
 // - an edit whose base was not known (the owner's decision, 8 December 2026),
+//   or any other conflict to resolve (whose base is a revision of the site
+//   other than the current one, with the same text: reverted to it, say),
 //   made on a local revision whose text is the site's revision's, by the
 //   SHA-1 of its text here, while the edit is the page's current revision:
 //   made on the site's current text, so no conflict. Pending on the site's
@@ -1335,7 +1342,7 @@ async function settleHere(entry, record) {
     syncState.writeOutbox(dataPath(), outbox);
     return { title, settled: 'uploaded', message: SETTLED_SAME_TEXT };
   }
-  if (latest.conflict === 'baseUnknown' && latest.baseLocalRev) {
+  if (latest.baseLocalRev) {
     const top = await currentLocalRevision(title);
     if (top && top.revid === latest.localRev && await baseTextSha1(latest.baseLocalRev, title) === wanted) {
       Object.assign(latest, {
@@ -1573,5 +1580,5 @@ async function localText(title) {
 
 module.exports = {
   events, configure, scan, upload, prepareResolution, RESOLVABLE, refreshPages, retryRefreshes, describeRefresh, dismissRefresh, setRefresher, REFRESH_STATUS, discard, describeEdit, localText, getStatus, uploadAllowed, restricted, UPLOAD_ALLOWED_TITLES, EDIT_TAG, CONFLICTS,
-  _internal: { scanStatement, chainStatement, findBase, reaches, uploadAllowed, bringSiteRevisionUp, SCAN_MARKER, CHAIN_MARKER, LOCAL_ADDRESSES, SYSTEM_USERS }
+  _internal: { localWiki, scanStatement, chainStatement, findBase, reaches, uploadAllowed, bringSiteRevisionUp, settleHere, baseTextSha1, localTextSha1, SCAN_MARKER, CHAIN_MARKER, LOCAL_ADDRESSES, SYSTEM_USERS }
 };

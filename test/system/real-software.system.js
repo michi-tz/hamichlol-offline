@@ -867,14 +867,14 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     const escape = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     let nextRev = 95000;
     // The "site's" revision `text` of `title`, imported
-    const importRevision = async (title, pageId, timestamp, text) => {
+    const importRevision = async (title, pageId, timestamp, text, ns = 0) => {
       nextRev += 1;
       const file = path.join(dataDir, `פתרון-${nextRev}.xml`);
       fs.writeFileSync(file, `<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0.11" xml:lang="he">
   <siteinfo><sitename>המכלול</sitename><dbname>hamichlol_main-mw_</dbname>
     <base>https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99</base>
     <generator>MediaWiki ${getStatus().tools.mediawiki.version}</generator><case>first-letter</case></siteinfo>
-  <page><title>${escape(title)}</title><ns>0</ns><id>${pageId}</id>
+  <page><title>${escape(title)}</title><ns>${ns}</ns><id>${pageId}</id>
     <revision><id>${nextRev}</id><timestamp>${timestamp}</timestamp>
       <contributor><username>עורך באתר</username><id>77</id></contributor><comment>מהאתר</comment>
       <model>wikitext</model><format>text/x-wiki</format>
@@ -1013,7 +1013,7 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
       return { saved, siteRev, imported, base };
     }
 
-    return { submit, page, formOf, topOf, entryOf, lines, conflictOn, siteCopyOn, unknownBaseOn, outbox };
+    return { submit, page, formOf, topOf, entryOf, lines, conflictOn, siteCopyOn, unknownBaseOn, importRevision, apiAs, csrftoken, outbox };
   }
 
   // The module that offers the switch to VisualEditor on a page
@@ -1154,6 +1154,60 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     expect(resolved.status, resolved.says()).to.equal(302);
     await outbox.scan();
     expect(entryOf('בסיס לא ידוע, חופף')).to.deep.include({ base: { rev: overlap.siteRev, timestamp: '2030-01-01T10:00:00Z' }, status: 'pending', conflict: null });
+  });
+
+  // settleHere and what it reads, against the real wiki, in a namespace other
+  // than the main one: the SHA-1 of a revision's text as the API gives it is
+  // the export's, and the title prop=revisions&revids= gives is the entry's
+  it('should see from the texts here, in a page outside the main namespace, what needs no form', async function() {
+    const { topOf, entryOf, lines, importRevision, apiAs, csrftoken, outbox } = await editPageKit();
+    const { settleHere, baseTextSha1, localTextSha1 } = outbox._internal;
+    const hex = text => require('crypto').createHash('sha1').update(text, 'utf8').digest('hex');
+    const pagesFile = path.join(dataDir, 'sync-pages.json');
+    const forget = title => {
+      const records = JSON.parse(fs.readFileSync(pagesFile, 'utf8'));
+      delete records[title];
+      fs.writeFileSync(pagesFile, JSON.stringify(records));
+    };
+    const syncState = require('../../src/sync/state');
+    const recordOf = title => syncState.readPages(dataDir)[title];
+
+    // Made on the site's text: the base B, an edit L, and the site's revision M
+    // with B's text, older than L (imported under it)
+    const title = 'תבנית:בסיס לא ידוע, אותו טקסט';
+    await importRevision(title, 96031, '2026-01-01T10:00:00Z', lines(), 10);
+    const base = (await topOf(title)).revid;
+    forget(title);
+    const mine = lines('שורה א מקומית');
+    expect((await apiAs({ action: 'edit', title, text: mine, summary: 'עריכה מקומית', token: csrftoken })).edit).to.include({ result: 'Success' });
+    await outbox.scan();
+    const entry = entryOf(title);
+    expect(entry).to.include({ conflict: 'baseUnknown', baseLocalRev: base });
+    expect(await baseTextSha1(base, title)).to.equal(hex(lines()));
+    expect(await localTextSha1(entry.localRev)).to.equal(hex(mine));
+    const siteRev = await importRevision(title, 96031, '2026-06-01T10:00:00Z', lines(), 10);
+    expect((await topOf(title)).revid).to.equal(entry.localRev);
+    const record = recordOf(title);
+    expect(record).to.include({ rev: siteRev });
+    // The export's SHA-1 (base 36) is the one of the text here
+    expect(BigInt(`0x${hex(lines())}`).toString(36).padStart(31, '0')).to.equal(record.sha1);
+    expect(await settleHere(entry, record)).to.include({ settled: 'pending' });
+    await outbox.scan();
+    expect(entryOf(title)).to.deep.include({ base: { rev: siteRev, timestamp: '2026-06-01T10:00:00Z' }, baseLocalRev: base, status: 'pending', conflict: null });
+
+    // The edit's text is the site's: nothing to upload
+    const same = 'תבנית:בסיס לא ידוע, טקסט האתר';
+    await importRevision(same, 96032, '2026-01-01T10:00:00Z', lines(), 10);
+    forget(same);
+    const theirs = lines(null, null, null, null, 'שורה ה באתר');
+    expect((await apiAs({ action: 'edit', title: same, text: theirs, summary: 'עריכה מקומית', token: csrftoken })).edit).to.include({ result: 'Success' });
+    await outbox.scan();
+    const sameEntry = entryOf(same);
+    expect(sameEntry).to.include({ conflict: 'baseUnknown' });
+    await importRevision(same, 96032, '2030-01-01T10:00:00Z', theirs, 10);
+    expect(await settleHere(sameEntry, recordOf(same))).to.include({ settled: 'uploaded' });
+    await outbox.scan();
+    expect(entryOf(same)).to.be.undefined;
   });
 
   // TwoColConflict, which the app downloads next to MediaWiki (a clone of

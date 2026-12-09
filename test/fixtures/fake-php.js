@@ -310,8 +310,14 @@ function importIntoWiki(xml) {
       wiki.pages.push(target);
     }
     const latest = wiki.revisions.find(revision => revision.id === target.latest);
-    wiki.revisions.push({ id, page: target.id, parent: target.latest === id ? 0 : target.latest, timestamp, local: false, sha1, text: field(page, 'text') });
-    if (!latest || latest.timestamp < timestamp) {
+    // As ImportableOldRevisionImporter: the parent is the page's newest
+    // revision by time (then id) not after the imported one, and the import
+    // is the page's current revision when it is not older than the current
+    // one (equal times included)
+    const previous = wiki.revisions.filter(revision => revision.page === target.id && revision.timestamp <= timestamp)
+      .sort((a, b) => (a.timestamp === b.timestamp ? b.id - a.id : a.timestamp < b.timestamp ? 1 : -1))[0];
+    wiki.revisions.push({ id, page: target.id, parent: previous ? previous.id : 0, timestamp, local: false, sha1, text: field(page, 'text') });
+    if (!latest || latest.timestamp <= timestamp) {
       target.latest = id;
     }
   }
