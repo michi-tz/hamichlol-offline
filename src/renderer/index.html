@@ -593,15 +593,20 @@
       flex: 1;
       min-width: 0;
       overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      font-size: 13px;
-      padding: 4px 10px;
+      /* Up to two lines in the bar; the whole of it in the tooltip */
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      line-height: 1.3;
+      font-size: 12px;
+      padding: 3px 10px;
       border-radius: 6px;
       background: #fef3e2;
       color: #92400e;
     }
     .bar-notice[hidden] { display: none; }
+    /* Room for the notice: the logo stays, its name goes while the notice shows */
+    .wiki-bar:has(.bar-notice:not([hidden])) .bar-brand span { display: none; }
 
     .bar-status {
       display: flex;

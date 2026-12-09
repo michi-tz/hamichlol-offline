@@ -80,14 +80,19 @@ const wikiView = new WikiView({
 // resolveFromScreen): { title, againstCurrent, seenForm }, or null
 let resolving = null;
 
-const RESOLVE_NOTICE = 'שמרו את הדף כדי לסיים; בתיבה העליונה הטקסט שבאתר, בתחתונה הטקסט שלכם';
+// The form opens on the edit's base, and MediaWiki merges on save. Its first
+// screen shows the site's current text against the user's, which reads as if
+// the site's changes were to be deleted: the bar says they are kept (the
+// owner's decision, 9 December 2026). MediaWiki's merge (diff3) takes lines
+// next to the user's changes for a conflict too.
+const RESOLVE_NOTICE = 'ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך התנגשות. שמרו כדי לסיים';
 // TwoColConflict's screen: two columns, the site's on the right (RTL), and a choice per row
-const RESOLVE_NOTICE_TWO_COLUMNS = 'שמרו את הדף כדי לסיים; במסך ההתנגשות, מימין הטקסט שבאתר ומשמאל הטקסט שלכם, ובכל שורה בוחרים מה יישמר';
+const RESOLVE_NOTICE_TWO_COLUMNS = 'ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך שבו בוחרים בכל שורה. שמרו כדי לסיים';
 // When the site's text was put on top of the page for the resolution (the
 // site's revision is older than the edit): what the page shows until it is saved
-const RESOLVE_NOTICE_SITE_COPY = 'הדף המקומי מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה וממתינה לפתרון';
+const RESOLVE_NOTICE_SITE_COPY = 'הדף מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה';
 // No local revision the edit was made on is known: saving replaces the site's text
-const RESOLVE_NOTICE_UNKNOWN = 'האפליקציה לא יכלה לדעת על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר במה שכתוב בטופס. ההבדלים שמוצגים הם מה שישתנה. שמרו את הדף כדי לסיים';
+const RESOLVE_NOTICE_UNKNOWN = 'האפליקציה לא יכלה לדעת על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר בטקסט שבטופס, כפי שמראים ההבדלים. שמרו כדי לסיים';
 
 // What the bar shows of the wiki: the page, and the guidance while a conflict
 // is resolved

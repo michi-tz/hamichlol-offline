@@ -686,8 +686,12 @@ describe('Application window (dev mode)', function() {
       expect(await screen.textContent(entry('ירושלים'))).to.include('העלאה מוגבלת כרגע לדף הניסויים');
       expect(await screen.$(`${entry('תל אביב')} input`)).to.be.null;
       expect(await screen.textContent(entry('תל אביב'))).to.include('לא ידוע על איזו גרסה');
-      // Nothing chosen beforehand; and not before logging in
-      expect(await screen.$eval(`${entry(EXPERIMENTS)} input`, box => [box.checked, box.disabled])).to.deep.equal([false, true]);
+      // Every edit that can be uploaded is chosen beforehand (the owner's
+      // decision, 9 December 2026), and "select all" and the count say so;
+      // nothing can be uploaded before logging in
+      expect(await screen.$eval(`${entry(EXPERIMENTS)} input`, box => [box.checked, box.disabled])).to.deep.equal([true, true]);
+      expect(await screen.$eval('#selectAll', box => [box.checked, box.indeterminate, box.disabled])).to.deep.equal([true, false, true]);
+      expect(await screen.textContent('#selectionCount')).to.equal('נבחרו 1');
       expect(await screen.isDisabled('#uploadBtn')).to.be.true;
       expect(await screen.textContent('#blockedText')).to.include('יש להתחבר');
 
@@ -721,6 +725,25 @@ describe('Application window (dev mode)', function() {
       expect(site.edits.map(edit => [edit.title, edit.text, edit.baserevid])).to.deep.equal([[EXPERIMENTS, 'ניסוי באתר\nשורה שנוספה בוויקי המקומי', '7000']]);
       await screen.waitForFunction(title => !document.querySelector(`.entry[data-title="${title}"]`), EXPERIMENTS);
 
+      // An edit made while the screen is open arrives chosen; one the user
+      // left out stays out when the list is looked at again
+      const later = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
+      const experiments = later.pages.find(item => item.id === 3);
+      later.revisions.push({ id: 302, page: 3, parent: experiments.latest, timestamp: '20261209100000', local: true, comment: 'עוד ניסוי', text: 'ניסוי באתר\nשורה שנוספה בוויקי המקומי\nועוד שורה' });
+      experiments.latest = 302;
+      fs.writeFileSync(wikiFile, JSON.stringify(later));
+      await screen.click('#refreshBtn');
+      await screen.waitForSelector(`${entry(EXPERIMENTS)} input`);
+      expect(await screen.$eval(`${entry(EXPERIMENTS)} input`, box => box.checked)).to.be.true;
+      expect(await screen.textContent('#selectionCount')).to.equal('נבחרו 1');
+      await screen.uncheck(`${entry(EXPERIMENTS)} input`);
+      expect(await screen.$eval('#selectAll', box => [box.checked, box.indeterminate])).to.deep.equal([false, false]);
+      expect(await screen.isDisabled('#uploadBtn')).to.be.true;
+      await screen.click('#refreshBtn');
+      await screen.waitForFunction(() => !/מחפש/.test(document.getElementById('listStatus').textContent));
+      await page.waitForTimeout(300);
+      expect(await screen.$eval(`${entry(EXPERIMENTS)} input`, box => box.checked)).to.be.false;
+
       // A conflict: the reason, the diff, the page on the site, the text, giving up
       await screen.click(entry('תל אביב'));
       await screen.waitForSelector('table.diff td.diff-addedline');
@@ -737,7 +760,7 @@ describe('Application window (dev mode)', function() {
       await screen.waitForFunction(() => !document.querySelector('.entry[data-title="תל אביב"]'));
       expect((await app.evaluate(() => global.messages)).find(message => message.title === 'ויתור על עריכה').detail).to.include('לא תועלה לאתר');
       expect(site.edits).to.have.lengthOf(1);
-      expect(await menuItem('outbox')).to.include({ label: 'עריכות ממתינות להעלאה (1)' });
+      expect(await menuItem('outbox')).to.include({ label: 'עריכות ממתינות להעלאה (2)' });
 
       // Closing it leaves the wiki as it was
       await screen.keyboard.press('Escape').catch(() => {});
@@ -749,6 +772,11 @@ describe('Application window (dev mode)', function() {
       if (before && closed) {
         expect(changedPixels(before[1], closed[1]), 'the wiki at the left, after closing').to.equal(0);
       }
+
+      // Opened again: chosen afresh, also the one left out before
+      const again = await openScreen();
+      await again.waitForSelector(`${entry(EXPERIMENTS)} input:checked`);
+      expect(await again.textContent('#selectionCount')).to.equal('נבחרו 1');
     });
 
     it('should say when the site merged an upload, keep the page to import again across a restart, and show what the site has', async function() {
@@ -875,7 +903,7 @@ describe('Application window (dev mode)', function() {
       expect(shown.editRevId).to.equal('500');
       // The guidance, in the bar, in place of the title
       await page.waitForSelector('#wikiNotice', { state: 'visible' });
-      expect(await page.textContent('#wikiNotice')).to.equal('תל אביב: שמרו את הדף כדי לסיים; בתיבה העליונה הטקסט שבאתר, בתחתונה הטקסט שלכם');
+      expect(await page.textContent('#wikiNotice')).to.equal('תל אביב: ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך התנגשות. שמרו כדי לסיים');
       expect(await page.isVisible('#wikiTitle')).to.be.false;
       if (SCREENS) {
         fs.mkdirSync(SCREENS, { recursive: true });
@@ -917,7 +945,7 @@ describe('Application window (dev mode)', function() {
       const top = local.revisions.find(item => item.id === local.pages.find(entry => entry.id === 5).latest);
       expect(top).to.include({ user: 'Maintenance script', text: 'תל אביב היא עיר ישנה.', comment: 'הגרסה שבאתר (לפתרון התנגשות)' });
       await page.waitForSelector('#wikiNotice', { state: 'visible' });
-      expect(await page.textContent('#wikiNotice')).to.include('הדף המקומי מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה וממתינה לפתרון');
+      expect(await page.textContent('#wikiNotice')).to.include('הדף מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה');
       if (SCREENS) {
         fs.mkdirSync(SCREENS, { recursive: true });
         await page.waitForTimeout(300);

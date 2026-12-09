@@ -1382,7 +1382,7 @@ describe('Electron main process', function() {
       expect(fields).to.not.have.property('wpEdittime');
       // The guidance, in the bar
       const notices = () => window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
-      expect(notices().pop()).to.equal('בהתנגשות: שמרו את הדף כדי לסיים; בתיבה העליונה הטקסט שבאתר, בתחתונה הטקסט שלכם');
+      expect(notices().pop()).to.equal('בהתנגשות: ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך התנגשות. שמרו כדי לסיים');
       expect(await invoke('wiki-navigate', 'none')).to.have.property('notice');
 
       // The conflict screen comes back to the same page (a save that did not
@@ -1418,7 +1418,7 @@ describe('Electron main process', function() {
         }
       }
       const notices = window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
-      expect(notices.pop()).to.equal('בהתנגשות: שמרו את הדף כדי לסיים; במסך ההתנגשות, מימין הטקסט שבאתר ומשמאל הטקסט שלכם, ובכל שורה בוחרים מה יישמר');
+      expect(notices.pop()).to.equal('בהתנגשות: ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך שבו בוחרים בכל שורה. שמרו כדי לסיים');
     });
 
     it('should end the resolution when the page leaves the form within the page (history.pushState)', async function() {
@@ -1450,7 +1450,7 @@ describe('Electron main process', function() {
       const sentBefore = window.sent.length;
       expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
       const notices = window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
-      expect(notices.pop()).to.equal('בהתנגשות: שמרו את הדף כדי לסיים; בתיבה העליונה הטקסט שבאתר, בתחתונה הטקסט שלכם. הדף המקומי מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה וממתינה לפתרון');
+      expect(notices.pop()).to.equal('בהתנגשות: ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך התנגשות. שמרו כדי לסיים. הדף מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה');
     });
 
     it('should say plainly that saving replaces the site\'s text when the revision the edit was made on is not known', async function() {
@@ -1461,7 +1461,7 @@ describe('Electron main process', function() {
       const sentBefore = window.sent.length;
       expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
       const notices = window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
-      expect(notices.pop()).to.equal('בהתנגשות: האפליקציה לא יכלה לדעת על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר במה שכתוב בטופס. ההבדלים שמוצגים הם מה שישתנה. שמרו את הדף כדי לסיים');
+      expect(notices.pop()).to.equal('בהתנגשות: האפליקציה לא יכלה לדעת על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר בטקסט שבטופס, כפי שמראים ההבדלים. שמרו כדי לסיים');
     });
 
     it('should open no form when the site\'s revision showed nothing to resolve, and say so on the screen', async function() {

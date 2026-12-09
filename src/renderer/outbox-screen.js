@@ -40,6 +40,13 @@ let state = null;
 let selected = null;
 // The edits chosen for upload: title → the local revision shown when chosen
 const checked = new Map();
+// Every edit that can be uploaded is chosen (the owner's decision, 9 December
+// 2026): as the screen opens, and as one comes up while it is open. `offered`
+// holds those chosen so (by title), so that one the user left out stays out
+// while the screen is open (each opening loads the page afresh: overlay-view.js).
+// An edit made again since it was chosen is left out, as before, and not
+// chosen again: its new text was not looked at.
+const offered = new Set();
 // Why the screen's last upload request was refused before it started
 let refusal = null;
 // The diff shown: { key, shown } (key: title and local revision)
@@ -94,6 +101,20 @@ function render() {
     const entry = entries().find(item => item.title === title);
     if (!entry || entry.localRev !== localRev || !entry.uploadable || !entry.allowed) {
       checked.delete(title);
+    }
+  }
+  const offerable = entries().filter(entry => entry.uploadable && entry.allowed);
+  // Gone from the list, or no longer one to upload: chosen again when it
+  // comes back
+  for (const title of [...offered]) {
+    if (!offerable.some(entry => entry.title === title)) {
+      offered.delete(title);
+    }
+  }
+  for (const entry of offerable) {
+    if (!offered.has(entry.title)) {
+      offered.add(entry.title);
+      checked.set(entry.title, entry.localRev);
     }
   }
   if (selected && !entries().some(item => item.title === selected)) {
@@ -297,9 +318,11 @@ function renderResults() {
 }
 
 function renderSelection() {
-  const available = entries().filter(choosable);
-  selectAll.disabled = available.length === 0;
-  selectAll.checked = available.length > 0 && available.every(entry => checked.has(entry.title));
+  // Against every edit that can be uploaded, also while the controls are off
+  // (no login, say): they are chosen all the same
+  const offerable = entries().filter(entry => entry.uploadable && entry.allowed);
+  selectAll.disabled = !entries().some(choosable);
+  selectAll.checked = offerable.length > 0 && offerable.every(entry => checked.has(entry.title));
   selectAll.indeterminate = checked.size > 0 && !selectAll.checked;
   uploadBtn.disabled = checked.size === 0 || !state || Boolean(state.blocked) || state.uploading || state.refreshing;
   $('selectionCount').textContent = checked.size ? `נבחרו ${checked.size}` : '';
