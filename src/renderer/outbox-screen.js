@@ -46,6 +46,9 @@ const checked = new Map();
 // while the screen is open (each opening loads the page afresh: overlay-view.js).
 // An edit made again since it was chosen is left out, as before, and not
 // chosen again: its new text was not looked at.
+// Until the scan that runs as the screen opens ends (state.opening), the list
+// may be older than the wiki: then every edit is drawn chosen as the list has
+// it, nothing is offered for good, and nothing can be chosen or uploaded.
 const offered = new Set();
 // Why the screen's last upload request was refused before it started
 let refusal = null;
@@ -77,7 +80,7 @@ function reasonOf(entry) {
 
 // Whether the user may choose `entry` for upload now
 function choosable(entry) {
-  return Boolean(state) && !state.blocked && !state.uploading && !state.refreshing && entry.uploadable && entry.allowed;
+  return Boolean(state) && !state.opening && !state.blocked && !state.uploading && !state.refreshing && entry.uploadable && entry.allowed;
 }
 
 function entries() {
@@ -104,17 +107,23 @@ function render() {
     }
   }
   const offerable = entries().filter(entry => entry.uploadable && entry.allowed);
-  // Gone from the list, or no longer one to upload: chosen again when it
-  // comes back
-  for (const title of [...offered]) {
-    if (!offerable.some(entry => entry.title === title)) {
-      offered.delete(title);
+  if (state.opening) {
+    // Drawn chosen as the list has them now; offered once the scan ends
+    checked.clear();
+    offerable.forEach(entry => checked.set(entry.title, entry.localRev));
+  } else {
+    // Gone from the list, or no longer one to upload: chosen again when it
+    // comes back
+    for (const title of [...offered]) {
+      if (!offerable.some(entry => entry.title === title)) {
+        offered.delete(title);
+      }
     }
-  }
-  for (const entry of offerable) {
-    if (!offered.has(entry.title)) {
-      offered.add(entry.title);
-      checked.set(entry.title, entry.localRev);
+    for (const entry of offerable) {
+      if (!offered.has(entry.title)) {
+        offered.add(entry.title);
+        checked.set(entry.title, entry.localRev);
+      }
     }
   }
   if (selected && !entries().some(item => item.title === selected)) {
@@ -324,7 +333,7 @@ function renderSelection() {
   selectAll.disabled = !entries().some(choosable);
   selectAll.checked = offerable.length > 0 && offerable.every(entry => checked.has(entry.title));
   selectAll.indeterminate = checked.size > 0 && !selectAll.checked;
-  uploadBtn.disabled = checked.size === 0 || !state || Boolean(state.blocked) || state.uploading || state.refreshing;
+  uploadBtn.disabled = checked.size === 0 || !state || state.opening || Boolean(state.blocked) || state.uploading || state.refreshing;
   $('selectionCount').textContent = checked.size ? `נבחרו ${checked.size}` : '';
 }
 
@@ -396,9 +405,10 @@ function renderDetail() {
   if (entry.lastError) {
     lines.append(element('div', 'line error', `הניסיון האחרון נכשל: ${entry.lastError.message}`));
   }
-  // The site's text was put on top for a resolution not saved yet
+  // The site's text was put on top for a resolution not saved yet: as the
+  // bar says it while the form is open (RESOLVE_NOTICE_SITE_COPY in main.js)
   if (entry.showsSiteCopy) {
-    lines.append(element('div', 'line conflict', 'הדף המקומי מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה וממתינה לפתרון'));
+    lines.append(element('div', 'line conflict', 'הדף מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה'));
   }
   // The ways out of a conflict; never an upload over the site
   $('copyBtn').hidden = entry.uploadable;

@@ -364,11 +364,19 @@ function runSyncScript(script, scriptArgs) {
         console.error('Fake sql error: Table \'mw_actor\' is broken');
         process.exit(1);
       }
-      // As PHP may: a notice before the result
-      console.log('PHP Deprecated:  something old in Fake.php on line 1');
-      // And a warning on the other stream: [ and ] that are not the result's
-      console.error('PHP Warning:  Undefined array key [0] in Fake.php on line 2');
-      console.log(JSON.stringify(rows, null, 4));
+      const print = () => {
+        // As PHP may: a notice before the result
+        console.log('PHP Deprecated:  something old in Fake.php on line 1');
+        // And a warning on the other stream: [ and ] that are not the result's
+        console.error('PHP Warning:  Undefined array key [0] in Fake.php on line 2');
+        console.log(JSON.stringify(rows, null, 4));
+      };
+      // A slow scan: the wiki as it was when it began, after a while
+      if (wiki.scanDelayMs && entry.file.startsWith(OUTBOX_SCAN)) {
+        setTimeout(print, wiki.scanDelayMs);
+      } else {
+        print();
+      }
     } else if (script === 'sql') {
       const max = process.env.FAKE_PHP_MAX_PAGE_ID || '10';
       console.log(JSON.stringify([{ max_id: max === 'none' ? null : max }], null, 4));

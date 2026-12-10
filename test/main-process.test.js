@@ -1130,6 +1130,41 @@ describe('Electron main process', function() {
       expect(fake.handlers).to.not.have.property('show-outbox');
     });
 
+    it('should say the list may be old until the scan that runs as the screen opens ends', async function() {
+      const outbox = require('../src/sync/outbox');
+      await invoke('hide-outbox');
+      const scans = [];
+      outbox.scan = () => new Promise((resolve, reject) => scans.push({ resolve, reject }));
+      findItem(fake.menu.current, 'outbox').click();
+      expect(scans).to.have.lengthOf(1);
+      expect(await invoke('outbox-state')).to.include({ opening: true });
+      scans[0].resolve();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(await invoke('outbox-state')).to.include({ opening: false });
+      const sent = view().webContents.sent.filter(([channel]) => channel === 'outbox-state');
+      expect(sent.pop()[1]).to.include({ opening: false });
+
+      // A scan that fails ends it too; and one of an earlier opening does not
+      // end the opening after it
+      await invoke('hide-outbox');
+      findItem(fake.menu.current, 'outbox').click();
+      await invoke('hide-outbox');
+      findItem(fake.menu.current, 'outbox').click();
+      expect(scans).to.have.lengthOf(3);
+      scans[1].resolve();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(await invoke('outbox-state')).to.include({ opening: true });
+      const logged = console.error;
+      console.error = () => {};
+      try {
+        scans[2].reject(new Error('broken'));
+        await new Promise(resolve => setImmediate(resolve));
+      } finally {
+        console.error = logged;
+      }
+      expect(await invoke('outbox-state')).to.include({ opening: false });
+    });
+
     it('should give the screen no Node.js, only the channels of its preload', function() {
       const preferences = view().options.webPreferences;
       expect(preferences).to.include({ nodeIntegration: false, contextIsolation: true, sandbox: true });
@@ -1382,8 +1417,10 @@ describe('Electron main process', function() {
       expect(fields).to.not.have.property('wpEdittime');
       // The guidance, in the bar
       const notices = () => window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
-      expect(notices().pop()).to.equal('בהתנגשות: ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך התנגשות. שמרו כדי לסיים');
-      expect(await invoke('wiki-navigate', 'none')).to.have.property('notice');
+      expect(notices().pop()).to.equal('ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך התנגשות. שמרו כדי לסיים');
+      // The title of the page apart, after the guidance in the bar
+      expect(window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').pop()[1].noticePage).to.equal('בהתנגשות');
+      expect(await invoke('wiki-navigate', 'none')).to.include({ noticePage: 'בהתנגשות' }).and.to.have.property('notice');
 
       // The conflict screen comes back to the same page (a save that did not
       // merge): still resolving
@@ -1418,7 +1455,7 @@ describe('Electron main process', function() {
         }
       }
       const notices = window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
-      expect(notices.pop()).to.equal('בהתנגשות: ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך שבו בוחרים בכל שורה. שמרו כדי לסיים');
+      expect(notices.pop()).to.equal('ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך שבו בוחרים בכל שורה. שמרו כדי לסיים');
     });
 
     it('should end the resolution when the page leaves the form within the page (history.pushState)', async function() {
@@ -1450,7 +1487,7 @@ describe('Electron main process', function() {
       const sentBefore = window.sent.length;
       expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
       const notices = window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
-      expect(notices.pop()).to.equal('בהתנגשות: ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך התנגשות. שמרו כדי לסיים. הדף מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה');
+      expect(notices.pop()).to.equal('ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך התנגשות. שמרו כדי לסיים. הדף מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה');
     });
 
     it('should say plainly that saving replaces the site\'s text when the revision the edit was made on is not known', async function() {
@@ -1461,7 +1498,7 @@ describe('Electron main process', function() {
       const sentBefore = window.sent.length;
       expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
       const notices = window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
-      expect(notices.pop()).to.equal('בהתנגשות: האפליקציה לא יכלה לדעת על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר בטקסט שבטופס, כפי שמראים ההבדלים. שמרו כדי לסיים');
+      expect(notices.pop()).to.equal('האפליקציה לא יכלה לדעת על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר בטקסט שבטופס, כפי שמראים ההבדלים. שמרו כדי לסיים');
     });
 
     it('should open no form when the site\'s revision showed nothing to resolve, and say so on the screen', async function() {

@@ -38,8 +38,9 @@ const appState = { busy: null, error: null, progress: null };
 const panel = { open: false, tab: 'alert' };
 // The screen of the local edits waiting to be uploaded: whether it is open,
 // whether an upload it started runs, and how the last one went
-// ({ "<title>": result }, see outbox.upload; error: why it did not start)
-const outboxScreen = { open: false, uploading: false, resolving: null, results: null, error: null };
+// ({ "<title>": result }, see outbox.upload; error: why it did not start),
+// and the scan that runs as it opens, until it ends (opening; see openOutbox)
+const outboxScreen = { open: false, opening: null, uploading: false, resolving: null, results: null, error: null };
 // Whether the servers were running at the last update, to notice a crash
 let serversWereRunning = false;
 
@@ -95,14 +96,15 @@ const RESOLVE_NOTICE_SITE_COPY = 'הדף מציג כרגע את הגרסה שב�
 const RESOLVE_NOTICE_UNKNOWN = 'האפליקציה לא יכלה לדעת על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר בטקסט שבטופס, כפי שמראים ההבדלים. שמרו כדי לסיים';
 
 // What the bar shows of the wiki: the page, and the guidance while a conflict
-// is resolved
+// is resolved (notice), with the title of the page resolved (noticePage). The
+// bar puts the guidance first, so that a long title never pushes it out.
 function wikiInfo() {
   const info = wikiView.describe();
   if (!resolving) {
     return info;
   }
   const guidance = resolving.againstCurrent ? RESOLVE_NOTICE_UNKNOWN : resolving.twoColumns ? RESOLVE_NOTICE_TWO_COLUMNS : RESOLVE_NOTICE;
-  return { ...info, notice: `${resolving.title}: ${guidance}${resolving.siteCopy ? `. ${RESOLVE_NOTICE_SITE_COPY}` : ''}` };
+  return { ...info, notice: `${guidance}${resolving.siteCopy ? `. ${RESOLVE_NOTICE_SITE_COPY}` : ''}`, noticePage: resolving.title };
 }
 
 // Whether `url` is the edit page (as a submitted form) of `title`
@@ -675,6 +677,9 @@ function outboxScreenState() {
     uploading: outboxScreen.uploading,
     refreshing: status.refreshing,
     resolving: outboxScreen.resolving,
+    // The list may be older than the local wiki until the scan that runs as
+    // the screen opens ends: the screen chooses nothing for good until then
+    opening: Boolean(outboxScreen.opening),
     results: outboxScreen.results,
     error: outboxScreen.error
   };
@@ -694,12 +699,22 @@ function openOutbox() {
     return;
   }
   closeNotifications({ refocus: false });
+  const opening = Symbol('opening');
   outboxScreen.open = true;
+  outboxScreen.opening = opening;
   outboxView.show(mainWindow);
   outboxView.focus();
   syncState();
   sendOutbox();
-  outbox.scan().catch(error => console.error('Looking for local edits failed:', error.message));
+  outbox.scan()
+    .catch(error => console.error('Looking for local edits failed:', error.message))
+    .then(() => {
+      // Not when the screen was opened again meanwhile: its own scan ends it
+      if (outboxScreen.opening === opening) {
+        outboxScreen.opening = null;
+        sendOutbox();
+      }
+    });
   retryRefreshes();
 }
 

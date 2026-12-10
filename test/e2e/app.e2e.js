@@ -773,10 +773,45 @@ describe('Application window (dev mode)', function() {
         expect(changedPixels(before[1], closed[1]), 'the wiki at the left, after closing').to.equal(0);
       }
 
-      // Opened again: chosen afresh, also the one left out before
+      // Opened again, after the page was edited once more (the list saved
+      // has the edit before it) and with a slow scan: until the scan ends the
+      // edit is drawn chosen and nothing can be chosen or uploaded; then it
+      // is chosen at its new revision, also the one left out before
+      const reopened = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
+      const page3 = reopened.pages.find(item => item.id === 3);
+      reopened.revisions.push({ id: 303, page: 3, parent: page3.latest, timestamp: '20261209110000', local: true, comment: 'עוד אחד', text: 'ניסוי באתר\nשורה שנוספה בוויקי המקומי\nועוד שורה\nושורה שלישית' });
+      page3.latest = 303;
+      reopened.scanDelayMs = 3000;
+      fs.writeFileSync(wikiFile, JSON.stringify(reopened));
       const again = await openScreen();
-      await again.waitForSelector(`${entry(EXPERIMENTS)} input:checked`);
+      expect(await again.$eval(`${entry(EXPERIMENTS)} input`, box => [box.checked, box.disabled])).to.deep.equal([true, true]);
+      expect(await again.isDisabled('#uploadBtn')).to.be.true;
+      expect(await again.isDisabled('#selectAll')).to.be.true;
+      await again.waitForSelector(`${entry(EXPERIMENTS)} input:not(:disabled)`);
+      expect(await again.$eval(`${entry(EXPERIMENTS)} input`, box => box.checked)).to.be.true;
       expect(await again.textContent('#selectionCount')).to.equal('נבחרו 1');
+      expect(await again.isDisabled('#uploadBtn')).to.be.false;
+      expect(JSON.parse(fs.readFileSync(path.join(dataDir, 'sync-outbox.json'), 'utf8')).entries[EXPERIMENTS]).to.include({ localRev: 303 });
+
+      // Edited again while the screen is open, after that scan: no longer
+      // chosen (its new text was not looked at), not chosen again, and the
+      // upload sends nothing for it
+      const edited = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
+      edited.revisions.push({ id: 304, page: 3, parent: 303, timestamp: '20261209120000', local: true, comment: 'ועוד', text: 'ניסוי באתר\nשורה חדשה לגמרי' });
+      edited.pages.find(item => item.id === 3).latest = 304;
+      delete edited.scanDelayMs;
+      fs.writeFileSync(wikiFile, JSON.stringify(edited));
+      await again.click('#refreshBtn');
+      await again.waitForFunction(() => !/מחפש/.test(document.getElementById('listStatus').textContent));
+      await again.waitForSelector(`${entry(EXPERIMENTS)} input:not(:checked)`);
+      await page.waitForTimeout(300);
+      expect(await again.$eval(`${entry(EXPERIMENTS)} input`, box => [box.checked, box.disabled])).to.deep.equal([false, false]);
+      expect(await again.textContent('#selectionCount')).to.equal('');
+      expect(await again.isDisabled('#uploadBtn')).to.be.true;
+      const sentBefore = site.edits.length;
+      await again.$eval('#uploadBtn', button => button.click());
+      await page.waitForTimeout(300);
+      expect(site.edits).to.have.lengthOf(sentBefore);
     });
 
     it('should say when the site merged an upload, keep the page to import again across a restart, and show what the site has', async function() {
@@ -903,7 +938,8 @@ describe('Application window (dev mode)', function() {
       expect(shown.editRevId).to.equal('500');
       // The guidance, in the bar, in place of the title
       await page.waitForSelector('#wikiNotice', { state: 'visible' });
-      expect(await page.textContent('#wikiNotice')).to.equal('תל אביב: ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך התנגשות. שמרו כדי לסיים');
+      expect(await page.textContent('#wikiNoticeText')).to.equal('ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך התנגשות. שמרו כדי לסיים');
+      expect(await page.textContent('#wikiNoticePage')).to.equal('תל אביב');
       expect(await page.isVisible('#wikiTitle')).to.be.false;
       if (SCREENS) {
         fs.mkdirSync(SCREENS, { recursive: true });
@@ -955,6 +991,52 @@ describe('Application window (dev mode)', function() {
         });
         fs.writeFileSync(path.join(SCREENS, '10-site-copy-bar.png'), Buffer.from(bar, 'base64'));
       }
+      // The guidance comes first and the title after it, apart
+      expect(await page.textContent('#wikiNoticeText')).to.match(/^ההבדלים מוצגים/);
+      expect(await page.textContent('#wikiNoticePage')).to.equal('תל אביב');
+      expect(await page.getAttribute('#wikiNotice', 'title')).to.match(/העריכה שלך שמורה\nדף: תל אביב$/);
+
+      // At the smallest window size, logged in (the notification buttons
+      // show), with an error in the status pill and a title of 60
+      // characters, every guidance is whole inside the notice box: this one
+      // (with the site's copy on top) as it came, and the others as main.js
+      // has them (main-process.test.js holds their exact text). The error and
+      // the title are put in the page as refreshView and showWikiPage would.
+      const size = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getSize());
+      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(760, 560));
+      await page.waitForFunction(() => window.innerWidth <= 760);
+      expect(await page.isVisible('#alertsBtn')).to.be.true;
+      const copy = 'הדף מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה';
+      const guidance = {
+        mergeWithCopy: await page.textContent('#wikiNoticeText'),
+        overwrite: 'האפליקציה לא יכלה לדעת על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר בטקסט שבטופס, כפי שמראים ההבדלים. שמרו כדי לסיים',
+        twoColumns: 'ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך שבו בוחרים בכל שורה. שמרו כדי לסיים'
+      };
+      guidance.overwriteWithCopy = `${guidance.overwrite}. ${copy}`;
+      guidance.twoColumnsWithCopy = `${guidance.twoColumns}. ${copy}`;
+      const fits = await page.evaluate(texts => {
+        const indicator = document.getElementById('serversIndicator');
+        indicator.className = 'bar-status error';
+        indicator.querySelector('.bar-status-label').textContent = 'עצירת השרתים נכשלה';
+        indicator.querySelector('.bar-status-detail').textContent = 'Error: the database server did not stop in time (code 1)';
+        document.getElementById('wikiNoticePage').textContent = 'משתמש:מוטי בוט/ניסויים/רשימת ראשי הממשלה של מדינת ישראל לפי שנים'.slice(0, 60);
+        const notice = document.getElementById('wikiNotice');
+        const text = document.getElementById('wikiNoticeText');
+        const result = {};
+        for (const [name, value] of Object.entries(texts)) {
+          text.textContent = value;
+          const box = notice.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(text);
+          const rects = [...range.getClientRects()];
+          result[name] = rects.length > 0 && rects.every(rect => rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5 &&
+            rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5);
+        }
+        return result;
+      }, guidance);
+      expect(fits).to.deep.equal(Object.fromEntries(Object.keys(guidance).map(name => [name, true])));
+      expect(await page.$eval('#wikiBar', bar => [bar.getBoundingClientRect().height, bar.scrollWidth <= bar.clientWidth])).to.deep.equal([48, true]);
+      await app.evaluate(({ BrowserWindow }, [width, height]) => BrowserWindow.getAllWindows()[0].setSize(width, height), size);
 
       // Left without saving: the edit stays a conflict, and the list says
       // what the page shows
@@ -962,7 +1044,8 @@ describe('Application window (dev mode)', function() {
       await page.waitForSelector('#wikiNotice', { state: 'hidden' });
       screen = await openScreen();
       await screen.click('.entry[data-title="תל אביב"]');
-      await screen.waitForFunction(() => /הדף המקומי מציג כרגע את הגרסה שבאתר/.test(document.getElementById('detailLines').textContent));
+      // In the very words of the bar
+      await screen.waitForFunction(text => document.getElementById('detailLines').textContent.includes(text), copy);
       if (SCREENS) {
         await saveScreenshot('11-site-copy-in-the-list');
       }
