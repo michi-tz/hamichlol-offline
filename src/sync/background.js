@@ -30,12 +30,11 @@
 // or another import adds work: a failure that repeats must not keep the
 // computer busy.
 
-const fs = require('fs');
 const os = require('os');
-const path = require('path');
 const { EventEmitter } = require('events');
 const serverManager = require('../server-manager');
 const syncState = require('./state');
+const localWiki = require('./local-wiki');
 
 // Measured on a 4-core computer: four processes refresh about 8.5 pages a
 // second, one about 1.4. One core is left for the wiki itself.
@@ -122,11 +121,11 @@ function lowerPriority(child) {
   }
 }
 
-async function runScript(job, script, args) {
+async function runScript(job, script, args, options = {}) {
   if (job.stopping) {
     throw Object.assign(new Error('stopped'), { stopped: true });
   }
-  const { child, done } = serverManager.startMaintenance(script, args, { label: `${script}.php` });
+  const { child, done } = serverManager.startMaintenance(script, args, { label: `${script}.php`, ...options });
   // Below the wiki's own server: reading the wiki comes first
   lowerPriority(child);
   job.children.add(child);
@@ -137,30 +136,16 @@ async function runScript(job, script, args) {
   }
 }
 
-// The highest page id of the wiki, or 0 for a wiki without pages. sql.php
-// adds the table prefix only to statements read from a file.
-async function maxPageId(job) {
-  const file = path.join(dataPath(), 'sync-max-page-id.sql');
-  fs.writeFileSync(file, 'SELECT MAX(page_id) AS max_id FROM /*_*/page;\n');
-  try {
-    const output = await runScript(job, 'sql', ['--json', file]);
-    const match = /"max_id"\s*:\s*"?(\d+)/.exec(output);
-    return match ? Number(match[1]) : 0;
-  } finally {
-    fs.rmSync(file, { force: true });
-  }
+// Run `statements` with sql.php (see localWiki.runSql), as a script of `job`
+function runSql(job, statements) {
+  return localWiki.runSql(statements, { runScript: (script, args, options) => runScript(job, script, args, options) });
 }
 
-// Run `statements` (SQL, one per line, with /*_*/ for the table prefix) with
-// sql.php, which adds the prefix only to statements read from a file
-async function runSql(job, statements) {
-  const file = path.join(dataPath(), 'sync-statements.sql');
-  fs.writeFileSync(file, `${statements.join('\n')}\n`);
-  try {
-    return await runScript(job, 'sql', ['--json', file]);
-  } finally {
-    fs.rmSync(file, { force: true });
-  }
+// The highest page id of the wiki, or 0 for a wiki without pages
+async function maxPageId(job) {
+  const output = await runSql(job, ['SELECT MAX(page_id) AS max_id FROM /*_*/page;']);
+  const match = /"max_id"\s*:\s*"?(\d+)/.exec(output);
+  return match ? Number(match[1]) : 0;
 }
 
 // MediaWiki's timestamp of now: 20261202143000

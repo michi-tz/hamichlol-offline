@@ -8,7 +8,7 @@ const { execFile, spawn } = require('child_process');
 const AdmZip = require('adm-zip');
 const portfinder = require('portfinder');
 const mysql = require('mysql2/promise');
-const { DOWNLOADS, MEDIAWIKI_BRANCH, PHP_BRANCH, phpZipName } = require('./versions');
+const { DOWNLOADS, EXTENSION_DOWNLOADS, MEDIAWIKI_BRANCH, PHP_BRANCH, phpZipName, extensionBranch } = require('./versions');
 const systemTools = require('./system-tools');
 const adminValidation = require('./admin-validation');
 const wikiSettings = require('./wiki-settings');
@@ -382,7 +382,15 @@ function dbServerArgs(database, port) {
     `--port=${port}`,
     `--bind-address=${LOOPBACK_HOST}`,
     // Valid for both MariaDB and MySQL
-    `--innodb-buffer-pool-size=${bufferPoolSizeMb(os.totalmem())}M`
+    `--innodb-buffer-pool-size=${bufferPoolSizeMb(os.totalmem())}M`,
+    // MariaDB 11.6 and later turn snapshot isolation on by default: a
+    // transaction that writes a row another one changed since it read it then
+    // fails (error 1020, "Record has changed since last read"). MediaWiki was
+    // written for InnoDB's classic REPEATABLE READ and does not expect it: a
+    // save while the background work after an import touches the same page
+    // answered HTTP 500 (CI on Windows, 8 December 2026; see the sketch).
+    // "loose": a server without the setting (MySQL, older MariaDB) ignores it.
+    '--loose-innodb-snapshot-isolation=OFF'
   ];
   if (process.platform === 'win32') {
     args.push('--console');
@@ -1323,6 +1331,194 @@ async function mediaWikiDownload() {
   return { version: latest.version, urls: [latest.url, ...DOWNLOADS.mediawiki.urls] };
 }
 
+// ---------------------------------------------------------------------------
+// Extensions downloaded next to MediaWiki (EXTENSION_DOWNLOADS in versions.js)
+//
+// Never in the way: a download that fails, or an archive that does not pass
+// the checks, is logged and leaves the wiki as it was, without the extension
+// (wiki-settings enables an extension only when its folder is there). The
+// folder appears whole or not at all (downloadAndExtract), and a file in it
+// records the branch it was downloaded for, so an upgrade to a new branch of
+// MediaWiki fetches the matching one. A folder without that file is not the
+// app's (e.g. put there by the user) and is left alone.
+// ---------------------------------------------------------------------------
+
+const EXTENSION_STAMP_FILE = 'hamichlol-download.json';
+// When an automatic download last failed, per extension and branch: tried
+// again a day later, not at every start of a computer without internet
+const EXTENSION_DOWNLOADS_FILE = 'extension-downloads.json';
+const EXTENSION_RETRY_MS = 24 * 60 * 60 * 1000;
+
+// The branch the app downloaded the extension in `dir` for, or null
+function downloadedExtensionBranch(dir) {
+  try {
+    const stamp = JSON.parse(fs.readFileSync(path.join(dir, EXTENSION_STAMP_FILE), 'utf8'));
+    return stamp && typeof stamp.branch === 'string' ? stamp.branch : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+// Whether `version` ("1.46.2") meets a `requires` constraint of
+// extension.json, such as ">= 1.46" or ">= 1.46.0 < 1.47". A constraint that
+// cannot be read is not met.
+function meetsRequirement(version, constraint) {
+  const current = numericVersion(version);
+  const term = /^\s*(>=|<=|>|<|==|=)?\s*(\d+(?:\.\d+){0,2})\s*,?/;
+  let rest = typeof constraint === 'string' ? constraint : '';
+  if (!current || !rest.trim()) {
+    return false;
+  }
+  while (rest.trim()) {
+    const match = term.exec(rest);
+    if (!match) {
+      return false;
+    }
+    rest = rest.slice(match[0].length);
+    const wanted = match[2].split('.').concat(['0', '0']).slice(0, 3).join('.');
+    const difference = systemTools.compareVersions(current, wanted);
+    const met = {
+      '>=': difference >= 0,
+      '>': difference > 0,
+      '<=': difference <= 0,
+      '<': difference < 0
+    }[match[1]];
+    if (!(met === undefined ? difference === 0 : met)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Throws unless `dir` holds extension `name` that runs on MediaWiki `version`
+function checkDownloadedExtension(dir, name, version) {
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(path.join(dir, 'extension.json'), 'utf8'));
+  } catch (error) {
+    throw new Error(`the archive has no readable extension.json (${error.message})`);
+  }
+  if (!manifest || manifest.name !== name) {
+    throw new Error(`the archive's extension.json is not ${name}'s`);
+  }
+  const required = manifest.requires && manifest.requires.MediaWiki;
+  if (!meetsRequirement(version, required)) {
+    throw new Error(`${name} requires MediaWiki ${required || '(unknown)'}, and the wiki is ${version}`);
+  }
+}
+
+function readExtensionFailures() {
+  try {
+    const record = JSON.parse(fs.readFileSync(path.join(dataPath, EXTENSION_DOWNLOADS_FILE), 'utf8'));
+    return record && typeof record === 'object' ? record : {};
+  } catch (error) {
+    return {};
+  }
+}
+
+function recordExtensionFailure(name, branch, failedAt) {
+  try {
+    const record = readExtensionFailures();
+    if (failedAt === null) {
+      delete record[name];
+    } else {
+      record[name] = { branch, failedAt };
+    }
+    fs.mkdirSync(dataPath, { recursive: true });
+    fs.writeFileSync(path.join(dataPath, EXTENSION_DOWNLOADS_FILE), JSON.stringify(record, null, 2));
+  } catch (error) {
+    console.error(`Could not record the download of ${name}: ${error.message}`);
+  }
+}
+
+// Make sure the MediaWiki tree in `mediaWikiDir` has the downloaded extensions
+// of its branch. Never throws. `throttled`: skip an extension whose download
+// for this branch failed less than a day ago. `from`: an older tree whose
+// downloaded extensions are reused when they are of the same branch.
+// Returns { name: 'present' | 'downloaded' | 'not-ours' | 'skipped' | 'failed' }.
+async function ensureDownloadedExtensions(mediaWikiDir, { throttled = false, from = null, now = Date.now() } = {}) {
+  const results = {};
+  const version = readMediaWikiVersion(mediaWikiDir);
+  const branch = extensionBranch(numericVersion(version));
+  for (const [name, download] of Object.entries(EXTENSION_DOWNLOADS)) {
+    const target = path.join(mediaWikiDir, 'extensions', name);
+    try {
+      if (isDevMode() || !branch) {
+        results[name] = 'skipped';
+        continue;
+      }
+      if (fs.existsSync(path.join(target, 'extension.json'))) {
+        const downloaded = downloadedExtensionBranch(target);
+        if (!downloaded) {
+          results[name] = 'not-ours';
+          continue;
+        }
+        if (downloaded === branch) {
+          results[name] = 'present';
+          continue;
+        }
+      }
+      const old = from ? path.join(from, 'extensions', name) : null;
+      if (old && downloadedExtensionBranch(old) === branch) {
+        checkDownloadedExtension(old, name, version);
+        await removePath(target);
+        linkOrCopyTree(old, target);
+        results[name] = 'present';
+        continue;
+      }
+      const urls = download.urls(branch);
+      // No address: downloads switched off (the unit tests' default)
+      if (urls.length === 0) {
+        results[name] = 'skipped';
+        continue;
+      }
+      const failure = readExtensionFailures()[name];
+      if (throttled && failure && failure.branch === branch && Number.isFinite(failure.failedAt) &&
+          failure.failedAt <= now && now - failure.failedAt < EXTENSION_RETRY_MS) {
+        results[name] = 'skipped';
+        continue;
+      }
+      console.log(`Downloading the ${name} extension (${branch})...`);
+      try {
+        await downloadAndExtract(urls, target, {
+          stripRootFolder: true,
+          prepare: root => {
+            checkDownloadedExtension(root, name, version);
+            fs.writeFileSync(path.join(root, EXTENSION_STAMP_FILE), JSON.stringify({ branch, downloadedAt: new Date(now).toISOString() }));
+          }
+        });
+      } catch (error) {
+        recordExtensionFailure(name, branch, now);
+        throw error;
+      }
+      recordExtensionFailure(name, branch, null);
+      console.log(`The ${name} extension (${branch}) is ready`);
+      results[name] = 'downloaded';
+    } catch (error) {
+      // The wiki works without it (MediaWiki's own screen instead)
+      console.error(`Could not get the ${name} extension (${branch}): ${error.message}`);
+      results[name] = 'failed';
+    }
+  }
+  return results;
+}
+
+// For a wiki that is installed: download what is missing in the background,
+// once at a time. It is used from the next start of the servers, whose
+// settings update (update.php, with a copy of the database) takes it in.
+let extensionDownload = null;
+
+function updateDownloadedExtensions() {
+  const { mediaWikiPath, localSettings } = getPaths();
+  if (!extensionDownload) {
+    extensionDownload = (fs.existsSync(localSettings) ? ensureDownloadedExtensions(mediaWikiPath, { throttled: true }) : Promise.resolve({}))
+      .finally(() => {
+        extensionDownload = null;
+      });
+  }
+  return extensionDownload;
+}
+
 function preparePhp(root, finalDir) {
   configurePhpIni(root, finalDir);
 }
@@ -1745,6 +1941,10 @@ async function downloadServers() {
       console.log(`Downloading MediaWiki ${download.version}...`);
       await downloadAndExtract(download.urls, mediaWikiPath, { stripRootFolder: true });
     }
+  }
+  // Before the installation, whose settings then enable them; failures are only logged
+  if (!fs.existsSync(getPaths().localSettings)) {
+    await ensureDownloadedExtensions(mediaWikiPath);
   }
 
   console.log('All servers downloaded successfully');
@@ -2173,7 +2373,8 @@ function outputTail(output, lines = 6) {
 // 'importDump') with `args` on the wiki. The database server must run.
 // Returns { child, done }: `done` resolves with the script's output, or
 // rejects with a message that names `label` (Hebrew) and ends with the end of
-// its output. `onOutput` receives each piece of output as it comes; `input`, a
+// its output. `onOutput(text, stream)` receives each piece of output as it
+// comes ('stdout' or 'stderr'); `input`, a
 // readable stream, is piped to the script's standard input.
 function startMaintenance(script, args, { label = script, onOutput, input } = {}) {
   if (!mysqlProcess && !isDevMode()) {
@@ -2206,15 +2407,17 @@ function startMaintenance(script, args, { label = script, onOutput, input } = {}
     writeRunState();
   });
   let output = '';
-  const collect = chunk => {
-    const text = chunk.toString();
+  const collect = stream => text => {
     output = (output + text).slice(-MAINTENANCE_OUTPUT_TAIL);
     if (onOutput) {
-      onOutput(text);
+      onOutput(text, stream);
     }
   };
-  child.stdout.on('data', collect);
-  child.stderr.on('data', collect);
+  // Decoded as a stream: a character split between two pieces stays whole
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', collect('stdout'));
+  child.stderr.on('data', collect('stderr'));
   const done = new Promise((resolve, reject) => {
     child.once('error', error => {
       reject(new Error(`${label} נכשל.\n${error.code === 'ENOENT' ? 'PHP לא נמצא' : error.message}`));
@@ -2842,6 +3045,10 @@ async function upgradeMediaWiki() {
   if (running) {
     throw new Error('יש לעצור את השרתים לפני שדרוג MediaWiki');
   }
+  // Not while a download writes into the tree that is about to move
+  if (extensionDownload) {
+    await extensionDownload;
+  }
   await recoverInterruptedUpgrade();
   // The tree that is carried over must hold the settings the database matches
   await recoverInterruptedSettingsUpdate();
@@ -2892,6 +3099,8 @@ async function upgradeMediaWiki() {
       // The pinned release, when the newest one could not be downloaded
       to = readMediaWikiVersion(paths.mediaWikiNew);
       await carryOverWikiFiles(paths.mediaWikiPath, paths.mediaWikiNew);
+      // Of the new branch; without them the wiki is upgraded all the same
+      await ensureDownloadedExtensions(paths.mediaWikiNew, { from: paths.mediaWikiPath });
       // The app's settings as they are for the new release; update.php then
       // also creates what the extensions enabled there need
       const settings = wikiSettings.writeSettings(paths.mediaWikiNew);
@@ -2961,6 +3170,7 @@ module.exports = {
   startServers,
   stopServers,
   updatePhp,
+  updateDownloadedExtensions,
   startMaintenance,
   runMaintenance,
   beforeStop,
@@ -2989,6 +3199,9 @@ module.exports = {
     identifyProcess,
     mysqlAdminShutdown,
     createDatabase,
-    loadedExtensions
+    loadedExtensions,
+    ensureDownloadedExtensions,
+    meetsRequirement,
+    EXTENSION_STAMP_FILE
   }
 };

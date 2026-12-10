@@ -60,6 +60,49 @@ describe('App-managed wiki settings', function() {
       expect(loaded(buildSettings(mw))).to.deep.equal(wikiSettings.EXTENSIONS);
     });
 
+    it('should enable the downloaded TwoColConflict for everyone, only when it is there', function() {
+      tree(['Cite']);
+      const without = buildSettings(mw);
+      expect(without).not.to.include('TwoColConflict');
+
+      tree(['Cite', 'TwoColConflict']);
+      const withIt = buildSettings(mw);
+      // Not in the list of the release's extensions
+      expect(loaded(withIt)).to.deep.equal(['Cite']);
+      expect(withIt).to.include("wfLoadExtension( 'TwoColConflict' );\n$wgTwoColConflictBetaFeature = false;");
+      // Which conflict screen the wiki shows: as the file written says
+      expect(wikiSettings.loadsDownloadedExtension(mw, 'TwoColConflict')).to.be.false;
+      writeSettings(mw);
+      expect(wikiSettings.loadsDownloadedExtension(mw, 'TwoColConflict')).to.be.true;
+    });
+
+    it('should keep the downloaded extensions out of what needs update.php, so they never cost a database copy nor block synchronisation', function() {
+      tree(['Cite']);
+      const without = buildSettings(mw);
+      writeSettings(mw);
+      writeSchemaStamp(mw, wikiSettings.settingsHash(without));
+      // TwoColConflict downloaded in the background
+      tree(['TwoColConflict']);
+      const withIt = buildSettings(mw);
+      expect(withIt).to.include("wfLoadExtension( 'TwoColConflict' );");
+      expect(wikiSettings.settingsHash(withIt)).to.equal(wikiSettings.settingsHash(without));
+      expect(wikiSettings.planSettings(mw).schemaUpToDate).to.be.true;
+      // The same fingerprint as before for a wiki without it: no update.php for it either
+      expect(wikiSettings.settingsHash(without)).to.equal(require('crypto').createHash('sha256').update(without).digest('hex'));
+      // The rest still counts
+      expect(wikiSettings.settingsHash(withIt.replace('$wgMaxArticleSize = 30000;', '$wgMaxArticleSize = 1;'))).not.to.equal(wikiSettings.settingsHash(withIt));
+    });
+
+    it('should keep VisualEditor off the edit form the app posts to resolve a conflict, through to the save', function() {
+      tree(['VisualEditor']);
+      const source = buildSettings(mw);
+      expect(wikiSettings.RESOLVE_FIELD).to.equal('hamichlolResolve');
+      expect(source).to.include("$wgHooks['VisualEditorBeforeEditor'][] = static function () {")
+        .and.to.include("getRequest()->getCheck( 'hamichlolResolve' )")
+        .and.to.include("$wgHooks['EditPage::showEditForm:fields'][]")
+        .and.to.include("Html::hidden( 'hamichlolResolve', '1' )");
+    });
+
     it('should leave CodeEditor off without WikiEditor, which it needs', function() {
       tree(['CodeEditor', 'Scribunto']);
 

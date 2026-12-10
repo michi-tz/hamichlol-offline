@@ -26,6 +26,9 @@ function siteUrl() {
 const apiUrl = () => `${siteUrl()}${SCRIPT_PATH}/api.php`;
 const restUrl = path => `${siteUrl()}${SCRIPT_PATH}/rest.php${path}`;
 
+// The address of the page `title` on the site
+const pageUrl = title => `${siteUrl()}${SCRIPT_PATH}/index.php?${new URLSearchParams({ title })}`;
+
 function oauthClientId() {
   const override = process.env.HAMICHLOL_OAUTH_CLIENT_ID;
   return override !== undefined ? override : OAUTH_CLIENT_ID;
@@ -53,6 +56,7 @@ module.exports = {
   siteUrl,
   apiUrl,
   restUrl,
+  pageUrl,
   oauthClientId,
   isSiteUrl
 };

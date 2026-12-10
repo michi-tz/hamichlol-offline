@@ -620,6 +620,16 @@ describe('Installed software detection', function() {
     expect(args('mariadb', '11.4.2').join(' ')).to.not.include('mysqlx');
   });
 
+  it('should start the database without snapshot isolation, in a way every server accepts', function() {
+    const { dbServerArgs } = require('../src/server-manager');
+    const args = (flavor, version) => dbServerArgs({ flavor, version }, 3306);
+    // On by default from MariaDB 11.6, and MediaWiki does not expect it;
+    // "loose" lets a server without the setting ignore it
+    for (const [flavor, version] of [['mariadb', '11.8.9'], ['mariadb', '10.11.14'], ['mariadb', '10.5.29'], ['mysql', '8.0.36']]) {
+      expect(args(flavor, version), `${flavor} ${version}`).to.include('--loose-innodb-snapshot-isolation=OFF');
+    }
+  });
+
   it('should accept a complete MediaWiki and reject old or incomplete ones', function() {
     const good = fakeMediaWiki('mw-good', SYSTEM_MW_VERSION);
     const old = fakeMediaWiki('mw-old', '1.35.14');

@@ -7,11 +7,12 @@
 
 const APP_NAME = 'המכלול אופליין';
 
-// `state`: { installed, running, busy, wikiShown, upgrade, syncBlocked, devMode, account, notifications }
+// `state`: { installed, running, busy, wikiShown, upgrade, syncBlocked, devMode, account, notifications, outbox }
 //   (upgrade: { from, to } or null; syncBlocked: getStatus().syncBlocked;
-//   account: sync/account's getStatus(); notifications: { loggedIn, unread })
+//   account: sync/account's getStatus(); notifications: { loggedIn, unread };
+//   outbox: { pending, conflicts }, the local edits waiting to be uploaded)
 // `actions`: start, stop, restart, upgrade, retrySettings, importFile, login,
-//   cancelLogin, logout, showNotifications, quit, wikiHome,
+//   cancelLogin, logout, showNotifications, showOutbox, quit, wikiHome,
 //   wikiBack, wikiForward, wikiReload, wikiOpenExternal, zoomIn, zoomOut,
 //   zoomReset, toggleDevTools, about, openDataFolder
 function buildMenuTemplate(state, actions, { platform = process.platform } = {}) {
@@ -97,6 +98,7 @@ function buildMenuTemplate(state, actions, { platform = process.platform } = {})
       notificationsItem(state.notifications, actions),
       { type: 'separator' },
       { id: 'importFile', label: 'ייבוא דפים מקובץ ייצוא של האתר...', enabled: canImport, click: () => actions.importFile() },
+      outboxItem(state.outbox, Boolean(state.running), actions),
       { type: 'separator' },
       { id: 'syncSite', label: 'סנכרון עם אתר המכלול (בקרוב)', enabled: false },
       { id: 'syncSettings', label: 'הגדרות סנכרון (בקרוב)', enabled: false }
@@ -176,6 +178,21 @@ function notificationsItem(notifications, actions) {
     enabled: loggedIn,
     click: () => actions.showNotifications()
   };
+}
+
+// The local edits waiting to be uploaded, with their number: opens (or
+// closes) their screen, while the wiki runs
+function outboxItem(outbox, running, actions) {
+  const pending = (outbox && outbox.pending) || 0;
+  const conflicts = (outbox && outbox.conflicts) || 0;
+  const total = pending + conflicts;
+  let count = '';
+  if (conflicts) {
+    count = ` (${total}, ${conflicts === 1 ? 'אחת מהן בהתנגשות' : `${conflicts} מהן בהתנגשות`})`;
+  } else if (total) {
+    count = ` (${total})`;
+  }
+  return { id: 'outbox', label: `עריכות ממתינות להעלאה${count}`, enabled: running, click: () => actions.showOutbox() };
 }
 
 // Find a menu item (or submenu) of a template by its id, for tests and updates

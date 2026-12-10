@@ -5,6 +5,12 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 
+// The unit tests never download an extension from the real address; the tests
+// of those downloads set their own (see EXTENSION_DOWNLOADS in versions.js)
+for (const download of Object.values(require('../src/versions').EXTENSION_DOWNLOADS)) {
+  download.urls = () => [];
+}
+
 const FIXTURES = path.join(__dirname, 'fixtures');
 const FAKE_PHP = path.join(FIXTURES, 'fake-php.js');
 const FAKE_DB_SERVER = path.join(FIXTURES, 'fake-db-server.js');

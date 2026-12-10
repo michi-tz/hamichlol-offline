@@ -17,7 +17,7 @@ const fs = require('fs');
 const path = require('path');
 const { _electron: electron } = require('playwright-core');
 
-const { makeTempDir, removeDir } = require('../helpers');
+const { makeTempDir, removeDir, setEnv, installFakeProgram, FAKE_PHP, FAKE_DB_SERVER, CAN_RUN_FAKE_PROGRAMS, VALID_CONFIG } = require('../helpers');
 const { startFakeSite } = require('../fixtures/fake-site');
 
 const APP_DIR = path.join(__dirname, '..', '..');
@@ -38,13 +38,13 @@ describe('Application window (dev mode)', function() {
   let page;
   let pageErrors;
 
-  async function launch(extraEnv = {}) {
+  async function launch(extraEnv = {}, extraArgs = []) {
     app = await electron.launch({
       executablePath: require('electron'),
       // Its own profile: nothing is written to the profile of a real
       // installation, and the single-instance lock cannot clash with an app
       // that is already open. Kept for the whole test, so restarts share it.
-      args: [...(NO_SANDBOX ? ['--no-sandbox'] : []), `--user-data-dir=${profileDir}`, APP_DIR],
+      args: [...(NO_SANDBOX ? ['--no-sandbox'] : []), `--user-data-dir=${profileDir}`, ...extraArgs, APP_DIR],
       env: { ...process.env, DEV_MODE: 'true', HAMICHLOL_DATA_DIR: dataDir, ...extraEnv }
     });
     page = await app.firstWindow();
@@ -134,12 +134,12 @@ describe('Application window (dev mode)', function() {
     BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
       child.webContents.getURL().endsWith('/panel.html')).webContents.executeJavaScript(source, true), code);
 
-  // The panel's page, to read and click in it
-  async function panelPage() {
+  // The panel's page (or another overlay's), to read and click in it
+  async function panelPage(file = 'panel.html') {
     for (let i = 0; i < 100; i++) {
       // Among all the pages of the app: Playwright does not list a view's page
       // among its windows every time
-      const found = app.context().pages().find(candidate => !candidate.isClosed() && candidate.url().endsWith('/panel.html'));
+      const found = app.context().pages().find(candidate => !candidate.isClosed() && candidate.url().endsWith(`/${file}`));
       if (found) {
         await found.waitForLoadState('domcontentloaded');
         return found;
@@ -226,6 +226,29 @@ describe('Application window (dev mode)', function() {
       const text = execFileSync('convert', [file, '-crop', geometry, '+repage', '-resize', '24x24!', '-depth', '8', 'txt:-'], { encoding: 'utf8' });
       return text.split('\n').slice(1).map(line => (/#[0-9A-F]{6}/i.exec(line) || [''])[0]);
     });
+  }
+  // The same, read again until `done(regions)` holds or `timeout` ms passed:
+  // a view shows on the screen only once its page has painted, a little after
+  // it is added. Resolves with the last reading (null where the screen cannot
+  // be read), for the test to assert on.
+  async function screenRegionsWhen(regions, done, timeout = 5000) {
+    const deadline = Date.now() + timeout;
+    for (;;) {
+      const read = await screenRegions(regions);
+      if (!read || done(read) || Date.now() > deadline) {
+        return read;
+      }
+    }
+  }
+  // The regions once the screen is settled (two readings in a row alike):
+  // what was just shown may still be painting
+  async function settledScreenRegions(regions, timeout = 5000) {
+    let last = await screenRegions(regions);
+    return last && screenRegionsWhen(regions, read => {
+      const same = read.every((region, index) => changedPixels(last[index], region) === 0);
+      last = read;
+      return same;
+    }, timeout);
   }
   // How many of the small picture's pixels differ by more than a little
   function changedPixels(before, after) {
@@ -323,7 +346,7 @@ describe('Application window (dev mode)', function() {
       const shown = await wikiView();
       // The left and right strips of the window, before the panel opens over the wiki
       const strips = [[0.02, 0.2, 0.25, 0.6], [0.73, 0.2, 0.25, 0.6]];
-      const before = await screenRegions(strips);
+      const before = await settledScreenRegions(strips);
       await page.evaluate(() => require('electron').ipcRenderer.invoke('show-notifications', 'alert'));
       await panelPage();
       // The wiki fills the window; the panel lies over it, below the bar
@@ -337,7 +360,7 @@ describe('Application window (dev mode)', function() {
       expect(over.bounds.width).to.equal(380);
       // On the screen: the left of the window changed (the panel is there,
       // over the wiki), its right did not (the wiki, as it was)
-      const after = await screenRegions(strips);
+      const after = before && await screenRegionsWhen(strips, read => changedPixels(before[0], read[0]) > 5);
       if (before && after) {
         expect(changedPixels(before[0], after[0]), 'pixels changed at the left').to.be.above(5);
         expect(changedPixels(before[1], after[1]), 'pixels changed at the right').to.equal(0);
@@ -446,6 +469,657 @@ describe('Application window (dev mode)', function() {
         await page.waitForTimeout(50);
       }
       expect(await panelInfo()).to.be.null;
+    });
+  });
+
+  // The screen of the local edits waiting to be uploaded. Not in dev mode:
+  // the app runs the fake PHP and database of the unit tests
+  // (test/fixtures), whose wiki holds the edits, and uploads to the fake
+  // site, reached under a name that is not this computer's (so the site is
+  // taken for a real one: uploads only to the experiments page)
+  describe('The local edits waiting to be uploaded', function() {
+    this.timeout(120000);
+    const EXPERIMENTS = 'משתמש:מוטי בוט/ניסויים';
+    // Where the pictures of the screen go, for people to look at; none when unset
+    const SCREENS = process.env.HAMICHLOL_E2E_SCREENSHOTS || null;
+    let site;
+    let wikiFile;
+
+    const sampleWiki = () => ({
+      pages: [
+        { id: 1, ns: 0, title: 'ירושלים', latest: 101 },
+        { id: 3, ns: 2, title: 'מוטי_בוט/ניסויים', latest: 301 },
+        { id: 5, ns: 0, title: 'תל_אביב', latest: 501 }
+      ],
+      revisions: [
+        { id: 100, page: 1, parent: 0, timestamp: '20261101100000', local: false, text: 'ירושלים היא בירת ישראל.\n\n== היסטוריה ==\nהעיר נוסדה לפני אלפי שנים.\n\n== גאוגרפיה ==\nהעיר שוכנת בהרי יהודה.' },
+        { id: 101, page: 1, parent: 100, timestamp: '20261205100000', local: true, comment: 'הרחבת פרק ההיסטוריה', text: 'ירושלים היא בירת ישראל.\n\n== היסטוריה ==\nהעיר נוסדה לפני כחמשת אלפים שנה.\nבמהלך ההיסטוריה נכבשה פעמים רבות.\n\n== גאוגרפיה ==\nהעיר שוכנת בהרי יהודה.' },
+        { id: 300, page: 3, parent: 0, timestamp: '20261102100000', local: false, text: 'ניסוי באתר' },
+        { id: 301, page: 3, parent: 300, timestamp: '20261205120000', local: true, comment: 'ניסוי מהאפליקציה', text: 'ניסוי באתר\nשורה שנוספה בוויקי המקומי' },
+        { id: 500, page: 5, parent: 0, timestamp: '20261104100000', local: false, text: 'תל אביב היא עיר.' },
+        { id: 501, page: 5, parent: 500, timestamp: '20261205130000', local: true, comment: 'תיקון', text: 'תל אביב-יפו היא עיר בחוף הים.' }
+      ],
+      // What a diff must never bring into the screen
+      compareExtra: '<tr><td colspan="4" class="diff-context" onclick="alert(1)" style="color:red" id="x"><img src="x" onerror="window.injected=1">' +
+        '<script>window.injected=2</script><a href="https://evil.example/">קישור זר</a><style>body{display:none}</style></td></tr>'
+    });
+
+    // An installed wiki of the fake programs, in the data folder the app is
+    // started on, set up here as outbox.test.js does
+    async function installFakeWiki() {
+      const restore = setEnv({ DEV_MODE: 'false', HAMICHLOL_USE_SYSTEM: 'false' });
+      try {
+        const serverManager = require(SERVER_MANAGER);
+        serverManager.setDataPath(dataDir);
+        const paths = serverManager.getPaths();
+        installFakeProgram(paths.phpExe, FAKE_PHP);
+        fs.writeFileSync(paths.phpIni, '');
+        installFakeProgram(path.join(paths.mariadbDir, 'bin', 'mariadbd.exe'), FAKE_DB_SERVER);
+        installFakeProgram(path.join(paths.mariadbDir, 'bin', 'mariadb-install-db.exe'), FAKE_DB_SERVER);
+        fs.mkdirSync(path.join(paths.dbDataDir, 'mysql'), { recursive: true });
+        const mw = paths.mediaWikiPath;
+        for (const dir of ['maintenance', 'includes', 'cache']) {
+          fs.mkdirSync(path.join(mw, dir), { recursive: true });
+        }
+        fs.writeFileSync(path.join(mw, 'index.php'), '<?php');
+        fs.writeFileSync(path.join(mw, 'maintenance', 'install.php'), '');
+        fs.writeFileSync(path.join(mw, 'maintenance', 'run.php'), '');
+        const { DOWNLOADS } = require('../../src/versions');
+        fs.writeFileSync(path.join(mw, 'includes', 'Defines.php'), `<?php\ndefine( 'MW_VERSION', '${DOWNLOADS.mediawiki.version}' );\n`);
+        await serverManager.installMediaWiki(VALID_CONFIG);
+        await serverManager.stopServers();
+      } finally {
+        restore();
+      }
+    }
+
+    // Start the app on the wiki, with the edits found, and the browser's
+    // part of a login and the message boxes answered (yes)
+    async function startWithEdits(extraArgs = []) {
+      await page.click('#startServersBtn');
+      for (let i = 0; i < 200 && !/\(3, /.test(((await menuItem('outbox')) || {}).label || ''); i++) {
+        await page.waitForTimeout(100);
+      }
+      expect(await menuItem('outbox')).to.include({ label: 'עריכות ממתינות להעלאה (3, אחת מהן בהתנגשות)', enabled: true });
+      await stubDialogs();
+    }
+
+    // Message boxes answered and recorded; the "browser" approves a login
+    async function stubDialogs() {
+      await app.evaluate(({ shell, dialog }) => {
+        global.messages = [];
+        global.openedExternally = [];
+        dialog.showMessageBox = async (...args) => {
+          global.messages.push(args[args.length - 1]);
+          return { response: 0 };
+        };
+        shell.openExternal = async url => {
+          if (url.includes('/oauth2/authorize')) {
+            const target = new URL(url);
+            target.hostname = '127.0.0.1';
+            await fetch(target.href, { redirect: 'follow' });
+          } else {
+            global.openedExternally.push(url);
+          }
+        };
+      });
+    }
+
+    const screenInfo = () => app.evaluate(({ BrowserWindow, WebContentsView }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      const children = window.contentView.children.filter(child => child instanceof WebContentsView);
+      const index = children.findIndex(child => child.webContents.getURL().endsWith('/outbox.html'));
+      return index === -1 ? null : { bounds: children[index].getBounds(), topmost: index === children.length - 1, contentSize: window.getContentSize() };
+    });
+
+    // Every element in `selector` of the screen, and its attributes, must be
+    // what the screen's sanitizer allows (or the table it builds around them)
+    const foreignMarkup = (screen, selector) => screen.evaluate(where => {
+      const allowed = { TABLE: ['class'], COLGROUP: [], COL: ['class'], THEAD: [], TBODY: [], TR: [], TH: ['colspan'], TD: ['colspan', 'class'], DIV: ['class'], SPAN: ['class'], DEL: ['class'], INS: ['class'], BR: [] };
+      const found = [];
+      for (const node of document.querySelectorAll(`${where} *`)) {
+        if (!Object.prototype.hasOwnProperty.call(allowed, node.tagName) || node.namespaceURI !== 'http://www.w3.org/1999/xhtml') {
+          found.push(node.tagName);
+          continue;
+        }
+        for (const attribute of node.attributes) {
+          if (!allowed[node.tagName].includes(attribute.name)) {
+            found.push(`${node.tagName}[${attribute.name}]`);
+          }
+        }
+        for (const name of node.classList) {
+          if (!/^(diff|diffchange)[a-z-]*$/.test(name)) {
+            found.push(`${node.tagName}.${name}`);
+          }
+        }
+        const span = node.getAttribute('colspan');
+        if (span !== null && !/^[1-4]$/.test(span)) {
+          found.push(`${node.tagName}[colspan=${span}]`);
+        }
+      }
+      return found;
+    }, selector);
+
+    async function openScreen() {
+      await clickMenuItem('outbox');
+      const screen = await panelPage('outbox.html');
+      await screen.waitForSelector('.entry');
+      for (let i = 0; i < 50 && !(await screenInfo()).topmost; i++) {
+        await page.waitForTimeout(50);
+      }
+      return screen;
+    }
+
+    async function saveScreenshot(name) {
+      fs.mkdirSync(SCREENS, { recursive: true });
+      // Drawn: the last state update reached the page
+      await page.waitForTimeout(300);
+      const png = await app.evaluate(async ({ BrowserWindow, WebContentsView }) => {
+        const view = BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
+          child.webContents.getURL().endsWith('/outbox.html'));
+        return (await view.webContents.capturePage()).toPNG().toString('base64');
+      });
+      fs.writeFileSync(path.join(SCREENS, `${name}.png`), Buffer.from(png, 'base64'));
+    }
+
+    beforeEach(async function() {
+      if (!CAN_RUN_FAKE_PROGRAMS) {
+        this.skip();
+      }
+      site = await startFakeSite();
+      site.pages = { [EXPERIMENTS]: { revid: 7000, timestamp: '2026-11-02T10:00:00Z', text: 'ניסוי באתר' } };
+      await close();
+      wikiFile = path.join(dataDir, 'fake-wiki.json');
+      fs.writeFileSync(wikiFile, JSON.stringify(sampleWiki()));
+      await installFakeWiki();
+      fs.writeFileSync(path.join(dataDir, 'sync-pages.json'), JSON.stringify({
+        'ירושלים': { rev: 5000, timestamp: '2026-11-01T10:00:00Z' },
+        [EXPERIMENTS]: { rev: 7000, timestamp: '2026-11-02T10:00:00Z' },
+        'תל אביב': { rev: 9001, timestamp: '2026-11-04T12:00:00Z' }
+      }));
+    });
+
+    afterEach(async function() {
+      if (site) {
+        await site.close();
+      }
+    });
+
+    const env = () => ({
+      DEV_MODE: 'false',
+      HAMICHLOL_USE_SYSTEM: 'false',
+      FAKE_PHP_WIKI: wikiFile,
+      // Not this computer's name: the app takes it for a real site
+      HAMICHLOL_SITE_URL: `http://fake-site.test:${new URL(site.url).port}`,
+      HAMICHLOL_OAUTH_CLIENT_ID: site.clientId
+    });
+    const RESOLVE = '--host-resolver-rules=MAP fake-site.test 127.0.0.1';
+
+    it('should list the edits over the whole window below the bar, show their diffs, and upload the chosen ones', async function() {
+      await launch(env(), [RESOLVE]);
+      await startWithEdits();
+      await page.waitForFunction(() => document.body.classList.contains('wiki-mode'));
+      // The bar, and the two sides of the wiki, before the screen opens
+      const regions = [[0.3, 0.01, 0.4, 0.04], [0.02, 0.2, 0.25, 0.6], [0.73, 0.2, 0.25, 0.6]];
+      const before = await settledScreenRegions(regions);
+      const screen = await openScreen();
+
+      // Over the whole window below the bar, at the top of the views
+      const info = await screenInfo();
+      expect(info.topmost).to.be.true;
+      expect(info.bounds).to.deep.equal({ x: 0, y: 48, width: info.contentSize[0], height: info.contentSize[1] - 48 });
+      // On the screen: both sides covered, the bar as it was; the list at the
+      // right (the page is right to left), the diff at the left
+      const after = before && await screenRegionsWhen(regions, read => changedPixels(before[1], read[1]) > 5 && changedPixels(before[2], read[2]) > 5);
+      if (before && after) {
+        expect(changedPixels(before[0], after[0]), 'pixels changed in the bar').to.equal(0);
+        expect(changedPixels(before[1], after[1]), 'pixels changed at the left').to.be.above(5);
+        expect(changedPixels(before[2], after[2]), 'pixels changed at the right').to.be.above(5);
+      }
+      const panes = await screen.evaluate(() => ['.list-pane', '.detail-pane'].map(selector => document.querySelector(selector).getBoundingClientRect().left));
+      expect(panes[0]).to.be.above(panes[1]);
+
+      // The three edits: one allowed, one not (the real site, for now), one in conflict
+      expect(await screen.$$eval('.entry .title', titles => titles.map(title => title.textContent))).to.have.members(['ירושלים', EXPERIMENTS, 'תל אביב']);
+      const entry = title => `.entry[data-title="${title}"]`;
+      expect(await screen.$(`${entry('ירושלים')} input`)).to.be.null;
+      expect(await screen.textContent(entry('ירושלים'))).to.include('העלאה מוגבלת כרגע לדף הניסויים');
+      expect(await screen.$(`${entry('תל אביב')} input`)).to.be.null;
+      expect(await screen.textContent(entry('תל אביב'))).to.include('לא ידוע על איזו גרסה');
+      // Every edit that can be uploaded is chosen beforehand (the owner's
+      // decision, 9 December 2026), and "select all" and the count say so;
+      // nothing can be uploaded before logging in
+      expect(await screen.$eval(`${entry(EXPERIMENTS)} input`, box => [box.checked, box.disabled])).to.deep.equal([true, true]);
+      expect(await screen.$eval('#selectAll', box => [box.checked, box.indeterminate, box.disabled])).to.deep.equal([true, false, true]);
+      expect(await screen.textContent('#selectionCount')).to.equal('נבחרו 1');
+      expect(await screen.isDisabled('#uploadBtn')).to.be.true;
+      expect(await screen.textContent('#blockedText')).to.include('יש להתחבר');
+
+      // No Node.js in it: only the calls of its preload
+      expect(await screen.evaluate(() => [typeof require, typeof process, typeof window.outboxApi.upload, typeof window.outboxApi.send])).to.deep.equal(['undefined', 'undefined', 'function', 'undefined']);
+
+      // The diff, from the local wiki, without anything else it held
+      await screen.click(entry('ירושלים'));
+      await screen.waitForSelector('table.diff td.diff-addedline');
+      expect(await screen.textContent('table.diff')).to.include('במהלך ההיסטוריה נכבשה פעמים רבות').and.to.include('קישור זר');
+      expect(await foreignMarkup(screen, '#detailBody')).to.deep.equal([]);
+      expect(await screen.$$('script:not([src]), img, a, body style')).to.have.lengthOf(0);
+
+      // Logged in from the screen
+      await screen.click('#loginBtn');
+      await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
+      await screen.check(`${entry(EXPERIMENTS)} input`);
+      // Logged out and in again meanwhile: the choice stays, only the box is off
+      await clickMenuItem('account');
+      await screen.waitForSelector('#blockedNotice', { state: 'visible' });
+      expect(await screen.$eval(`${entry(EXPERIMENTS)} input`, box => [box.checked, box.disabled])).to.deep.equal([true, true]);
+      expect(await screen.isDisabled('#uploadBtn')).to.be.true;
+      await screen.click('#loginBtn');
+      await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
+      expect(await screen.$eval(`${entry(EXPERIMENTS)} input`, box => [box.checked, box.disabled])).to.deep.equal([true, false]);
+      await screen.click('#uploadBtn');
+      await screen.waitForFunction(() => /הועלתה/.test(document.getElementById('resultList').textContent));
+      const asked = (await app.evaluate(() => global.messages)).find(message => message.title === 'העלאה לאתר המכלול');
+      expect(asked.message).to.equal('להעלות עריכה אחת לאתר המכלול?');
+      expect(asked.detail).to.include('מוטי בוט').and.to.include(EXPERIMENTS);
+      expect(site.edits.map(edit => [edit.title, edit.text, edit.baserevid])).to.deep.equal([[EXPERIMENTS, 'ניסוי באתר\nשורה שנוספה בוויקי המקומי', '7000']]);
+      await screen.waitForFunction(title => !document.querySelector(`.entry[data-title="${title}"]`), EXPERIMENTS);
+
+      // An edit made while the screen is open arrives chosen; one the user
+      // left out stays out when the list is looked at again
+      const later = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
+      const experiments = later.pages.find(item => item.id === 3);
+      later.revisions.push({ id: 302, page: 3, parent: experiments.latest, timestamp: '20261209100000', local: true, comment: 'עוד ניסוי', text: 'ניסוי באתר\nשורה שנוספה בוויקי המקומי\nועוד שורה' });
+      experiments.latest = 302;
+      fs.writeFileSync(wikiFile, JSON.stringify(later));
+      await screen.click('#refreshBtn');
+      await screen.waitForSelector(`${entry(EXPERIMENTS)} input`);
+      expect(await screen.$eval(`${entry(EXPERIMENTS)} input`, box => box.checked)).to.be.true;
+      expect(await screen.textContent('#selectionCount')).to.equal('נבחרו 1');
+      await screen.uncheck(`${entry(EXPERIMENTS)} input`);
+      expect(await screen.$eval('#selectAll', box => [box.checked, box.indeterminate])).to.deep.equal([false, false]);
+      expect(await screen.isDisabled('#uploadBtn')).to.be.true;
+      await screen.click('#refreshBtn');
+      await screen.waitForFunction(() => !/מחפש/.test(document.getElementById('listStatus').textContent));
+      await page.waitForTimeout(300);
+      expect(await screen.$eval(`${entry(EXPERIMENTS)} input`, box => box.checked)).to.be.false;
+
+      // A conflict: the reason, the diff, the page on the site, the text, giving up
+      await screen.click(entry('תל אביב'));
+      await screen.waitForSelector('table.diff td.diff-addedline');
+      expect(await screen.isVisible('#copyBtn')).to.be.true;
+      expect(await screen.isVisible('#discardBtn')).to.be.true;
+      expect(await screen.textContent('#detailLines')).to.include('התנגשות');
+      await screen.click('#copyBtn');
+      await screen.waitForFunction(() => document.getElementById('actionStatus').textContent.includes('הועתק'));
+      expect(await app.evaluate(({ clipboard }) => clipboard.readText())).to.equal('תל אביב-יפו היא עיר בחוף הים.');
+      await screen.click('#openSiteBtn');
+      await page.waitForTimeout(200);
+      expect(await app.evaluate(() => global.openedExternally)).to.deep.equal([`${env().HAMICHLOL_SITE_URL}/w/index.php?title=${encodeURIComponent('תל אביב').replace(/%20/g, '+')}`]);
+      await screen.click('#discardBtn');
+      await screen.waitForFunction(() => !document.querySelector('.entry[data-title="תל אביב"]'));
+      expect((await app.evaluate(() => global.messages)).find(message => message.title === 'ויתור על עריכה').detail).to.include('לא תועלה לאתר');
+      expect(site.edits).to.have.lengthOf(1);
+      expect(await menuItem('outbox')).to.include({ label: 'עריכות ממתינות להעלאה (2)' });
+
+      // Closing it leaves the wiki as it was
+      await screen.keyboard.press('Escape').catch(() => {});
+      for (let i = 0; i < 50 && await screenInfo(); i++) {
+        await page.waitForTimeout(50);
+      }
+      expect(await screenInfo()).to.be.null;
+      const closed = before && await screenRegionsWhen(regions, read => changedPixels(before[1], read[1]) === 0);
+      if (before && closed) {
+        expect(changedPixels(before[1], closed[1]), 'the wiki at the left, after closing').to.equal(0);
+      }
+
+      // Opened again, after the page was edited once more (the list saved
+      // has the edit before it) and with a slow scan: until the scan ends the
+      // edit is drawn chosen and nothing can be chosen or uploaded; then it
+      // is chosen at its new revision, also the one left out before
+      const reopened = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
+      const page3 = reopened.pages.find(item => item.id === 3);
+      reopened.revisions.push({ id: 303, page: 3, parent: page3.latest, timestamp: '20261209110000', local: true, comment: 'עוד אחד', text: 'ניסוי באתר\nשורה שנוספה בוויקי המקומי\nועוד שורה\nושורה שלישית' });
+      page3.latest = 303;
+      reopened.scanDelayMs = 3000;
+      fs.writeFileSync(wikiFile, JSON.stringify(reopened));
+      const again = await openScreen();
+      expect(await again.$eval(`${entry(EXPERIMENTS)} input`, box => [box.checked, box.disabled])).to.deep.equal([true, true]);
+      expect(await again.isDisabled('#uploadBtn')).to.be.true;
+      expect(await again.isDisabled('#selectAll')).to.be.true;
+      await again.waitForSelector(`${entry(EXPERIMENTS)} input:not(:disabled)`);
+      expect(await again.$eval(`${entry(EXPERIMENTS)} input`, box => box.checked)).to.be.true;
+      expect(await again.textContent('#selectionCount')).to.equal('נבחרו 1');
+      expect(await again.isDisabled('#uploadBtn')).to.be.false;
+      expect(JSON.parse(fs.readFileSync(path.join(dataDir, 'sync-outbox.json'), 'utf8')).entries[EXPERIMENTS]).to.include({ localRev: 303 });
+
+      // Edited again while the screen is open, after that scan: no longer
+      // chosen (its new text was not looked at), not chosen again, and the
+      // upload sends nothing for it
+      const edited = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
+      edited.revisions.push({ id: 304, page: 3, parent: 303, timestamp: '20261209120000', local: true, comment: 'ועוד', text: 'ניסוי באתר\nשורה חדשה לגמרי' });
+      edited.pages.find(item => item.id === 3).latest = 304;
+      delete edited.scanDelayMs;
+      fs.writeFileSync(wikiFile, JSON.stringify(edited));
+      await again.click('#refreshBtn');
+      await again.waitForFunction(() => !/מחפש/.test(document.getElementById('listStatus').textContent));
+      await again.waitForSelector(`${entry(EXPERIMENTS)} input:not(:checked)`);
+      await page.waitForTimeout(300);
+      expect(await again.$eval(`${entry(EXPERIMENTS)} input`, box => [box.checked, box.disabled])).to.deep.equal([false, false]);
+      expect(await again.textContent('#selectionCount')).to.equal('');
+      expect(await again.isDisabled('#uploadBtn')).to.be.true;
+      const sentBefore = site.edits.length;
+      await again.$eval('#uploadBtn', button => button.click());
+      await page.waitForTimeout(300);
+      expect(site.edits).to.have.lengthOf(sentBefore);
+    });
+
+    it('should say when the site merged an upload, keep the page to import again across a restart, and show what the site has', async function() {
+      // Three lines: the local edit changes the first, someone on the site the
+      // last; a line between them, so diff3 merges the two
+      const wiki = sampleWiki();
+      wiki.revisions.find(item => item.id === 300).text = 'ניסוי באתר\nשורה שנייה\nשורה שלישית';
+      wiki.revisions.find(item => item.id === 301).text = 'ניסוי מקומי\nשורה שנייה\nשורה שלישית';
+      fs.writeFileSync(wikiFile, JSON.stringify(wiki));
+      site.pages[EXPERIMENTS].text = 'ניסוי באתר\nשורה שנייה\nשורה שלישית';
+      site.changeBeforeEdit = EXPERIMENTS;
+      const merged = 'ניסוי מקומי\nשורה שנייה\nשורה שלישית (someone else)';
+      // The import of the page from the site fails, at once and when asked
+      site.exportFails = 2;
+      await launch(env(), [RESOLVE]);
+      await startWithEdits();
+      let screen = await openScreen();
+      await screen.click('#loginBtn');
+      await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
+      await screen.check(`.entry[data-title="${EXPERIMENTS}"] input`);
+      await screen.click('#uploadBtn');
+      await screen.waitForSelector('#mergedList button.refresh-page');
+      await screen.waitForFunction(() => /לא הצלחתי לעדכן את הדף המקומי/.test(document.getElementById('resultList').textContent));
+      const said = await screen.textContent('#resultList');
+      expect(said).to.include('העריכה עלתה ומוזגה באתר. לא הצלחתי לעדכן את הדף המקומי:');
+      expect(said).to.include('אפשר לייבא אותו מחדש');
+      expect(await screen.textContent('#mergedList')).to.include(EXPERIMENTS).and.to.include('עדיין לא יובא מהאתר');
+      expect(site.pages[EXPERIMENTS].text).to.equal(merged);
+      // Not in the list any more: uploaded
+      await screen.waitForFunction(title => !document.querySelector(`.entry[data-title="${title}"]`), EXPERIMENTS);
+      if (SCREENS) {
+        await saveScreenshot('5-merged-not-refreshed');
+      }
+      // Asked again: fails again, and says so
+      await screen.click('#mergedList button.refresh-page');
+      for (let i = 0; i < 100 && site.exportFails > 0; i++) {
+        await page.waitForTimeout(50);
+      }
+      await screen.waitForFunction(() => !/מייבא מהאתר/.test(document.getElementById('mergedList').textContent) && document.querySelector('#mergedList button.refresh-page'));
+      expect(await screen.textContent('#mergedList')).to.include('עדיין לא יובא מהאתר');
+
+      // After a restart: still listed (the login is not kept here, so it is
+      // not tried by itself; the main process's tests cover that)
+      await close();
+      await launch(env(), [RESOLVE]);
+      await page.click('#startServersBtn');
+      for (let i = 0; i < 200 && !((await menuItem('outbox')) || {}).enabled; i++) {
+        await page.waitForTimeout(100);
+      }
+      await stubDialogs();
+      screen = await openScreen();
+      await screen.waitForSelector(`#mergedList li[data-title="${EXPERIMENTS}"]`);
+      expect(await screen.textContent('#mergedList')).to.include('עדיין לא יובא מהאתר');
+      expect(await screen.isDisabled('#mergedList button.refresh-page')).to.be.true;
+      await screen.click('#loginBtn');
+      await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
+      await screen.click('#mergedList button.refresh-page');
+      await screen.waitForSelector('#mergedList button.refresh-diff');
+      expect(await screen.textContent('#mergedList')).to.include('הדף המקומי עודכן לגרסה שבאתר');
+      // The site's revision is the page's in the local wiki now
+      const local = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
+      const top = local.revisions.find(item => item.id === local.pages.find(item => item.id === 3).latest);
+      expect(top).to.include({ local: false, text: merged });
+      expect(JSON.parse(fs.readFileSync(path.join(dataDir, 'sync-pages.json'), 'utf8'))[EXPERIMENTS].rev).to.equal(site.pages[EXPERIMENTS].revid);
+      expect(await screen.$(`.entry[data-title="${EXPERIMENTS}"]`)).to.be.null;
+      // What the site has, against what was sent
+      await screen.click('#mergedList button.refresh-diff');
+      await screen.waitForSelector('table.diff');
+      expect(await screen.textContent('#detailBody')).to.include('כך נראה הדף באתר לעומת מה ששלחת');
+      expect(await screen.$$eval('table.diff th', cells => cells.map(cell => cell.textContent))).to.deep.equal(['מה ששלחת', 'מה שנשמר באתר']);
+      if (SCREENS) {
+        await saveScreenshot('6-merged-what-the-site-has');
+      }
+      await screen.click('#mergedList button.refresh-dismiss');
+      await screen.waitForSelector('#mergedBox', { state: 'hidden' });
+    });
+
+    it('should resolve a conflict in the wiki\'s own edit page: the screen closes, the form has the text, the bar says what to do', async function() {
+      // The page changed on the site since: its current revision is newer
+      // than the local edit, so it can be the current one here
+      site.pages['תל אביב'] = { revid: 9005, timestamp: '2026-12-06T09:00:00Z', text: 'תל אביב היא עיר גדולה.' };
+      await launch(env(), [RESOLVE]);
+      await startWithEdits();
+      const screen = await openScreen();
+      await screen.click('#loginBtn');
+      await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
+      await screen.click('.entry[data-title="תל אביב"]');
+      await screen.waitForSelector('#resolveBtn', { state: 'visible' });
+      expect(await screen.textContent('#detailLines')).to.include('טופס העריכה של הוויקי המקומי');
+      if (SCREENS) {
+        await saveScreenshot('7-conflict-resolve-button');
+      }
+      // Ones that cannot be resolved so have no button (none here): the
+      // resolvable one has it
+      await screen.click('#resolveBtn');
+      for (let i = 0; i < 100 && await screenInfo(); i++) {
+        await page.waitForTimeout(100);
+      }
+      expect(await screenInfo()).to.be.null;
+      // The site's revision was asked for and imported
+      expect(site.requests.filter(request => request.params.export === '1').map(request => request.params.titles)).to.deep.equal(['תל אביב']);
+
+      // The wiki shows the edit page, sent by POST, with the edit's text
+      const wikiPage = async () => app.evaluate(async ({ BrowserWindow, WebContentsView }) => {
+        const view = BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
+          child.webContents.getURL().startsWith('http://127.0.0.1:'));
+        return view ? {
+          url: view.webContents.getURL(),
+          text: await view.webContents.executeJavaScript("document.getElementById('wpTextbox1') ? document.getElementById('wpTextbox1').value : null"),
+          editRevId: await view.webContents.executeJavaScript("document.querySelector('input[name=editRevId]') ? document.querySelector('input[name=editRevId]').value : null")
+        } : null;
+      });
+      let shown = null;
+      for (let i = 0; i < 100 && !(shown && shown.text); i++) {
+        await page.waitForTimeout(100);
+        shown = await wikiPage();
+      }
+      expect(shown.text).to.equal('תל אביב-יפו היא עיר בחוף הים.');
+      expect(shown.url).to.match(/action=submit$/);
+      expect(shown.url).to.not.include(encodeURIComponent('תל אביב-יפו'));
+      // Which revision of the site its base is was not known, but the local
+      // revision it was made on is (500): MediaWiki merges from that one
+      // (the owner's decision, 8 December 2026)
+      expect(shown.editRevId).to.equal('500');
+      // The guidance, in the bar, in place of the title
+      await page.waitForSelector('#wikiNotice', { state: 'visible' });
+      expect(await page.textContent('#wikiNoticeText')).to.equal('ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך התנגשות. שמרו כדי לסיים');
+      expect(await page.textContent('#wikiNoticePage')).to.equal('תל אביב');
+      expect(await page.isVisible('#wikiTitle')).to.be.false;
+      if (SCREENS) {
+        fs.mkdirSync(SCREENS, { recursive: true });
+        await page.waitForTimeout(300);
+        // The bar (the app's page), and the wiki's view below it
+        const [bar, wiki] = await app.evaluate(async ({ BrowserWindow, WebContentsView }) => {
+          const window = BrowserWindow.getAllWindows()[0];
+          const view = window.contentView.children.find(child => child instanceof WebContentsView && child.webContents.getURL().startsWith('http://127.0.0.1:'));
+          return [(await window.capturePage({ x: 0, y: 0, width: window.getContentSize()[0], height: 48 })).toPNG().toString('base64'),
+            (await view.webContents.capturePage()).toPNG().toString('base64')];
+        });
+        fs.writeFileSync(path.join(SCREENS, '8-resolve-bar.png'), Buffer.from(bar, 'base64'));
+        fs.writeFileSync(path.join(SCREENS, '9-resolve-edit-page.png'), Buffer.from(wiki, 'base64'));
+      }
+
+      // Left without saving: the guidance goes, the edit stays a conflict
+      await page.click('#wikiHomeBtn');
+      await page.waitForSelector('#wikiNotice', { state: 'hidden' });
+      const kept = JSON.parse(fs.readFileSync(path.join(dataDir, 'sync-outbox.json'), 'utf8')).entries['תל אביב'];
+      expect(kept).to.include({ status: 'conflict', localRev: 501 });
+    });
+
+    it('should put the site\'s text on top when its revision is older than the local edit, and say so in the bar and the list', async function() {
+      // Older by the clock than the local edit (5 December): imported under it
+      site.pages['תל אביב'] = { revid: 9004, timestamp: '2026-12-04T09:00:00Z', text: 'תל אביב היא עיר ישנה.' };
+      await launch(env(), [RESOLVE]);
+      await startWithEdits();
+      let screen = await openScreen();
+      await screen.click('#loginBtn');
+      await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
+      await screen.click('.entry[data-title="תל אביב"]');
+      await screen.click('#resolveBtn');
+      for (let i = 0; i < 100 && await screenInfo(); i++) {
+        await page.waitForTimeout(100);
+      }
+      expect(await screenInfo()).to.be.null;
+      // The site's text, on top of the local edit, by the system user
+      const local = JSON.parse(fs.readFileSync(wikiFile, 'utf8'));
+      const top = local.revisions.find(item => item.id === local.pages.find(entry => entry.id === 5).latest);
+      expect(top).to.include({ user: 'Maintenance script', text: 'תל אביב היא עיר ישנה.', comment: 'הגרסה שבאתר (לפתרון התנגשות)' });
+      await page.waitForSelector('#wikiNotice', { state: 'visible' });
+      expect(await page.textContent('#wikiNotice')).to.include('הדף מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה');
+      if (SCREENS) {
+        fs.mkdirSync(SCREENS, { recursive: true });
+        await page.waitForTimeout(300);
+        const bar = await app.evaluate(async ({ BrowserWindow }) => {
+          const window = BrowserWindow.getAllWindows()[0];
+          return (await window.capturePage({ x: 0, y: 0, width: window.getContentSize()[0], height: 48 })).toPNG().toString('base64');
+        });
+        fs.writeFileSync(path.join(SCREENS, '10-site-copy-bar.png'), Buffer.from(bar, 'base64'));
+      }
+      // The guidance comes first and the title after it, apart
+      expect(await page.textContent('#wikiNoticeText')).to.match(/^ההבדלים מוצגים/);
+      expect(await page.textContent('#wikiNoticePage')).to.equal('תל אביב');
+      expect(await page.getAttribute('#wikiNotice', 'title')).to.match(/העריכה שלך שמורה\nדף: תל אביב$/);
+
+      // At the smallest window size, logged in (the notification buttons
+      // show), with an error in the status pill and a title of 60
+      // characters, every guidance is whole inside the notice box: this one
+      // (with the site's copy on top) as it came, and the others as main.js
+      // has them (main-process.test.js holds their exact text). The error and
+      // the title are put in the page as refreshView and showWikiPage would.
+      const size = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getSize());
+      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(760, 560));
+      await page.waitForFunction(() => window.innerWidth <= 760);
+      expect(await page.isVisible('#alertsBtn')).to.be.true;
+      const copy = 'הדף מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה';
+      const guidance = {
+        mergeWithCopy: await page.textContent('#wikiNoticeText'),
+        overwrite: 'האפליקציה לא יכלה לדעת על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר בטקסט שבטופס, כפי שמראים ההבדלים. שמרו כדי לסיים',
+        twoColumns: 'ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך שבו בוחרים בכל שורה. שמרו כדי לסיים'
+      };
+      guidance.overwriteWithCopy = `${guidance.overwrite}. ${copy}`;
+      guidance.twoColumnsWithCopy = `${guidance.twoColumns}. ${copy}`;
+      const fits = await page.evaluate(texts => {
+        const indicator = document.getElementById('serversIndicator');
+        indicator.className = 'bar-status error';
+        indicator.querySelector('.bar-status-label').textContent = 'עצירת השרתים נכשלה';
+        indicator.querySelector('.bar-status-detail').textContent = 'Error: the database server did not stop in time (code 1)';
+        document.getElementById('wikiNoticePage').textContent = 'משתמש:מוטי בוט/ניסויים/רשימת ראשי הממשלה של מדינת ישראל לפי שנים'.slice(0, 60);
+        const notice = document.getElementById('wikiNotice');
+        const text = document.getElementById('wikiNoticeText');
+        const result = {};
+        for (const [name, value] of Object.entries(texts)) {
+          text.textContent = value;
+          const box = notice.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(text);
+          const rects = [...range.getClientRects()];
+          result[name] = rects.length > 0 && rects.every(rect => rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5 &&
+            rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5);
+        }
+        return result;
+      }, guidance);
+      expect(fits).to.deep.equal(Object.fromEntries(Object.keys(guidance).map(name => [name, true])));
+      expect(await page.$eval('#wikiBar', bar => [bar.getBoundingClientRect().height, bar.scrollWidth <= bar.clientWidth])).to.deep.equal([48, true]);
+      await app.evaluate(({ BrowserWindow }, [width, height]) => BrowserWindow.getAllWindows()[0].setSize(width, height), size);
+
+      // Left without saving: the edit stays a conflict, and the list says
+      // what the page shows
+      await page.click('#wikiHomeBtn');
+      await page.waitForSelector('#wikiNotice', { state: 'hidden' });
+      screen = await openScreen();
+      await screen.click('.entry[data-title="תל אביב"]');
+      // In the very words of the bar
+      await screen.waitForFunction(text => document.getElementById('detailLines').textContent.includes(text), copy);
+      if (SCREENS) {
+        await saveScreenshot('11-site-copy-in-the-list');
+      }
+      const kept = JSON.parse(fs.readFileSync(path.join(dataDir, 'sync-outbox.json'), 'utf8')).entries['תל אביב'];
+      expect(kept).to.include({ status: 'conflict', localRev: 501, showsSiteCopy: true });
+    });
+
+    it('should rebuild a diff from its allowlist alone, whatever it holds', async function() {
+      await launch(env(), [RESOLVE]);
+      await startWithEdits();
+      const screen = await openScreen();
+      const hostile = [
+        '<tr><td class="diff-marker evil x-diff" data-marker="−" onclick="alert(1)" onmouseover="alert(2)" style="background:url(https://evil.example/)" id="a" title="t" tabindex="1">א</td>' +
+          '<td colspan="99" class="diff-deletedline"><div class="evil diff-x" style="position:fixed" id="b"><del class="diffchange" onclick="x()">ב</del></div></td>' +
+          '<td colspan="2" class="diff-addedline"><ins class="diffchange-inline" data-x="1">ג</ins><span class="mw-diff-movedpara-left">ד</span></td></tr>',
+        '<tr><td><svg onload="alert(1)"><a href="https://evil.example/"><text>ה</text></a></svg><math><mi>ו</mi></math>' +
+          '<form action="https://evil.example/"><input name="x" value="ז"><button>ח</button><select><option>ט</option></select><textarea>י</textarea></form>' +
+          '<iframe src="https://evil.example/"></iframe><object data="x"></object><embed src="x"><video src="x"></video>' +
+          '<a href="javascript:alert(1)">כ</a><base href="https://evil.example/"><link rel="stylesheet" href="https://evil.example/s.css"><meta http-equiv="refresh" content="0">' +
+          '<template><img src="x"></template><noscript><img src="x"></noscript><img src="x" onerror="alert(1)"></td>' +
+          '<td data-marker="<b>ל</b>" colspan="1">מ</td><td data-marker="+">נ</td></tr>'
+      ].join('');
+      const result = await screen.evaluate(html => {
+        const { table, rows } = window.OutboxDiff.diffTable(html);
+        const holder = document.createElement('div');
+        holder.id = 'sanitizerCheck';
+        holder.append(table);
+        document.body.append(holder);
+        const empty = window.OutboxDiff.diffTable('');
+        const broken = window.OutboxDiff.diffTable('<div>לא שורות</div><p>');
+        return { rows, text: table.tBodies[0].textContent, emptyRows: empty.rows, brokenRows: broken.rows, cells: [...table.tBodies[0].querySelectorAll('td')].map(cell => cell.outerHTML) };
+      }, hostile);
+      expect(await foreignMarkup(screen, '#sanitizerCheck')).to.deep.equal([]);
+      expect(result.rows).to.equal(2);
+      // Text stays text; the markup of a marker too; what the dropped elements held is gone
+      expect(result.text).to.include('א').and.to.include('ב').and.to.include('ג').and.to.include('ד').and.to.include('כ').and.to.include('מ');
+      expect(result.text).to.not.include('<b>');
+      expect(result.cells).to.include('<td>+נ</td>');
+      expect(result.cells[0]).to.equal('<td class="diff-marker">−א</td>');
+      expect(result.cells[1]).to.equal('<td class="diff-deletedline"><div class="diff-x"><del class="diffchange">ב</del></div></td>');
+      for (const gone of ['ה', 'ו', 'ז', 'ח', 'ט', 'י']) {
+        expect(result.text, gone).to.not.include(gone);
+      }
+      expect(await screen.$$('#sanitizerCheck svg, #sanitizerCheck math, #sanitizerCheck form, #sanitizerCheck iframe, #sanitizerCheck a, #sanitizerCheck img')).to.have.lengthOf(0);
+      // No rows: the screen says there is nothing to show, not an empty table
+      expect([result.emptyRows, result.brokenRows]).to.deep.equal([0, 0]);
+    });
+
+    it('should take pictures of the screen for people to see', async function() {
+      if (!SCREENS) {
+        // Only when asked for, into the folder named
+        this.skip();
+      }
+      // Sharper than the screen of the tests, and a window that fits it
+      await launch(env(), [RESOLVE, '--force-device-scale-factor=1.5']);
+      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1060, 650));
+      await startWithEdits();
+      const screen = await openScreen();
+      await screen.click('.entry[data-title="ירושלים"]');
+      await screen.waitForSelector('table.diff td.diff-addedline');
+      await saveScreenshot('1-list-and-diff');
+      await screen.click('#loginBtn');
+      await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
+      await screen.check(`.entry[data-title="${EXPERIMENTS}"] input`);
+      await screen.click(`.entry[data-title="${EXPERIMENTS}"]`);
+      await screen.waitForSelector('table.diff td.diff-addedline');
+      await saveScreenshot('2-chosen-before-upload');
+      await screen.click('#uploadBtn');
+      await screen.waitForFunction(() => /הועלתה/.test(document.getElementById('resultList').textContent));
+      await saveScreenshot('3-upload-result');
+      await screen.click('.entry[data-title="תל אביב"]');
+      await screen.waitForSelector('table.diff td.diff-addedline');
+      await saveScreenshot('4-conflict');
+      expect(fs.readdirSync(SCREENS)).to.include.members(['1-list-and-diff.png', '2-chosen-before-upload.png', '3-upload-result.png', '4-conflict.png']);
     });
   });
 

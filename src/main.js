@@ -5,12 +5,16 @@ const path = require('path');
 const serverManager = require('./server-manager');
 const { APP_NAME, buildMenuTemplate } = require('./menu');
 const { WikiView, WIKI_BAR_HEIGHT } = require('./wiki-view');
-const { NotificationsPanel, isRightToLeft } = require('./notifications-panel');
+const wikiSettings = require('./wiki-settings');
+const { NotificationsPanel } = require('./notifications-panel');
+const { OverlayView, belowBarBounds, isRightToLeft } = require('./overlay-view');
 const syncPackages = require('./sync/packages');
 const syncBackground = require('./sync/background');
 const siteApi = require('./sync/remote-api');
 const account = require('./sync/account');
 const notifications = require('./sync/notifications');
+const outbox = require('./sync/outbox');
+const site = require('./sync/site');
 
 // Starting and stopping are looked up on the module at each call rather than
 // bound here, so tests can make them fail (e.g. a stop that leaves the servers
@@ -32,6 +36,11 @@ let isQuitting = false;
 const appState = { busy: null, error: null, progress: null };
 // The side panel of the notifications: { open, tab } (tab: 'alert' or 'message')
 const panel = { open: false, tab: 'alert' };
+// The screen of the local edits waiting to be uploaded: whether it is open,
+// whether an upload it started runs, and how the last one went
+// ({ "<title>": result }, see outbox.upload; error: why it did not start),
+// and the scan that runs as it opens, until it ends (opening; see openOutbox)
+const outboxScreen = { open: false, opening: null, uploading: false, resolving: null, results: null, error: null };
 // Whether the servers were running at the last update, to notice a crash
 let serversWereRunning = false;
 
@@ -43,12 +52,95 @@ const notificationsPanel = new NotificationsPanel({
   top: () => (wikiView.isShown() ? WIKI_BAR_HEIGHT : 0)
 });
 
+// The screen of the local edits, laid over the whole window below the bar:
+// a diff needs the width
+// It shows what comes from the wiki (titles, texts, and the structure of its
+// diff): its page gets no Node.js, only the channels its preload passes on.
+const outboxView = new OverlayView({
+  page: 'outbox.html',
+  bounds: belowBarBounds,
+  mirrored: () => isRightToLeft(app.isReady() ? app.getLocale() : 'he'),
+  top: () => (wikiView.isShown() ? WIKI_BAR_HEIGHT : 0),
+  webPreferences: {
+    nodeIntegration: false,
+    contextIsolation: true,
+    sandbox: true,
+    preload: path.join(__dirname, 'outbox-preload.js')
+  }
+});
+
 const wikiView = new WikiView({
   onChange: () => {
     updateWindowTitle();
-    sendToPage('wiki-changed', wikiView.describe());
-  }
+    sendToPage('wiki-changed', wikiInfo());
+  },
+  onNavigate: url => resolutionNavigated(url)
 });
+
+// A conflict being resolved in the wiki's own edit page (see
+// resolveFromScreen): { title, againstCurrent, seenForm }, or null
+let resolving = null;
+
+// The form opens on the edit's base, and MediaWiki merges on save. Its first
+// screen shows the site's current text against the user's, which reads as if
+// the site's changes were to be deleted: the bar says they are kept (the
+// owner's decision, 9 December 2026). MediaWiki's merge (diff3) takes lines
+// next to the user's changes for a conflict too.
+const RESOLVE_NOTICE = 'ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך התנגשות. שמרו כדי לסיים';
+// TwoColConflict's screen: two columns, the site's on the right (RTL), and a choice per row
+const RESOLVE_NOTICE_TWO_COLUMNS = 'ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך שבו בוחרים בכל שורה. שמרו כדי לסיים';
+// When the site's text was put on top of the page for the resolution (the
+// site's revision is older than the edit): what the page shows until it is saved
+const RESOLVE_NOTICE_SITE_COPY = 'הדף מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה';
+// No local revision the edit was made on is known: saving replaces the site's text
+const RESOLVE_NOTICE_UNKNOWN = 'האפליקציה לא יכלה לדעת על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר בטקסט שבטופס, כפי שמראים ההבדלים. שמרו כדי לסיים';
+
+// What the bar shows of the wiki: the page, and the guidance while a conflict
+// is resolved (notice), with the title of the page resolved (noticePage). The
+// bar puts the guidance first, so that a long title never pushes it out.
+function wikiInfo() {
+  const info = wikiView.describe();
+  if (!resolving) {
+    return info;
+  }
+  const guidance = resolving.againstCurrent ? RESOLVE_NOTICE_UNKNOWN : resolving.twoColumns ? RESOLVE_NOTICE_TWO_COLUMNS : RESOLVE_NOTICE;
+  return { ...info, notice: `${guidance}${resolving.siteCopy ? `. ${RESOLVE_NOTICE_SITE_COPY}` : ''}`, noticePage: resolving.title };
+}
+
+// Whether `url` is the edit page (as a submitted form) of `title`
+function isEditFormOf(url, title) {
+  try {
+    const { searchParams } = new URL(url);
+    return searchParams.get('action') === 'submit' && String(searchParams.get('title') || '').replace(/_/g, ' ') === title;
+  } catch (error) {
+    return false;
+  }
+}
+
+// The resolution ends when the wiki leaves the edit page: saved (MediaWiki
+// shows the page), or left without saving. A scan then finds what became of
+// the edit; leaving without saving changes nothing.
+function resolutionNavigated(url) {
+  if (!resolving) {
+    return;
+  }
+  if (isEditFormOf(url, resolving.title)) {
+    resolving.seenForm = true;
+    return;
+  }
+  if (resolving.seenForm) {
+    endResolution();
+  }
+}
+
+function endResolution() {
+  if (!resolving) {
+    return;
+  }
+  resolving = null;
+  sendToPage('wiki-changed', wikiInfo());
+  outbox.scan().catch(error => console.error('Looking for local edits failed:', error.message));
+}
 
 // Hebrew user interface for what Chromium draws itself: the menu bar (right to
 // left), context menus, dialogs and form validation messages
@@ -61,6 +153,8 @@ if (app.commandLine) {
 // Dev mode keeps its stand-in files in a folder of its own: in the real data
 // folder they would look like downloaded servers, and starting those fails.
 setDataPath(process.env.HAMICHLOL_DATA_DIR || path.join(app.getPath('userData'), isDevMode() ? 'data-dev' : 'data'));
+// Files of a re-import from the site that an app stopped half-way left
+syncPackages.removeLeftoverFiles(getPaths().dataPath);
 
 // Download through Chromium's network stack rather than Node's: it uses the
 // proxy and the certificates configured on the computer, which matters behind
@@ -140,6 +234,10 @@ function createWindow() {
     if (notificationsPanel.window === window) {
       notificationsPanel.hide();
       panel.open = false;
+    }
+    if (outboxView.window === window) {
+      outboxView.hide();
+      outboxScreen.open = false;
     }
     if (mainWindow === window) {
       mainWindow = null;
@@ -255,6 +353,9 @@ function setupApp() {
     syncState();
     sendNotifications();
   });
+  // The local edits waiting to be uploaded were looked for, or changed
+  // (the screen of the edits is updated with every state update)
+  outbox.events.on('change', () => syncState());
 }
 
 function sendToPage(channel, message) {
@@ -277,7 +378,9 @@ function currentState() {
     // The account on the site (see account.getStatus)
     account: account.getStatus(),
     // Its notifications, without the list (see notifications.getStatus)
-    notifications: notificationSummary()
+    notifications: notificationSummary(),
+    // The local edits waiting to be uploaded: { pending, conflicts, busy, problem }
+    outbox: outboxSummary()
   };
 }
 
@@ -301,14 +404,28 @@ function syncState() {
     wikiView.show(mainWindow, status.phpPort);
   } else {
     wikiView.hide();
+    resolving = null;
+  }
+  // The screen of the local edits goes with the wiki: over the app page it
+  // would hide the buttons that start the servers again
+  if (outboxScreen.open && !status.running) {
+    outboxScreen.open = false;
+    outboxView.hide();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.focus();
+    }
   }
   // Kept above the wiki, and below the bar while the wiki is shown
   if (panel.open && notificationsPanel.isShown() && mainWindow && !mainWindow.isDestroyed()) {
     notificationsPanel.show(mainWindow);
   }
+  if (outboxScreen.open && outboxView.isShown() && mainWindow && !mainWindow.isDestroyed()) {
+    outboxView.show(mainWindow);
+  }
   updateWindowTitle();
   updateMenu(status);
   sendToPage('state-changed', currentState());
+  sendOutbox();
 }
 
 function updateWindowTitle() {
@@ -319,8 +436,12 @@ function updateWindowTitle() {
   mainWindow.setTitle(title ? `${title} – ${APP_NAME}` : APP_NAME);
 }
 
-// The web page the view commands act on: the wiki while it is shown
+// The web page the view commands act on: the screen of the local edits while
+// it is open (it covers the wiki), else the wiki while it is shown
 function targetContents() {
+  if (outboxScreen.open && outboxView.webContents && !outboxView.webContents.isDestroyed()) {
+    return outboxView.webContents;
+  }
   if (wikiView.isShown()) {
     return wikiView.webContents;
   }
@@ -370,11 +491,15 @@ async function runOperation(action, task, errorLabel) {
   }
 }
 
-// Start the servers; then, without waiting, look for a newer PHP release,
-// which is used from the next start
+// Start the servers; then, without waiting, look for a newer PHP release and
+// for missing downloaded extensions (TwoColConflict), both used from the next
+// start, and for local edits waiting to be uploaded (made while the app last ran)
 async function startServers() {
   const result = await serverManager.startServers();
   serverManager.updatePhp().catch(error => console.error('PHP update check failed:', error.message));
+  serverManager.updateDownloadedExtensions().catch(error => console.error('Extension download failed:', error.message));
+  outbox.scan().catch(error => console.error('Looking for local edits failed:', error.message));
+  retryRefreshes();
   return result;
 }
 
@@ -457,6 +582,17 @@ function notificationSummary() {
   return { loggedIn, unread, unreadBySection, lastCheck, checking, problem, panel: { ...panel } };
 }
 
+// The counts of the local edits waiting to be uploaded, without the list
+function outboxSummary() {
+  try {
+    const { pending, conflicts, busy, problem } = outbox.getStatus();
+    return { pending, conflicts, busy, problem };
+  } catch (error) {
+    console.error('Failed to read the local edits waiting to be uploaded:', error.message);
+    return { pending: 0, conflicts: 0, busy: null, problem: error.message };
+  }
+}
+
 function panelState() {
   return { tab: panel.tab, list: notifications.getStatus() };
 }
@@ -475,6 +611,8 @@ function openNotifications(tab = null) {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
+  // One of the two at a time
+  closeOutbox({ refocus: false });
   const { unreadBySection } = notifications.getStatus();
   panel.tab = tab || (unreadBySection.alert === 0 && unreadBySection.message > 0 ? 'message' : panel.open ? panel.tab : 'alert');
   panel.open = true;
@@ -484,19 +622,357 @@ function openNotifications(tab = null) {
   sendNotifications();
 }
 
-function closeNotifications() {
+function closeNotifications({ refocus = true } = {}) {
   if (!panel.open) {
     return;
   }
   panel.open = false;
   notificationsPanel.hide();
-  // The keyboard back to what the panel lay over
+  if (refocus) {
+    focusUnderneath();
+  }
+  syncState();
+}
+
+// The keyboard back to what an overlay lay over
+function focusUnderneath() {
   if (wikiView.isShown()) {
     wikiView.focus();
   } else if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.focus();
   }
+}
+
+// ---------------------------------------------------------------------------
+// The screen of the local edits waiting to be uploaded (renderer/outbox.html)
+// ---------------------------------------------------------------------------
+
+// Everything the screen draws: the edits (see outbox.getStatus), why nothing
+// can be uploaded now (blocked: { message, login }), the account, and the
+// upload in progress or the last one
+function outboxScreenState() {
+  let status;
+  try {
+    status = outbox.getStatus();
+  } catch (error) {
+    status = { restricted: true, pending: 0, conflicts: 0, entries: [], busy: null, problem: error.message };
+  }
+  const servers = getStatus();
+  const user = account.getStatus();
+  let blocked = null;
+  if (servers.devMode) {
+    blocked = { message: 'במצב פיתוח האפליקציה אינה מעלה עריכות לאתר' };
+  } else if (servers.syncBlocked) {
+    blocked = { message: servers.syncBlocked.message };
+  } else if (!servers.running) {
+    blocked = { message: 'השרתים אינם פועלים. יש להפעיל אותם כדי לראות את העריכות ולהעלות אותן' };
+  } else if (!user.loggedIn) {
+    blocked = { message: 'כדי להעלות עריכות יש להתחבר לאתר', login: Boolean(user.available) && !user.loggingIn };
+  }
+  return {
+    status,
+    blocked,
+    username: user.loggedIn ? user.username : null,
+    allowedTitles: outbox.UPLOAD_ALLOWED_TITLES,
+    uploading: outboxScreen.uploading,
+    refreshing: status.refreshing,
+    resolving: outboxScreen.resolving,
+    // The list may be older than the local wiki until the scan that runs as
+    // the screen opens ends: the screen chooses nothing for good until then
+    opening: Boolean(outboxScreen.opening),
+    results: outboxScreen.results,
+    error: outboxScreen.error
+  };
+}
+
+function sendOutbox() {
+  const contents = outboxView.webContents;
+  if (outboxScreen.open && contents && !contents.isDestroyed()) {
+    contents.send('outbox-state', outboxScreenState());
+  }
+}
+
+// Open the screen over the main window (closing the notifications panel), and
+// look for the edits again. Only while the wiki runs (see syncState).
+function openOutbox() {
+  if (!mainWindow || mainWindow.isDestroyed() || !getStatus().running) {
+    return;
+  }
+  closeNotifications({ refocus: false });
+  const opening = Symbol('opening');
+  outboxScreen.open = true;
+  outboxScreen.opening = opening;
+  outboxView.show(mainWindow);
+  outboxView.focus();
   syncState();
+  sendOutbox();
+  outbox.scan()
+    .catch(error => console.error('Looking for local edits failed:', error.message))
+    .then(() => {
+      // Not when the screen was opened again meanwhile: its own scan ends it
+      if (outboxScreen.opening === opening) {
+        outboxScreen.opening = null;
+        sendOutbox();
+      }
+    });
+  retryRefreshes();
+}
+
+// The pages of merged uploads whose import from the site did not happen:
+// tried again when the screen opens and once after the servers start, while
+// logged in (never in a loop)
+function retryRefreshes() {
+  if (!account.getStatus().loggedIn || outboxScreen.uploading) {
+    return;
+  }
+  let pending = [];
+  try {
+    pending = outbox.getStatus().refreshes.filter(record => record.status === 'pending');
+  } catch (error) {
+    return;
+  }
+  if (pending.length > 0 && !outbox.getStatus().refreshing) {
+    outbox.retryRefreshes().catch(error => console.error('Importing pages of merged uploads again failed:', error.message));
+  }
+}
+
+function closeOutbox({ refocus = true } = {}) {
+  if (!outboxScreen.open) {
+    return;
+  }
+  outboxScreen.open = false;
+  outboxView.hide();
+  if (refocus) {
+    focusUnderneath();
+  }
+  syncState();
+}
+
+// The title of an edit in the list, from the screen: anything else is refused
+function entryTitle(value) {
+  if (typeof value !== 'string' || value.length > 1000) {
+    return null;
+  }
+  const entry = outbox.getStatus().entries.find(item => item.title === value);
+  return entry ? entry.title : null;
+}
+
+function invalidTitle() {
+  return { success: false, error: 'אין בדף הזה עריכה מקומית שממתינה להעלאה' };
+}
+
+// MediaWiki's check that the form came through as Unicode (EditPage::UNICODE_CHECK)
+const UNICODE_CHECK = 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ';
+
+// Resolve the conflict of an edit in the local wiki's own edit page, as the
+// user asks (decided 8 December 2026): the site's current revision is brought
+// here (outbox.prepareResolution), then the screen closes and the wiki shows
+// the edit page of the title, sent as a form: the edit's text, its summary,
+// the local revision it was made on (editRevId; never wpEdittime, which
+// MediaWiki does not move on after a conflict) and "show changes" (wpDiff,
+// which needs no edit token; the page that comes back has the user's own).
+// Saved there, MediaWiki merges it into the site's revision, or shows its
+// conflict screen. Tried against a real local MediaWiki 1.46.2.
+async function resolveFromScreen(value) {
+  const title = entryTitle(value);
+  if (!title) {
+    return invalidTitle();
+  }
+  const entry = outbox.getStatus().entries.find(item => item.title === title);
+  if (!entry.resolvable) {
+    return { success: false, error: 'את ההתנגשות הזו אי אפשר לפתור בטופס העריכה המקומי' };
+  }
+  if (outboxScreen.uploading || outboxScreen.resolving || outbox.getStatus().refreshing) {
+    return { success: false, error: 'העלאה או ייבוא אחרים עדיין מתבצעים' };
+  }
+  outboxScreen.resolving = title;
+  sendOutbox();
+  let prepared;
+  try {
+    prepared = await outbox.prepareResolution(title);
+  } catch (error) {
+    return { success: false, error: error.message };
+  } finally {
+    outboxScreen.resolving = null;
+    sendOutbox();
+  }
+  // Nothing to resolve (the edit's text is the site's, or it was made on the
+  // site's text): no form, and the screen says so
+  if (prepared.settled) {
+    return { success: true, settled: prepared.settled, message: prepared.message };
+  }
+  if (!wikiView.isShown()) {
+    return { success: false, error: 'הוויקי אינו מוצג' };
+  }
+  closeOutbox({ refocus: false });
+  resolving = {
+    title,
+    againstCurrent: prepared.againstCurrent,
+    siteCopy: Boolean(prepared.siteCopy),
+    twoColumns: wikiSettings.loadsDownloadedExtension(getPaths().mediaWikiPath, 'TwoColConflict'),
+    seenForm: false
+  };
+  sendToPage('wiki-changed', wikiInfo());
+  try {
+    await wikiView.openEditForm(title, {
+      wpTextbox1: prepared.text,
+      wpSummary: prepared.summary,
+      editRevId: String(prepared.editRevId),
+      wpDiff: '1',
+      // No VisualEditor on this form (HamichlolSettings.php)
+      [wikiSettings.RESOLVE_FIELD]: '1',
+      wpUltimateParam: '1',
+      wpUnicodeCheck: UNICODE_CHECK
+    });
+  } catch (error) {
+    resolving = null;
+    sendToPage('wiki-changed', wikiInfo());
+    return { success: false, error: `לא הצלחתי לפתוח את טופס העריכה: ${error.message}` };
+  }
+  wikiView.focus();
+  return { success: true };
+}
+
+// Upload the edits the user chose, after asking: `chosen` is
+// [{ title, localRev }], the revisions the screen showed. Only edits that can
+// be uploaded, and may be, are taken (never a conflict), and only at the
+// revision chosen: the page may have been edited again since.
+async function uploadFromScreen(chosen) {
+  if (!Array.isArray(chosen) || chosen.length === 0 || chosen.length > 500) {
+    return { success: false, error: 'לא נבחרו עריכות להעלאה' };
+  }
+  const entries = outbox.getStatus().entries;
+  const items = [];
+  for (const item of chosen) {
+    const { title, localRev } = item && typeof item === 'object' && !Array.isArray(item) ? item : {};
+    const entry = typeof title === 'string' && Number.isInteger(localRev) ? entries.find(candidate => candidate.title === title) : null;
+    if (!entry || !entry.uploadable || !entry.allowed) {
+      return { success: false, error: entry ? `אי אפשר להעלות את העריכה בדף ${entry.title}` : 'אין בדף הזה עריכה מקומית שממתינה להעלאה' };
+    }
+    if (entry.localRev !== localRev) {
+      return { success: false, error: `העריכה בדף ${entry.title} השתנתה מאז שנבחרה. יש לעיין בה שוב` };
+    }
+    if (!items.some(other => other.title === title)) {
+      items.push({ title, localRev });
+    }
+  }
+  if (outboxScreen.uploading) {
+    return { success: false, error: 'העלאה אחרת עדיין מתבצעת' };
+  }
+  if (outbox.getStatus().refreshing) {
+    return { success: false, error: 'דפים מיובאים עכשיו מהאתר. אפשר להעלות כשהייבוא יסתיים' };
+  }
+  const { username, loggedIn } = account.getStatus();
+  if (!loggedIn) {
+    return { success: false, error: 'יש להתחבר לאתר לפני העלאת עריכות' };
+  }
+  // Taken before asking: a second request meanwhile is refused, not asked again
+  outboxScreen.uploading = true;
+  sendOutbox();
+  try {
+    return await confirmAndUpload(items, username);
+  } finally {
+    outboxScreen.uploading = false;
+    sendOutbox();
+  }
+}
+
+async function confirmAndUpload(items, username) {
+  const titles = items.map(item => item.title);
+  const { response } = await showMessage({
+    type: 'question',
+    title: 'העלאה לאתר המכלול',
+    message: titles.length === 1 ? 'להעלות עריכה אחת לאתר המכלול?' : `להעלות ${titles.length} עריכות לאתר המכלול?`,
+    detail: `העריכות יעלו לאתר בשם המשתמש ${username}, ויופיעו בו מיד.\n\n${titles.join('\n')}`,
+    buttons: ['העלה', 'ביטול'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true
+  }) || {};
+  if (response !== 0) {
+    return { success: false, cancelled: true };
+  }
+  outboxScreen.results = {};
+  outboxScreen.error = null;
+  sendOutbox();
+  try {
+    const results = await outbox.upload(items, {
+      onProgress: result => {
+        outboxScreen.results = { ...outboxScreen.results, [result.title]: result };
+        sendOutbox();
+      }
+    });
+    return { success: true, results };
+  } catch (error) {
+    outboxScreen.error = error.message;
+    return { success: false, error: error.message };
+  }
+}
+
+// A merged upload of the screen's list (outbox.getStatus().refreshes): the
+// record of `value`, anything else is refused
+function refreshRecord(value) {
+  if (typeof value !== 'string' || value.length > 1000) {
+    return null;
+  }
+  return outbox.getStatus().refreshes.find(record => record.title === value) || null;
+}
+
+// Import again from the site the page of a merged upload whose import did not
+// happen, as the user asks; the last upload's result of the title (if any)
+// follows
+async function refreshFromScreen(value) {
+  const record = refreshRecord(value);
+  if (!record || record.status !== 'pending') {
+    return { success: false, error: 'אין צורך לייבא את הדף הזה מחדש' };
+  }
+  if (outboxScreen.uploading || outbox.getStatus().refreshing) {
+    return { success: false, error: 'העלאה או ייבוא אחרים עדיין מתבצעים' };
+  }
+  const { title } = record;
+  try {
+    const [outcome] = await outbox.refreshPages([title]);
+    const done = outcome && outcome.status === 'done';
+    if (outboxScreen.results && outboxScreen.results[title]) {
+      outboxScreen.results = {
+        ...outboxScreen.results,
+        [title]: { ...outboxScreen.results[title], refreshed: done, refreshStatus: outcome ? outcome.status : 'pending', refreshError: done ? null : (outcome && outcome.error) }
+      };
+    }
+    sendOutbox();
+    return done ? { success: true } : { success: false, status: outcome ? outcome.status : 'pending', error: (outcome && outcome.error) || 'הדף לא יובא' };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+}
+
+// Give up on an edit, after asking: it is not uploaded; nothing changes in
+// the local wiki
+async function discardFromScreen(value) {
+  const title = entryTitle(value);
+  if (!title) {
+    return invalidTitle();
+  }
+  const { response } = await showMessage({
+    type: 'warning',
+    title: 'ויתור על עריכה',
+    message: `לוותר על העריכה בדף "${title}"?`,
+    detail: 'העריכה לא תועלה לאתר, והיא תרד מרשימת העריכות הממתינות. בוויקי המקומי שום דבר לא משתנה: העריכה נשארת בהיסטוריה של הדף. ' +
+      'עריכה נוספת של הדף תופיע ברשימה מחדש, וכוללת גם את השינויים של העריכה הזו.',
+    buttons: ['ותר על העריכה', 'ביטול'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true
+  }) || {};
+  if (response !== 0) {
+    return { success: false, cancelled: true };
+  }
+  try {
+    await outbox.discard(title);
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
 }
 
 // Log in to the site in the user's browser, and say how it went
@@ -563,6 +1039,11 @@ async function chooseAndImportFile() {
   return result;
 }
 
+function onWiki(command) {
+  closeOutbox({ refocus: false });
+  return command();
+}
+
 const menuActions = {
   start: () => operations.start(),
   stop: () => operations.stop(),
@@ -574,12 +1055,15 @@ const menuActions = {
   cancelLogin: () => account.cancelLogin(),
   logout: () => account.logout(),
   showNotifications: () => (panel.open ? closeNotifications() : openNotifications()),
+  showOutbox: () => (outboxScreen.open ? closeOutbox() : openOutbox()),
   quit: () => app.quit(),
-  wikiHome: () => wikiView.goHome(),
-  wikiBack: () => wikiView.goBack(),
-  wikiForward: () => wikiView.goForward(),
-  wikiReload: () => wikiView.reload(),
-  wikiOpenExternal: () => wikiView.openInBrowser(),
+  // The wiki's own commands: the screen of the local edits, which covers the
+  // wiki, closes first, so they never act on a page the user cannot see
+  wikiHome: () => onWiki(() => wikiView.goHome()),
+  wikiBack: () => onWiki(() => wikiView.goBack()),
+  wikiForward: () => onWiki(() => wikiView.goForward()),
+  wikiReload: () => onWiki(() => wikiView.reload()),
+  wikiOpenExternal: () => onWiki(() => wikiView.openInBrowser()),
   zoomIn: () => changeZoom(ZOOM_STEP),
   zoomOut: () => changeZoom(-ZOOM_STEP),
   zoomReset: () => changeZoom(null),
@@ -623,7 +1107,8 @@ function updateMenu(status = getStatus()) {
       syncBlocked: status.syncBlocked,
       devMode: status.devMode,
       account: account.getStatus(),
-      notifications: notificationSummary()
+      notifications: notificationSummary(),
+      outbox: outboxSummary()
     },
     menuActions
   );
@@ -641,16 +1126,32 @@ if (app.requestSingleInstanceLock()) {
 // IPC handlers for communication with renderer process
 ipcMain.handle('get-status', () => currentState());
 
+// Channels only some pages of the app may use: `handler` runs only for a
+// request from one of the web contents `senders()` gives; any other is refused
+function handleFrom(senders, channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    const sender = event && event.sender;
+    if (!sender || !senders().includes(sender)) {
+      throw new Error(`${channel}: not available to this page`);
+    }
+    return handler(event, ...args);
+  });
+}
+// The app's own page and the notifications panel
+const appPages = () => [mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null, notificationsPanel.webContents].filter(Boolean);
+// The screen of the local edits alone
+const outboxPage = () => [outboxView.webContents].filter(Boolean);
+
 // The side panel of the notifications, and the icons of the wiki bar
-ipcMain.handle('show-notifications', (event, tab) => openNotifications(tab === 'message' ? 'message' : 'alert'));
-ipcMain.handle('hide-notifications', () => closeNotifications());
-ipcMain.handle('notifications-state', () => notifications.getStatus());
-ipcMain.handle('panel-state', () => panelState());
-ipcMain.handle('notifications-check', () => notifications.checkNow().then(() => notifications.getStatus()));
-ipcMain.handle('notifications-mark-all-read', (event, section) => notifications.markAllRead(section === 'message' || section === 'alert' ? section : null));
+handleFrom(appPages, 'show-notifications', (event, tab) => openNotifications(tab === 'message' ? 'message' : 'alert'));
+handleFrom(appPages, 'hide-notifications', () => closeNotifications());
+handleFrom(appPages, 'notifications-state', () => notifications.getStatus());
+handleFrom(appPages, 'panel-state', () => panelState());
+handleFrom(appPages, 'notifications-check', () => notifications.checkNow().then(() => notifications.getStatus()));
+handleFrom(appPages, 'notifications-mark-all-read', (event, section) => notifications.markAllRead(section === 'message' || section === 'alert' ? section : null));
 // Open a notification in the system browser (only pages of the site; see
 // notifications.toItem) and mark it read
-ipcMain.handle('notifications-open', async (event, id) => {
+handleFrom(appPages, 'notifications-open', async (event, id) => {
   const item = notifications.find(id);
   if (!item) {
     return false;
@@ -690,6 +1191,74 @@ ipcMain.handle('wiki-navigate', (event, where) => {
   if (Object.prototype.hasOwnProperty.call(commands, where)) {
     commands[where]();
   }
-  wikiView.focus();
-  return wikiView.describe();
+  // Not under the screen of the local edits (the commands close it)
+  if (!outboxScreen.open) {
+    wikiView.focus();
+  }
+  return wikiInfo();
 });
+
+// The screen of the local edits waiting to be uploaded (opened from the menu).
+// Only its page may use these; titles from it must be the titles of edits in
+// the list. The channels without arguments ignore any they are given.
+handleFrom(outboxPage, 'hide-outbox', () => closeOutbox());
+handleFrom(outboxPage, 'outbox-state', () => outboxScreenState());
+handleFrom(outboxPage, 'outbox-scan', () => outbox.scan().then(() => ({ success: true }), error => ({ success: false, error: error.message })));
+handleFrom(outboxPage, 'outbox-describe', async (event, value) => {
+  const title = entryTitle(value);
+  if (!title) {
+    return invalidTitle();
+  }
+  try {
+    return { success: true, ...(await outbox.describeEdit(title)) };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+handleFrom(outboxPage, 'outbox-upload', (event, chosen) => uploadFromScreen(chosen));
+handleFrom(outboxPage, 'outbox-discard', (event, title) => discardFromScreen(title));
+handleFrom(outboxPage, 'outbox-resolve', (event, title) => resolveFromScreen(title));
+handleFrom(outboxPage, 'outbox-refresh', (event, title) => refreshFromScreen(title));
+handleFrom(outboxPage, 'outbox-refresh-diff', async (event, value) => {
+  const record = refreshRecord(value);
+  if (!record || record.status !== 'done') {
+    return { success: false, error: 'אין לדף הזה גרסה מהאתר להשוות אליה' };
+  }
+  try {
+    return { success: true, ...(await outbox.describeRefresh(record.title)) };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+handleFrom(outboxPage, 'outbox-refresh-dismiss', (event, value) => {
+  const record = refreshRecord(value);
+  if (!record || record.status === 'pending') {
+    return { success: false, error: 'אי אפשר להסיר את הדף הזה מהרשימה' };
+  }
+  outbox.dismissRefresh(record.title);
+  return { success: true };
+});
+// The local text, for the user to merge by hand on the site
+handleFrom(outboxPage, 'outbox-copy', async (event, value) => {
+  const title = entryTitle(value);
+  if (!title) {
+    return invalidTitle();
+  }
+  try {
+    electron.clipboard.writeText(await outbox.localText(title));
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+// The page on the site, in the system browser (only an address of the site)
+handleFrom(outboxPage, 'outbox-open-site', async (event, value) => {
+  const title = entryTitle(value);
+  const url = title ? site.pageUrl(title) : null;
+  if (!url || !site.isSiteUrl(url)) {
+    return invalidTitle();
+  }
+  await shell.openExternal(url);
+  return { success: true };
+});
+handleFrom(outboxPage, 'outbox-login', () => loginToSite());

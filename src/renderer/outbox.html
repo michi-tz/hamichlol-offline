@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html dir="rtl" lang="he">
+<head>
+  <meta charset="UTF-8">
+  <!-- Scripts from the app's own file only: no inline script runs, nor any
+       handler an attribute could carry; nothing is loaded from elsewhere -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+  <title>עריכות ממתינות להעלאה</title>
+  <!--
+    The local edits waiting to be uploaded to the site. The main process shows
+    it in a view of its own, laid over the whole window below the wiki bar.
+    What comes from the wiki (titles, summaries, texts) is set as text only;
+    the local wiki's diff is rebuilt from an allowlist (diff-sanitizer.js).
+    The page has no Node.js: it talks to the main process through
+    window.outboxApi alone (outbox-preload.js).
+  -->
+  <style>
+    :root {
+      --bg: #f4f6fa;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #64748b;
+      --primary: #1d4ed8;
+      --primary-soft: #e8effd;
+      --warning: #b45309;
+      --warning-soft: #fef3e2;
+      --danger: #b91c1c;
+      --danger-soft: #fdecec;
+      --success: #15803d;
+      --success-soft: #e7f6ec;
+      --deleted: #fde8e8;
+      --deleted-strong: #f8b4b4;
+      --added: #e3f6e8;
+      --added-strong: #a7e3b8;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; }
+    body {
+      font-family: 'Segoe UI', 'Noto Sans Hebrew', 'Arial Hebrew', Arial, 'Liberation Sans', sans-serif;
+      line-height: 1.5;
+      color: var(--text);
+      background: var(--bg);
+      font-size: 14px;
+    }
+    .screen:focus { outline: none; }
+    .screen { position: absolute; inset: 0; display: flex; flex-direction: column; }
+    header { display: flex; align-items: center; gap: 8px; padding: 10px 16px; background: var(--surface); border-bottom: 1px solid var(--border); }
+    header h2 { flex: 1; margin: 0; font-size: 17px; }
+    button {
+      padding: 5px 12px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      font: inherit;
+      font-size: 13px;
+    }
+    button:disabled { opacity: 0.5; cursor: default; }
+    button.primary { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
+    .notice { margin: 10px 16px 0; padding: 8px 10px; border-radius: 6px; background: var(--warning-soft); color: var(--warning); display: flex; gap: 10px; align-items: center; }
+    .notice[hidden], [hidden] { display: none !important; }
+    .notice.error { background: var(--danger-soft); color: var(--danger); }
+    .notice span { flex: 1; }
+    main { flex: 1; display: flex; gap: 12px; padding: 12px 16px 16px; min-height: 0; }
+    .list-pane { width: 380px; flex: none; display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; min-height: 0; }
+    .list-tools { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    .list-tools label { flex: 1; display: flex; gap: 6px; align-items: center; font-size: 13px; }
+    .list-status { padding: 6px 10px 0; font-size: 12px; color: var(--text-muted); }
+    ul.entries { list-style: none; margin: 0; padding: 6px; overflow-y: auto; flex: 1; }
+    ul.entries li.empty { padding: 24px; text-align: center; color: var(--text-muted); }
+    .entry { display: flex; gap: 8px; align-items: flex-start; padding: 8px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 6px; cursor: pointer; }
+    .entry.selected { border-color: var(--primary); background: var(--primary-soft); }
+    .entry input { margin-top: 4px; }
+    .entry .no-box { width: 13px; flex: none; }
+    .entry .body { flex: 1; min-width: 0; }
+    .entry .title { font-weight: 600; overflow-wrap: anywhere; }
+    .entry .meta { font-size: 12px; color: var(--text-muted); }
+    .entry .summary { font-size: 13px; overflow-wrap: anywhere; }
+    .badge { display: inline-block; padding: 0 6px; border-radius: 10px; font-size: 12px; font-weight: 600; }
+    .badge.pending { background: var(--primary-soft); color: var(--primary); }
+    .badge.conflict { background: var(--warning-soft); color: var(--warning); }
+    .badge.restricted { background: var(--bg); color: var(--text-muted); }
+    .line { font-size: 12px; margin-top: 2px; overflow-wrap: anywhere; }
+    .line.conflict { color: var(--warning); }
+    .line.error { color: var(--danger); }
+    .line.muted { color: var(--text-muted); }
+    .results { border-top: 1px solid var(--border); padding: 8px 10px; max-height: 40%; overflow-y: auto; }
+    .results h3 { margin: 0 0 4px; font-size: 13px; }
+    .results ul { margin: 0; padding: 0 16px 0 0; font-size: 13px; }
+    .result-uploaded { color: var(--success); }
+    .result-sending { color: var(--primary); }
+    .result-conflict, .result-changed { color: var(--warning); }
+    .result-failed, .result-refused { color: var(--danger); }
+    .result-notTried { color: var(--text-muted); }
+    .result-uploaded.refresh-failed { color: var(--warning); }
+    #mergedList li { margin-bottom: 4px; }
+    #mergedList button { margin-inline-start: 6px; font-size: 12px; padding: 1px 8px; }
+    .list-actions { padding: 8px 10px; border-top: 1px solid var(--border); display: flex; gap: 8px; align-items: center; }
+    .detail-pane { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; min-height: 0; }
+    .detail-head { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+    .detail-head h3 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+    .detail-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+    .detail-body { flex: 1; overflow: auto; padding: 8px 12px; }
+    .placeholder { color: var(--text-muted); padding: 24px; text-align: center; }
+    /* The local wiki's diff (MediaWiki's table), drawn by the app's own rules */
+    table.diff { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 13px; }
+    table.diff col.diff-marker { width: 2em; }
+    table.diff th { font-size: 13px; text-align: start; padding: 4px 6px; color: var(--text-muted); }
+    table.diff td { vertical-align: top; padding: 2px 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    table.diff td div { white-space: pre-wrap; }
+    table.diff td.diff-lineno { font-weight: 600; color: var(--text-muted); padding-top: 8px; }
+    table.diff td.diff-marker { text-align: center; font-weight: 700; }
+    table.diff td.diff-deletedline { background: var(--deleted); }
+    table.diff td.diff-addedline { background: var(--added); }
+    table.diff td.diff-context { background: var(--bg); color: #334155; }
+    table.diff del.diffchange { background: var(--deleted-strong); text-decoration: none; }
+    table.diff ins.diffchange { background: var(--added-strong); text-decoration: none; }
+    pre.new-page { margin: 0; padding: 8px; background: var(--added); white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <section class="screen" id="outboxScreen" aria-labelledby="outboxTitle" tabindex="-1">
+    <header>
+      <h2 id="outboxTitle">עריכות ממתינות להעלאה</h2>
+      <button type="button" id="refreshBtn">רענן</button>
+      <button type="button" id="closeBtn" aria-label="סגירה" title="סגירה (Esc)">✕</button>
+    </header>
+    <div class="notice" id="blockedNotice" role="status" hidden>
+      <span id="blockedText"></span>
+      <button type="button" id="loginBtn" hidden>התחברות לאתר...</button>
+    </div>
+    <div class="notice error" id="problemNotice" role="alert" hidden></div>
+    <main>
+      <section class="list-pane" aria-label="העריכות">
+        <div class="list-tools">
+          <label><input type="checkbox" id="selectAll"> בחר הכול</label>
+        </div>
+        <div class="list-status" id="listStatus"></div>
+        <ul class="entries" id="entryList"></ul>
+        <div class="results" id="mergedBox" hidden>
+          <h3 id="mergedTitle">עריכות שעלו לאתר, והטקסט שם שונה מהטקסט שנשלח</h3>
+          <ul id="mergedList"></ul>
+        </div>
+        <div class="results" id="results" hidden>
+          <h3 id="resultsTitle">ההעלאה האחרונה</h3>
+          <ul id="resultList"></ul>
+        </div>
+        <div class="list-actions">
+          <button type="button" class="primary" id="uploadBtn" disabled>העלה את הנבחרות</button>
+          <span class="line muted" id="selectionCount"></span>
+        </div>
+      </section>
+      <section class="detail-pane" aria-label="פרטי העריכה">
+        <div class="detail-head" id="detailHead" hidden>
+          <h3 id="detailTitle"></h3>
+          <div id="detailLines"></div>
+          <div class="detail-actions" id="detailActions">
+            <button type="button" class="primary" id="resolveBtn" hidden>פתור את ההתנגשות</button>
+            <button type="button" id="openSiteBtn">פתח את הדף באתר</button>
+            <button type="button" id="copyBtn" hidden>העתק את הטקסט שלי</button>
+            <button type="button" id="discardBtn" hidden>ותר על העריכה</button>
+            <span class="line muted" id="actionStatus" role="status"></span>
+          </div>
+        </div>
+        <div class="detail-body" id="detailBody">
+          <div class="placeholder">בחרו עריכה מהרשימה כדי לראות מה השתנה בה</div>
+        </div>
+      </section>
+    </main>
+  </section>
+  <script src="diff-sanitizer.js"></script>
+  <script src="outbox-screen.js"></script>
+</body>
+</html>

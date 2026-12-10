@@ -187,6 +187,52 @@ describe('Real installed software', function() {
     expect(query.general.server).to.equal(`http://127.0.0.1:${ports.phpPort}`);
   });
 
+  // MariaDB 11.6 and later turn innodb_snapshot_isolation on by default:
+  // then a transaction that read a row, and writes it after another
+  // connection changed it, fails with error 1020 ("Record has changed since
+  // last read"), which MediaWiki takes for a failed query (HTTP 500). The app
+  // starts the server with it off. Shown here on a row of the wiki's page
+  // table, from two connections: as the wiki's request and the background
+  // work after an import would
+  it('should start the database without snapshot isolation, so a save never fails on a row changed meanwhile', function() {
+    const script = path.join(dataDir, 'snapshot-isolation.php');
+    fs.writeFileSync(script, `<?php
+mysqli_report( MYSQLI_REPORT_OFF );
+$connect = function () {
+  return new mysqli( '127.0.0.1', getenv( 'T_USER' ), getenv( 'T_PASSWORD' ), getenv( 'T_DB' ), (int)getenv( 'T_PORT' ) );
+};
+$a = $connect();
+$b = $connect();
+$global = $a->query( 'SELECT @@GLOBAL.innodb_snapshot_isolation' );
+$result = [ 'server' => $global ? (int)$global->fetch_row()[0] : null ];
+$page = (int)$a->query( 'SELECT MIN(page_id) FROM mw_page' )->fetch_row()[0];
+// A write of the same value changes nothing: every write here is new
+$stamp = 20260101000000;
+foreach ( [ 'asStarted' => null, 'on' => 1 ] as $name => $value ) {
+  if ( $value !== null ) {
+    $a->query( "SET SESSION innodb_snapshot_isolation = $value" );
+  }
+  $a->query( 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ' );
+  $a->begin_transaction();
+  $a->query( "SELECT page_touched FROM mw_page WHERE page_id = $page" )->fetch_row();
+  $stamp += 2;
+  $b->query( "UPDATE mw_page SET page_touched = '" . ( $stamp - 1 ) . "' WHERE page_id = $page" );
+  $done = $a->query( "UPDATE mw_page SET page_touched = '$stamp' WHERE page_id = $page" );
+  $result[$name] = $done ? 0 : $a->errno;
+  $a->rollback();
+}
+echo json_encode( $result );
+`);
+    const { phpExe, phpIni } = getPaths();
+    const [php, ini] = fs.existsSync(phpExe) && fs.existsSync(phpIni) ? [phpExe, ['-c', phpIni]] : [systemTools.findSystemPhp().exe, []];
+    const output = execFileSync(php, [...ini, script], {
+      env: { ...process.env, T_USER: CONFIG.dbUser, T_PASSWORD: CONFIG.dbPassword, T_DB: CONFIG.dbName, T_PORT: String(ports.mysqlPort) }
+    }).toString();
+    const result = JSON.parse(output.slice(output.indexOf('{')));
+    // Off as the app starts it; on, the write fails (on a server that has the setting)
+    expect(result).to.deep.equal({ server: 0, asStarted: 0, on: 1020 });
+  });
+
   it('should enable the bundled extensions and the site\'s namespaces', async function() {
     const { query } = await api('action=query&meta=siteinfo&siprop=general|namespaces|namespacealiases|extensions&formatversion=2');
 
@@ -292,7 +338,8 @@ ${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיוב
 
     const result = await syncPackages.importExportFile(file);
     expect(result).to.include({ pages: 2, added: 2 });
-    expect(syncState.readPages(dataDir)['ערך מיובא']).to.deep.equal({ rev: 90002, timestamp: '2026-11-20T10:00:00Z' });
+    // With the export's SHA-1, which tells the revision apart in the wiki
+    expect(syncState.readPages(dataDir)['ערך מיובא']).to.deep.equal({ rev: 90002, timestamp: '2026-11-20T10:00:00Z', sha1: sha1Base36('צפרדעון {{בדיקת ייבוא|פרמטר}} [[קטגוריה:ייבוא בדיקה]]') });
 
     // Readable at once, the template included
     const { parse } = await api(`action=parse&prop=text&formatversion=2&page=${encodeURIComponent('ערך מיובא')}`);
@@ -395,6 +442,826 @@ ${page('תבנית:בדיקת ייבוא', 10, 5001, 90001, 'תבנית-מיוב
     expect(revisions[revisions.length - 1]).to.deep.equal({ user: CONFIG.adminUser, content: 'עריכה מקומית' });
     expect(revisions[1].content).to.include('צפרדעון מעודכן');
     expect(await waitFor(() => !require('../../src/sync/background').isRunning(), 240000)).to.be.true;
+  });
+
+  // The local edits waiting to be uploaded (src/sync/outbox.js), found in the
+  // real database: the import above found the local edit before it started,
+  // on the revision of the site it was made on, and marked the conflict the
+  // import made (another revision of the site, older than the edit)
+  it('should find the local edits, with their bases, and mark the conflicts imports make', async function() {
+    const outbox = require('../../src/sync/outbox');
+    const localWiki = require('../../src/sync/local-wiki');
+    const syncPackages = require('../../src/sync/packages');
+    const syncBackground = require('../../src/sync/background');
+    const version = getStatus().tools.mediawiki.version;
+    const entries = () => require('../../src/sync/state').readOutbox(dataDir).entries;
+
+    // How importDump.php --no-local-users wrote the site's author, and how
+    // MediaWiki wrote the local edit's
+    const connection = await require('mysql2/promise').createConnection({ host: '127.0.0.1', port: ports.mysqlPort, user: 'root', database: CONFIG.dbName });
+    let actors;
+    try {
+      [actors] = await connection.query(
+        'SELECT r.rev_id, CAST(a.actor_name AS CHAR) AS name, a.actor_user FROM mw_revision r JOIN mw_actor a ON a.actor_id = r.rev_actor ' +
+        'JOIN mw_page p ON p.page_id = r.rev_page WHERE p.page_namespace = 0 AND p.page_title = ? ORDER BY r.rev_timestamp', ['ערך_מיובא']);
+    } finally {
+      await connection.end();
+    }
+    expect(actors.map(actor => [actor.name, actor.actor_user === null])).to.deep.equal([
+      ['imported>עורך באתר', true], ['imported>עורך באתר', true], [CONFIG.adminUser, false]
+    ]);
+
+    const edited = entries()['ערך מיובא'];
+    expect(edited).to.deep.include({
+      localRev: actors[2].rev_id,
+      base: { rev: 90002, timestamp: '2026-11-20T10:00:00Z' },
+      baseUnknown: false,
+      status: 'conflict',
+      conflict: 'siteRevisionImported'
+    });
+    expect((await localWiki.revisionText(edited.localRev)).text).to.equal('עריכה מקומית');
+    // Pages written here: new pages; the main page the installer wrote is not the user's
+    expect(entries()['בדיקת מערכת']).to.deep.include({ base: null, status: 'pending' });
+    expect(entries()).to.not.have.property('עמוד ראשי');
+    expect(entries()).to.not.have.property('Main Page');
+
+    // An anonymous edit of the local wiki (by its address, 127.0.0.1), on the
+    // template the site's export brought, with a summary
+    const base = `http://127.0.0.1:${ports.phpPort}/api.php`;
+    const { query } = await api('action=query&meta=tokens&type=csrf');
+    const answer = await (await fetch(base, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ format: 'json', action: 'edit', title: 'תבנית:בדיקת ייבוא', text: 'תבנית מקומית {{{1}}}', summary: 'תקציר מקומי', token: query.tokens.csrftoken })
+    })).json();
+    expect(answer.edit, JSON.stringify(answer)).to.include({ result: 'Success' });
+    await outbox.scan();
+    expect(entries()['תבנית:בדיקת ייבוא']).to.deep.include({
+      ns: 10,
+      localRev: answer.edit.newrevid,
+      summary: 'תקציר מקומי',
+      base: { rev: 90010, timestamp: '2026-11-22T10:00:00Z' },
+      status: 'pending'
+    });
+    // The screen's diff: the real wiki's own compare of the base and the edit,
+    // in the table rows and classes the screen's sanitizer keeps; a new page
+    // shows its whole text
+    const described = await outbox.describeEdit('תבנית:בדיקת ייבוא');
+    expect(described.kind).to.equal('diff');
+    expect(described.baseLocalRev).to.equal(entries()['תבנית:בדיקת ייבוא'].baseLocalRev).and.to.be.a('number');
+    expect(described.html).to.match(/<td[^>]*class="[^"]*diff-deletedline/).and.to.match(/<td[^>]*class="[^"]*diff-addedline/);
+    expect(described.html, described.html).to.include('מקומית');
+    const classes = [...described.html.matchAll(/class="([^"]*)"/g)].flatMap(match => match[1].split(/\s+/)).filter(Boolean);
+    expect(classes.filter(name => !/^(diff|diffchange)[a-z-]*$/.test(name)), described.html).to.deep.equal([]);
+    expect(await outbox.describeEdit('בדיקת מערכת')).to.deep.include({ kind: 'new' });
+    // An imported page no one edited here is not listed
+    expect(Object.keys(entries())).to.have.members(['ערך מיובא', 'בדיקת מערכת', 'יחידה:בדיקת מערכת', 'תבנית:בדיקת מערכת/סגנון.css', 'תבנית:בדיקת ייבוא']);
+
+    // A revision of the site newer than the local edit: it shows instead, and
+    // the edit is a conflict
+    const text = 'תבנית מהאתר, אחרי העריכה {{{1}}}';
+    const file = path.join(dataDir, 'תבנית חדשה יותר.xml');
+    fs.writeFileSync(file, `<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0.11" xml:lang="he">
+  <siteinfo>
+    <sitename>המכלול</sitename>
+    <base>https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99</base>
+    <generator>MediaWiki ${version}</generator>
+  </siteinfo>
+  <page>
+    <title>תבנית:בדיקת ייבוא</title>
+    <ns>10</ns>
+    <id>5001</id>
+    <revision>
+      <id>90030</id>
+      <timestamp>2030-01-01T10:00:00Z</timestamp>
+      <contributor><username>עורך באתר</username><id>77</id></contributor>
+      <model>wikitext</model>
+      <format>text/x-wiki</format>
+      <text xml:space="preserve">${text}</text>
+      <sha1>${sha1Base36(text)}</sha1>
+    </revision>
+  </page>
+</mediawiki>
+`);
+    await syncPackages.importExportFile(file);
+    expect(entries()['תבנית:בדיקת ייבוא']).to.deep.include({
+      localRev: answer.edit.newrevid,
+      base: { rev: 90010, timestamp: '2026-11-22T10:00:00Z' },
+      status: 'conflict',
+      conflict: 'newerImported'
+    });
+    const current = await api(`action=query&prop=revisions&rvprop=content&rvslots=main&formatversion=2&titles=${encodeURIComponent('תבנית:בדיקת ייבוא')}`);
+    expect(current.query.pages[0].revisions[0].slots.main.content).to.equal(text);
+    expect(await waitFor(() => !syncBackground.isRunning(), 240000)).to.be.true;
+  });
+
+  // A page imported again from the site after an upload the site merged
+  // (packages.refreshFromSite, a form sent as the user): the site's answer is the real action API's
+  // export, here the local wiki's own (formatversion 2, query.export), of a
+  // page under another title, and with the site's address
+  it('should import a page again from the action API\'s export', async function() {
+    const account = require('../../src/sync/account');
+    const syncPackages = require('../../src/sync/packages');
+    const syncState = require('../../src/sync/state');
+    const asked = [];
+    const original = account.apiPost;
+    account.apiPost = async params => {
+      asked.push(params);
+      const answer = await api(new URLSearchParams({ formatversion: '2', ...params, titles: 'תבנית:בדיקת ייבוא' }).toString());
+      answer.query.export = answer.query.export
+        .replace(/<base>[^<]*<\/base>/, '<base>https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99</base>')
+        .replace('<title>תבנית:בדיקת ייבוא</title>', '<title>תבנית:רענון מהאתר</title>');
+      return answer;
+    };
+    try {
+      const [result] = await syncPackages.refreshFromSite([{ title: 'תבנית:רענון מהאתר', minRev: null }]);
+      expect(result).to.include({ title: 'תבנית:רענון מהאתר', refreshed: true });
+      expect(result.revision.timestamp).to.equal('2030-01-01T10:00:00Z');
+    } finally {
+      account.apiPost = original;
+    }
+    expect(asked).to.deep.equal([{ action: 'query', titles: 'תבנית:רענון מהאתר', export: '1' }]);
+    const current = await api(`action=query&prop=revisions&rvprop=content|ids&rvslots=main&formatversion=2&titles=${encodeURIComponent('תבנית:רענון מהאתר')}`);
+    expect(current.query.pages[0].revisions[0].slots.main.content).to.equal('תבנית מהאתר, אחרי העריכה {{{1}}}');
+    // Recorded as the export has it, with the revision's SHA-1
+    const record = syncState.readPages(dataDir)['תבנית:רענון מהאתר'];
+    expect(record).to.include({ timestamp: '2030-01-01T10:00:00Z' });
+    expect(record.sha1).to.match(/^[0-9a-z]{31}$/);
+    expect(fs.readdirSync(dataDir).filter(name => name.startsWith('sync-refresh-'))).to.deep.equal([]);
+    expect(await waitFor(() => !require('../../src/sync/background').isRunning(), 240000)).to.be.true;
+  });
+
+  // The scan's queries on what the real wiki holds: many local revisions of
+  // a page, an edit by a system user, revisions imported from the site's
+  // anonymous authors (127.0.0.1 among them), a move and a move back, a
+  // deletion and an undeletion, and an upload in the middle of a chain
+  it('should find the local edits in a wiki of many revisions, moves and deletions', async function() {
+    const outbox = require('../../src/sync/outbox');
+    const syncState = require('../../src/sync/state');
+    const syncPackages = require('../../src/sync/packages');
+    const syncBackground = require('../../src/sync/background');
+    const localWiki = require('../../src/sync/local-wiki');
+    const version = getStatus().tools.mediawiki.version;
+    const mediaWikiPath = getPaths().mediaWikiPath;
+    const entries = () => syncState.readOutbox(dataDir).entries;
+    const maintenance = (args, input = '') => execFileSync(systemTools.findSystemPhp().exe, [path.join(mediaWikiPath, 'maintenance', 'run.php'), ...args], {
+      cwd: mediaWikiPath,
+      input,
+      env: { ...process.env, HAMICHLOL_DB_PORT: String(ports.mysqlPort) }
+    }).toString();
+    const latest = async title => (await api(`action=query&prop=revisions&rvprop=ids|user&formatversion=2&titles=${encodeURIComponent(title)}`)).query.pages[0];
+
+    const page = (title, id, revId, contributor, text) => `  <page>
+    <title>${title}</title>
+    <ns>0</ns>
+    <id>${id}</id>
+    <revision>
+      <id>${revId}</id>
+      <timestamp>2026-11-25T10:00:00Z</timestamp>
+      <contributor>${contributor}</contributor>
+      <model>wikitext</model>
+      <format>text/x-wiki</format>
+      <text xml:space="preserve">${text}</text>
+      <sha1>${sha1Base36(text)}</sha1>
+    </revision>
+  </page>
+`;
+    const editor = '<username>עורך באתר</username><id>77</id>';
+    const file = path.join(dataDir, 'ייצוא שני.xml');
+    fs.writeFileSync(file, `<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0.11" xml:lang="he">
+  <siteinfo>
+    <sitename>המכלול</sitename>
+    <base>https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99</base>
+    <generator>MediaWiki ${version}</generator>
+  </siteinfo>
+${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוגן באמצע', 6002, 90041, editor, 'בסיס')}${page('עריכת מערכת', 6003, 90042, editor, 'בסיס')}${page('ערך מכתובת', 6004, 90043, '<ip>10.1.2.3</ip>', 'מאלמוני')}${page('ערך מכתובת מקומית', 6005, 90044, '<ip>127.0.0.1</ip>', 'מאלמוני')}</mediawiki>
+`);
+    await syncPackages.importExportFile(file);
+    expect(await waitFor(() => !syncBackground.isRunning(), 240000), 'background work').to.be.true;
+    // The site's anonymous authors keep their addresses, 127.0.0.1 too: as
+    // the local wiki's anonymous users. Imported all the same (by time and SHA-1).
+    expect((await latest('ערך מכתובת')).revisions[0].user).to.equal('10.1.2.3');
+    expect((await latest('ערך מכתובת מקומית')).revisions[0].user).to.equal('127.0.0.1');
+    expect(entries()).to.not.have.property('ערך מכתובת');
+    expect(entries()).to.not.have.property('ערך מכתובת מקומית');
+
+    // 160 local edits of one page, 10 of another, and one by a system user
+    // (MediaWiki's mark, not its name, tells it apart)
+    const services = 'use MediaWiki\\MediaWikiServices; use MediaWiki\\Title\\Title; use MediaWiki\\Revision\\SlotRecord; use MediaWiki\\Content\\WikitextContent; use MediaWiki\\CommentStore\\CommentStoreComment;';
+    const edits = (user, title, count) => `$u = ${user}; for ($i = 1; $i <= ${count}; $i++) { $p = MediaWikiServices::getInstance()->getWikiPageFactory()->newFromTitle(Title::newFromText('${title}')); ` +
+      `$up = $p->newPageUpdater($u); $up->setContent(SlotRecord::MAIN, new WikitextContent("גרסה מקומית $i")); $up->saveRevision(CommentStoreComment::newUnsavedComment("עריכה $i")); if (!$up->wasSuccessful()) { echo "FAILED\\n"; } }`;
+    const admin = `MediaWikiServices::getInstance()->getUserFactory()->newFromName('${CONFIG.adminUser}')`;
+    // (eval.php runs each line apart: each with its own `use`)
+    const output = maintenance(['eval'], [
+      edits(admin, 'עריכות רבות', 160),
+      edits(admin, 'עוגן באמצע', 10),
+      edits("\\MediaWiki\\User\\User::newSystemUser('Hamichlol system test', ['steal' => true])", 'עריכת מערכת', 1)
+    ].map(line => `${services} ${line}\n`).join(''));
+    expect(output).to.not.include('FAILED');
+    const many = await latest('עריכות רבות');
+    expect(many.revisions[0].user).to.equal(CONFIG.adminUser);
+    expect((await latest('עריכת מערכת')).revisions[0].user).to.equal('Hamichlol system test');
+
+    // The 5th local edit of the second page was uploaded (as the site's 95005)
+    const { query } = await api(`action=query&prop=revisions&rvprop=ids&rvlimit=20&rvdir=newer&formatversion=2&titles=${encodeURIComponent('עוגן באמצע')}`);
+    const chain = query.pages[0].revisions.map(revision => revision.revid);
+    expect(chain).to.have.lengthOf(11);
+    const outboxFile = syncState.readOutbox(dataDir);
+    outboxFile.anchors['עוגן באמצע'] = { localRev: chain[5], siteRev: 95005, siteTimestamp: '2026-11-26T10:00:00Z' };
+    syncState.writeOutbox(dataDir, outboxFile);
+
+    await outbox.scan();
+
+    expect(entries()['עריכות רבות']).to.deep.include({
+      localRev: many.revisions[0].revid,
+      base: { rev: 90040, timestamp: '2026-11-25T10:00:00Z' },
+      status: 'pending',
+      conflict: null
+    });
+    expect((await localWiki.revisionText(entries()['עריכות רבות'].localRev)).text).to.equal('גרסה מקומית 160');
+    expect(entries()['עוגן באמצע']).to.deep.include({ localRev: chain[10], base: { rev: 95005, timestamp: '2026-11-26T10:00:00Z' }, status: 'pending' });
+    expect(syncState.readPages(dataDir)['עוגן באמצע']).to.include({ rev: 95005 });
+    expect(entries()).to.not.have.property('עריכת מערכת');
+    expect(entries()).to.not.have.property('ערך מכתובת מקומית');
+    // Seen again: still so
+    await outbox.scan();
+    expect(entries()['עריכות רבות']).to.deep.include({ base: { rev: 90040, timestamp: '2026-11-25T10:00:00Z' }, status: 'pending' });
+
+    // Moved, leaving a redirect: the edit is kept, not uploadable
+    const moves = path.join(dataDir, 'moves.txt');
+    fs.writeFileSync(moves, 'עריכות רבות|עריכות רבות (הועבר)\n');
+    maintenance(['moveBatch', '-u', CONFIG.adminUser, moves]);
+    await outbox.scan();
+    expect(entries()['עריכות רבות']).to.deep.include({ pageState: 'pageReplaced', base: { rev: 90040, timestamp: '2026-11-25T10:00:00Z' } });
+    expect(outbox.getStatus().entries.find(entry => entry.title === 'עריכות רבות').conflictMessage).to.equal(outbox.CONFLICTS.pageReplaced);
+    // And moved back over the redirect
+    fs.writeFileSync(moves, 'עריכות רבות (הועבר)|עריכות רבות\n');
+    maintenance(['moveBatch', '-u', CONFIG.adminUser, moves]);
+    expect((await latest('עריכות רבות')).pageid).to.equal(many.pageid);
+    await outbox.scan();
+    expect(entries()['עריכות רבות']).to.deep.include({ pageId: many.pageid, pageState: null, status: 'pending', base: { rev: 90040, timestamp: '2026-11-25T10:00:00Z' } });
+
+    // Deleted, and undeleted
+    const deletions = path.join(dataDir, 'deletions.txt');
+    fs.writeFileSync(deletions, 'עוגן באמצע\n');
+    maintenance(['deleteBatch', '-u', CONFIG.adminUser, deletions]);
+    await outbox.scan();
+    expect(entries()['עוגן באמצע']).to.deep.include({ pageState: 'pageGone', base: { rev: 95005, timestamp: '2026-11-26T10:00:00Z' } });
+    maintenance(['undelete', '-u', CONFIG.adminUser, 'עוגן באמצע']);
+    await outbox.scan();
+    expect(entries()['עוגן באמצע']).to.deep.include({ pageState: null, status: 'pending', base: { rev: 95005, timestamp: '2026-11-26T10:00:00Z' } });
+  });
+
+  // What the upload counts on in the site's edit API (outbox.js), against the
+  // real MediaWiki: an edit sent with baserevid alone (no basetimestamp), its
+  // merge with a revision saved since (MediaWiki runs the external diff3,
+  // $wgDiff3), its conflicts, a null edit, and the revision ids of the answer
+  it('should merge, refuse or skip an edit sent with its base revision alone, as the upload expects', async function() {
+    const base = `http://127.0.0.1:${ports.phpPort}/api.php`;
+    const jar = new Map();
+    const send = async (params, method = 'POST') => {
+      const body = new URLSearchParams({ format: 'json', formatversion: '2', ...params });
+      const response = await fetch(method === 'GET' ? `${base}?${body}` : base, {
+        method,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: [...jar].map(([name, value]) => `${name}=${value}`).join('; ') },
+        body: method === 'GET' ? undefined : body
+      });
+      for (const cookie of response.headers.getSetCookie()) {
+        const [pair] = cookie.split(';');
+        const at = pair.indexOf('=');
+        jar.set(pair.slice(0, at), pair.slice(at + 1));
+      }
+      return response.json();
+    };
+    const { logintoken } = (await send({ action: 'query', meta: 'tokens', type: 'login' }, 'GET')).query.tokens;
+    const login = await send({ action: 'clientlogin', username: CONFIG.adminUser, password: CONFIG.adminPassword, logintoken, loginreturnurl: `http://127.0.0.1:${ports.phpPort}/` });
+    expect(login.clientlogin.status).to.equal('PASS');
+    const { csrftoken } = (await send({ action: 'query', meta: 'tokens' }, 'GET')).query.tokens;
+    const title = 'בדיקת העלאה';
+    const edit = params => send({ action: 'edit', title, token: csrftoken, nocreate: '1', ...params });
+    const revisionOf = async revid => (await send({ action: 'query', prop: 'revisions', revids: String(revid), rvprop: 'ids|sha1|content', rvslots: 'main' }, 'GET')).query.pages[0].revisions[0];
+    const sha1Hex = text => crypto.createHash('sha1').update(text).digest('hex');
+    const LINES = ['שורה א', 'שורה ב', 'שורה ג', 'שורה ד', 'שורה ה'];
+    const lines = (...changes) => LINES.map((line, i) => changes[i] || line).join('\n');
+
+    const created = (await send({ action: 'edit', title, token: csrftoken, createonly: '1', text: lines() })).edit;
+    expect(created).to.include({ result: 'Success', new: true, oldrevid: 0 });
+    const first = created.newrevid;
+    expect(await revisionOf(first)).to.include({ revid: first, parentid: 0 });
+    // A change since, by the same account: not taken for "my own" (that needs
+    // a basetimestamp), so it is merged with, not overwritten
+    const second = (await edit({ text: lines(null, null, null, null, 'שורה ה באתר') })).edit.newrevid;
+
+    // Changes a line apart: merged; the answer's oldrevid is the revision
+    // the save was made on, newrevid's parent too
+    const merged = (await edit({ text: lines('שורה א מקומית'), baserevid: String(first) })).edit;
+    expect(merged).to.include({ result: 'Success', oldrevid: second });
+    expect(merged).to.not.have.property('nochange');
+    const saved = await revisionOf(merged.newrevid);
+    const mergedText = lines('שורה א מקומית', null, null, null, 'שורה ה באתר');
+    expect(saved.slots.main.content).to.equal(mergedText);
+    expect(saved).to.include({ parentid: second, sha1: sha1Hex(mergedText) });
+
+    // Changes to the same line, or to adjacent lines: diff3 makes them one
+    // block, a conflict
+    for (const text of [lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, 'שורה ד מקומית')]) {
+      const answer = await edit({ text, baserevid: String(first) });
+      expect(answer.error && answer.error.code, text).to.equal('editconflict');
+    }
+
+    // The page's own text again: nothing saved, nochange, with the current
+    // revision (as on its base)
+    const unchanged = (await edit({ text: mergedText, baserevid: String(merged.newrevid) })).edit;
+    expect(unchanged).to.include({ result: 'Success', nochange: true });
+    // ...and from an older base, when the merge comes to the current text
+    const same = (await edit({ text: lines('שורה א מקומית'), baserevid: String(first) })).edit;
+    expect(same).to.include({ result: 'Success', nochange: true });
+    const latest = (await send({ action: 'query', prop: 'revisions', titles: title, rvprop: 'ids' }, 'GET')).query.pages[0].revisions[0];
+    expect(latest.revid).to.equal(merged.newrevid);
+  });
+
+  // A conflict resolved in the local wiki's own edit page (8 December 2026),
+  // the whole loop without the site: an import stands for the site. The base
+  // imported, a local edit on it (a conflict, as the site would answer), a
+  // newer revision of the site imported over it; then the edit page sent as
+  // main.js sends it (resolveFromScreen), saved from the form that comes back,
+  // and the scan takes the result for a new edit on the imported revision.
+  // With changes that overlap (the conflict screen), changes a line apart
+  // (merged at once), and the same without diff3 (the conflict screen).
+  // Logged in to the local wiki as its administrator, with what the tests of
+  // conflict resolution use: the edit page sent as main.js sends it, and the
+  // form that comes back, as a browser would send it on "save"
+  async function editPageKit() {
+    const syncPackages = require('../../src/sync/packages');
+    const syncState = require('../../src/sync/state');
+    const outbox = require('../../src/sync/outbox');
+    const index = `http://127.0.0.1:${ports.phpPort}/index.php`;
+    // A save that fails says why: the exception on the page, and in
+    // cache/exception.log (which describeFailure reads)
+    const localSettings = getPaths().localSettings;
+    if (!fs.readFileSync(localSettings, 'utf8').includes('$wgShowExceptionDetails')) {
+      fs.appendFileSync(localSettings, "\n$wgShowExceptionDetails = true;\n$wgDebugLogGroups['exception'] = __DIR__ . '/cache/exception.log';\n");
+      // PHP's opcode cache looks at the file again after 2 seconds
+      await new Promise(resolve => setTimeout(resolve, 3000));
+    }
+    const jar = new Map();
+    const keep = response => {
+      for (const cookie of response.headers.getSetCookie()) {
+        const [pair] = cookie.split(';');
+        const at = pair.indexOf('=');
+        jar.set(pair.slice(0, at), pair.slice(at + 1));
+      }
+    };
+    const cookies = () => [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
+    const apiAs = async (params, method = 'POST') => {
+      const body = new URLSearchParams({ format: 'json', formatversion: '2', ...params });
+      const response = await fetch(method === 'GET' ? `http://127.0.0.1:${ports.phpPort}/api.php?${body}` : `http://127.0.0.1:${ports.phpPort}/api.php`, {
+        method, headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: cookies() }, body: method === 'GET' ? undefined : body
+      });
+      keep(response);
+      return response.json();
+    };
+    // A form sent to the edit page: { status, html }
+    const submit = async (title, fields) => {
+      const response = await fetch(`${index}?${new URLSearchParams({ title, action: 'submit' })}`, {
+        method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: cookies() }, body: new URLSearchParams(fields)
+      });
+      keep(response);
+      const html = await response.text();
+      // For an assertion's message: the status, and what the page and the log say
+      const says = () => `HTTP ${response.status}\n${html.slice(0, 1500)}\n${describeFailure(html)}`;
+      return { status: response.status, html, says };
+    };
+    // A page of the local wiki, as the logged-in browser gets it
+    const page = async params => {
+      const response = await fetch(`${index}?${new URLSearchParams(params)}`, { headers: { Cookie: cookies() } });
+      keep(response);
+      return response.text();
+    };
+    const decode = text => text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&amp;/g, '&');
+    // What the edit form holds, as a browser would send it on "save"
+    const formOf = html => {
+      const form = (/<form[^>]*id=["']editform["'][\s\S]*?<\/form>/.exec(html) || [''])[0];
+      const fields = {};
+      for (const [tag] of form.matchAll(/<input[^>]*>/g)) {
+        const attribute = name => {
+          const found = new RegExp(`\\s${name}=(?:"([^"]*)"|'([^']*)')`).exec(tag);
+          return found ? decode(found[1] !== undefined ? found[1] : found[2]) : null;
+        };
+        const type = attribute('type') || 'text';
+        if (attribute('name') && (['hidden', 'text'].includes(type) || (type === 'checkbox' && /\schecked/.test(tag)))) {
+          fields[attribute('name')] = attribute('value') || '';
+        }
+      }
+      for (const [, name, text] of form.matchAll(/<textarea[^>]*name=["']([^"']*)["'][^>]*>([\s\S]*?)<\/textarea>/g)) {
+        fields[name] = decode(text).replace(/^\n/, '');
+      }
+      return { found: Boolean(form), fields, conflict: /id=["']wpTextbox2["']/.test(html) };
+    };
+    const { logintoken } = (await apiAs({ action: 'query', meta: 'tokens', type: 'login' }, 'GET')).query.tokens;
+    expect((await apiAs({ action: 'clientlogin', username: CONFIG.adminUser, password: CONFIG.adminPassword, logintoken, loginreturnurl: `${index}` })).clientlogin.status).to.equal('PASS');
+    const { csrftoken } = (await apiAs({ action: 'query', meta: 'tokens' }, 'GET')).query.tokens;
+
+    const LINES = ['שורה א', 'שורה ב', 'שורה ג', 'שורה ד', 'שורה ה'];
+    const lines = (...changes) => LINES.map((line, i) => changes[i] || line).join('\n');
+    const escape = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    let nextRev = 95000;
+    // The "site's" revision `text` of `title`, imported
+    const importRevision = async (title, pageId, timestamp, text, ns = 0) => {
+      nextRev += 1;
+      const file = path.join(dataDir, `פתרון-${nextRev}.xml`);
+      fs.writeFileSync(file, `<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" version="0.11" xml:lang="he">
+  <siteinfo><sitename>המכלול</sitename><dbname>hamichlol_main-mw_</dbname>
+    <base>https://www.hamichlol.org.il/%D7%A2%D7%9E%D7%95%D7%93_%D7%A8%D7%90%D7%A9%D7%99</base>
+    <generator>MediaWiki ${getStatus().tools.mediawiki.version}</generator><case>first-letter</case></siteinfo>
+  <page><title>${escape(title)}</title><ns>${ns}</ns><id>${pageId}</id>
+    <revision><id>${nextRev}</id><timestamp>${timestamp}</timestamp>
+      <contributor><username>עורך באתר</username><id>77</id></contributor><comment>מהאתר</comment>
+      <model>wikitext</model><format>text/x-wiki</format>
+      <text xml:space="preserve">${escape(text)}</text><sha1>${sha1Base36(text)}</sha1></revision></page>
+</mediawiki>
+`);
+      await syncPackages.importExportFile(file);
+      return nextRev;
+    };
+    const topOf = async title => (await apiAs({ action: 'query', prop: 'revisions', titles: title, rvprop: 'ids|content|user', rvslots: 'main' }, 'GET')).query.pages[0].revisions[0];
+    const entryOf = title => syncState.readOutbox(dataDir).entries[title];
+
+    // One page through the loop: `mine` the local edit, `theirs` the site's
+    // newer revision. Resolves with the form that came back from "save".
+    async function conflictOn(title, pageId, mine, theirs) {
+      await importRevision(title, pageId, '2026-01-01T10:00:00Z', lines());
+      const base = (await topOf(title)).revid;
+      const edit = await apiAs({ action: 'edit', title, text: mine, summary: 'עריכה מקומית', token: csrftoken });
+      expect(edit.edit, JSON.stringify(edit)).to.include({ result: 'Success' });
+      await outbox.scan();
+      expect(entryOf(title)).to.include({ status: 'pending', baseLocalRev: base });
+      // The site answered editconflict
+      const kept = syncState.readOutbox(dataDir);
+      Object.assign(kept.entries[title], { status: 'conflict', conflict: 'changedOnSite' });
+      syncState.writeOutbox(dataDir, kept);
+      // Its newer revision, imported: the page's current one here
+      const siteRev = await importRevision(title, pageId, '2030-01-01T10:00:00Z', theirs);
+      const imported = await topOf(title);
+      expect(imported.slots.main.content).to.equal(theirs);
+      await outbox.scan();
+      expect(entryOf(title)).to.include({ status: 'conflict', conflict: 'changedOnSite' });
+
+      // The edit page, sent as main.js sends it
+      const shown = await submit(title, {
+        wpTextbox1: mine, wpSummary: 'עריכה מקומית', editRevId: String(base), wpDiff: '1', hamichlolResolve: '1', wpUltimateParam: '1', wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ'
+      });
+      expect(shown.status).to.equal(200);
+      const form = formOf(shown.html);
+      expect(form.found, shown.html.slice(0, 500)).to.be.true;
+      // The text, the base, the user's token, the summary; no edit time
+      expect(form.fields.wpTextbox1.replace(/\n$/, '')).to.equal(mine);
+      expect(form.fields).to.include({ editRevId: String(base), wpSummary: 'עריכה מקומית' });
+      expect(form.fields.wpEditToken).to.match(/[0-9a-f]{32,}\+\\$/);
+      expect(form.fields.wpEdittime || '').to.equal('');
+      // Not taken over by VisualEditor, and with no switch to it: its
+      // switch would save on the current revision, with no merge
+      expect(shown.html).to.match(/"wgAction":"submit"/);
+      expect(shown.html).not.to.include(VE_INIT);
+      expect(form.fields.hamichlolResolve).to.equal('1');
+      const saved = await submit(title, { ...form.fields, wpSave: '1' });
+      if (saved.status === 200) {
+        // The conflict screen keeps the form the app's, and VisualEditor off
+        expect(formOf(saved.html).fields.hamichlolResolve).to.equal('1');
+        expect(saved.html).not.to.include(VE_INIT);
+      }
+      return { saved, siteRev, imported };
+    }
+
+    // The same when the site's revision is older than the local edit by the
+    // clock: imported under the edit, then copied on top of it
+    // (bringSiteRevisionUp, as prepareResolution does), and the edit page
+    // opened on the edit's base. Resolves with the form back from "save".
+    async function siteCopyOn(title, pageId, mine, theirs) {
+      await importRevision(title, pageId, '2026-01-01T10:00:00Z', lines());
+      const base = (await topOf(title)).revid;
+      const edit = await apiAs({ action: 'edit', title, text: mine, summary: 'עריכה מקומית', token: csrftoken });
+      expect(edit.edit, JSON.stringify(edit)).to.include({ result: 'Success' });
+      const local = (await topOf(title)).revid;
+      await outbox.scan();
+      const kept = syncState.readOutbox(dataDir);
+      Object.assign(kept.entries[title], { status: 'conflict', conflict: 'changedOnSite' });
+      syncState.writeOutbox(dataDir, kept);
+      // Older than the edit: importDump.php puts it under it
+      const siteRev = await importRevision(title, pageId, '2026-06-01T10:00:00Z', theirs);
+      expect((await topOf(title)).revid).to.equal(local);
+      await outbox.scan();
+      expect(entryOf(title)).to.include({ status: 'conflict', localRev: local });
+
+      const record = syncState.readPages(dataDir)[title];
+      expect(record).to.include({ rev: siteRev, timestamp: '2026-06-01T10:00:00Z' });
+      const copy = await outbox._internal.bringSiteRevisionUp(entryOf(title), record, () => {});
+      const top = await topOf(title);
+      expect(top).to.include({ revid: copy.localRev, parentid: local, user: 'Maintenance script' });
+      // The site's text exactly
+      expect(top.slots.main.content).to.equal(theirs);
+      expect(syncState.readOutbox(dataDir).siteCopies[String(entryOf(title).pageId)]).to.deep.equal({ localRev: copy.localRev, siteRev, siteTimestamp: '2026-06-01T10:00:00Z', sha1: record.sha1 });
+      await outbox.scan();
+      expect(entryOf(title)).to.include({ status: 'conflict', localRev: local, showsSiteCopy: true });
+      // Asked again (left without saving): the same copy, not a second one
+      expect(await outbox._internal.bringSiteRevisionUp(entryOf(title), record, () => {})).to.deep.equal(copy);
+      expect((await topOf(title)).revid).to.equal(copy.localRev);
+
+      const shown = await submit(title, {
+        wpTextbox1: mine, wpSummary: 'עריכה מקומית', editRevId: String(base), wpDiff: '1', hamichlolResolve: '1', wpUltimateParam: '1', wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ'
+      });
+      expect(shown.status, shown.says()).to.equal(200);
+      const form = formOf(shown.html);
+      expect(form.fields.wpTextbox1.replace(/\n$/, '')).to.equal(mine);
+      expect(shown.html).not.to.include(VE_INIT);
+      const saved = await submit(title, { ...form.fields, wpSave: '1' });
+      if (saved.status === 200) {
+        expect(formOf(saved.html).fields.hamichlolResolve).to.equal('1');
+        expect(saved.html).not.to.include(VE_INIT);
+      }
+      return { saved, siteRev, copy: copy.localRev, local, base };
+    }
+
+    // An edit whose base is not known (the page's record went: which revision
+    // of the site the local one it was made on is, is not known), and the
+    // site's newer revision imported: the edit page opened on the local
+    // revision the edit was made on, as prepareResolution opens it since the
+    // owner's decision of 8 December 2026. Resolves with the form back from "save".
+    async function unknownBaseOn(title, pageId, mine, theirs) {
+      await importRevision(title, pageId, '2026-01-01T10:00:00Z', lines());
+      const base = (await topOf(title)).revid;
+      const pagesFile = path.join(dataDir, 'sync-pages.json');
+      const records = JSON.parse(fs.readFileSync(pagesFile, 'utf8'));
+      delete records[title];
+      fs.writeFileSync(pagesFile, JSON.stringify(records));
+      const edit = await apiAs({ action: 'edit', title, text: mine, summary: 'עריכה מקומית', token: csrftoken });
+      expect(edit.edit, JSON.stringify(edit)).to.include({ result: 'Success' });
+      await outbox.scan();
+      expect(entryOf(title)).to.include({ status: 'conflict', conflict: 'baseUnknown', baseLocalRev: base });
+      const siteRev = await importRevision(title, pageId, '2030-01-01T10:00:00Z', theirs);
+      const imported = await topOf(title);
+      expect(imported.slots.main.content).to.equal(theirs);
+      await outbox.scan();
+      expect(entryOf(title)).to.include({ status: 'conflict', conflict: 'baseUnknown', baseLocalRev: base });
+      const shown = await submit(title, {
+        wpTextbox1: mine, wpSummary: 'עריכה מקומית', editRevId: String(entryOf(title).baseLocalRev), wpDiff: '1', hamichlolResolve: '1', wpUltimateParam: '1', wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ'
+      });
+      expect(shown.status, shown.says()).to.equal(200);
+      const form = formOf(shown.html);
+      expect(form.fields).to.include({ editRevId: String(base) });
+      const saved = await submit(title, { ...form.fields, wpSave: '1' });
+      return { saved, siteRev, imported, base };
+    }
+
+    return { submit, page, formOf, topOf, entryOf, lines, conflictOn, siteCopyOn, unknownBaseOn, importRevision, apiAs, csrftoken, outbox };
+  }
+
+  // The module that offers the switch to VisualEditor on a page
+  const VE_INIT = 'ext.visualEditor.desktopArticleTarget.init';
+
+  // The diff3 install.php found for the local wiki (in LocalSettings.php), or null
+  function installerDiff3() {
+    const found = /^\$wgDiff3\s*=\s*"((?:[^"\\]|\\.)*)"/m.exec(fs.readFileSync(getPaths().localSettings, 'utf8'));
+    // Written by LocalSettingsGenerator::escapePhpString
+    const file = found ? found[1].replace(/\\(.)/g, (all, character) => ({ n: '\n', r: '\r', t: '\t' }[character] || character)) : '';
+    return file && fs.existsSync(file) ? file : null;
+  }
+
+  it('should resolve a conflict in the local edit page, and take the result for an edit on the site\'s revision', async function() {
+    const { submit, page, formOf, topOf, entryOf, lines, conflictOn, outbox } = await editPageKit();
+
+    // A normal edit still offers VisualEditor: only the app's form is kept off it
+    expect(await page({ title: 'עמוד ראשי', action: 'edit' })).to.include(VE_INIT);
+
+    // Overlapping: MediaWiki's conflict screen. Its upper box holds the
+    // site's text, the lower one the user's; the resolution saved from it
+    const overlap = await conflictOn('פתרון חופף', 96001, lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+    expect(overlap.saved.status, overlap.saved.says()).to.equal(200);
+    const screen = formOf(overlap.saved.html);
+    expect(screen.conflict).to.be.true;
+    expect(screen.fields.wpTextbox1.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה באתר'));
+    expect(screen.fields.wpTextbox2.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה מקומית'));
+    expect(screen.fields.editRevId).to.equal(String(overlap.imported.revid));
+    const resolvedText = lines(null, null, null, null, 'שורה ה באתר ומקומית');
+    const resolved = await submit('פתרון חופף', { ...screen.fields, wpTextbox1: resolvedText, wpSave: '1' });
+    expect(resolved.status, resolved.says()).to.equal(302);
+    const top = await topOf('פתרון חופף');
+    expect(top.parentid).to.equal(overlap.imported.revid);
+    expect(top.slots.main.content).to.equal(resolvedText);
+    await outbox.scan();
+    expect(entryOf('פתרון חופף')).to.deep.include({
+      localRev: top.revid, base: { rev: overlap.siteRev, timestamp: '2030-01-01T10:00:00Z' }, baseLocalRev: overlap.imported.revid, status: 'pending', conflict: null
+    });
+
+    // A line apart: merged and saved at once where install.php found a GNU
+    // diff3 (on the Windows runner too, 8 December 2026); the conflict screen
+    // where it found none
+    const settings = getPaths().localSettings;
+    const apart = await conflictOn('פתרון ממוזג', 96002, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+    console.log(`diff3 found by install.php: ${installerDiff3()}`);
+    if (!installerDiff3()) {
+      // No GNU diff3 on this computer: install.php left the merge off
+      expect(apart.saved.status, apart.saved.says()).to.equal(200);
+      expect(formOf(apart.saved.html).conflict).to.be.true;
+      return;
+    }
+    expect(apart.saved.status, apart.saved.says()).to.equal(302);
+    expect((await topOf('פתרון ממוזג')).slots.main.content).to.equal(lines('שורה א מקומית', null, null, null, 'שורה ה באתר'));
+    await outbox.scan();
+    expect(entryOf('פתרון ממוזג')).to.deep.include({ base: { rev: apart.siteRev, timestamp: '2030-01-01T10:00:00Z' }, status: 'pending' });
+
+    // The same without diff3: the conflict screen
+    const before = fs.readFileSync(settings, 'utf8');
+    fs.writeFileSync(settings, `${before}\n$wgDiff3 = '${path.join(dataDir, 'no-diff3')}';\n`);
+    // PHP's opcode cache looks at the file again after 2 seconds
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    try {
+      const without = await conflictOn('פתרון בלי diff3', 96003, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+      expect(without.saved.status, without.saved.says()).to.equal(200);
+      expect(formOf(without.saved.html).conflict).to.be.true;
+    } finally {
+      fs.writeFileSync(settings, before);
+    }
+  });
+
+  it('should resolve a conflict with a revision of the site older than the local edit, on a copy of it put on top', async function() {
+    const { submit, formOf, topOf, entryOf, lines, siteCopyOn, outbox } = await editPageKit();
+
+    // Overlapping: the conflict screen, then the resolution saved from it
+    const overlap = await siteCopyOn('-ישנה מהאתר, חופף', 96011, lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+    expect(overlap.saved.status, overlap.saved.says()).to.equal(200);
+    const screen = formOf(overlap.saved.html);
+    expect(screen.conflict).to.be.true;
+    expect(screen.fields.wpTextbox1.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה באתר'));
+    expect(screen.fields.editRevId).to.equal(String(overlap.copy));
+    const resolvedText = lines(null, null, null, null, 'שורה ה באתר ומקומית');
+    const resolved = await submit('-ישנה מהאתר, חופף', { ...screen.fields, wpTextbox1: resolvedText, wpSave: '1' });
+    expect(resolved.status, resolved.says()).to.equal(302);
+    const top = await topOf('-ישנה מהאתר, חופף');
+    expect(top.parentid).to.equal(overlap.copy);
+    expect(top.slots.main.content).to.equal(resolvedText);
+    await outbox.scan();
+    expect(entryOf('-ישנה מהאתר, חופף')).to.deep.include({
+      localRev: top.revid, base: { rev: overlap.siteRev, timestamp: '2026-06-01T10:00:00Z' }, baseLocalRev: overlap.copy,
+      status: 'pending', conflict: null, includesDiscarded: false, afterMerge: false, showsSiteCopy: false
+    });
+
+    // A line apart: merged where install.php found a diff3
+    const apart = await siteCopyOn('ישנה מהאתר, מרוחק', 96012, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+    if (!installerDiff3()) {
+      expect(apart.saved.status, apart.saved.says()).to.equal(200);
+      expect(formOf(apart.saved.html).conflict).to.be.true;
+      return;
+    }
+    expect(apart.saved.status, apart.saved.says()).to.equal(302);
+    const merged = await topOf('ישנה מהאתר, מרוחק');
+    expect(merged.parentid).to.equal(apart.copy);
+    expect(merged.slots.main.content).to.equal(lines('שורה א מקומית', null, null, null, 'שורה ה באתר'));
+    await outbox.scan();
+    expect(entryOf('ישנה מהאתר, מרוחק')).to.deep.include({
+      localRev: merged.revid, base: { rev: apart.siteRev, timestamp: '2026-06-01T10:00:00Z' }, baseLocalRev: apart.copy, status: 'pending', conflict: null
+    });
+  });
+
+  it('should merge an edit whose base was not known from the local revision it was made on', async function() {
+    const { submit, formOf, topOf, entryOf, lines, unknownBaseOn, outbox } = await editPageKit();
+
+    // A line apart: merged into the site's revision where install.php found
+    // a diff3, not saved over it
+    const apart = await unknownBaseOn('בסיס לא ידוע, מרוחק', 96021, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+    if (installerDiff3()) {
+      expect(apart.saved.status, apart.saved.says()).to.equal(302);
+      const merged = await topOf('בסיס לא ידוע, מרוחק');
+      expect(merged.parentid).to.equal(apart.imported.revid);
+      expect(merged.slots.main.content).to.equal(lines('שורה א מקומית', null, null, null, 'שורה ה באתר'));
+      await outbox.scan();
+      expect(entryOf('בסיס לא ידוע, מרוחק')).to.deep.include({
+        localRev: merged.revid, base: { rev: apart.siteRev, timestamp: '2030-01-01T10:00:00Z' }, baseUnknown: false, baseLocalRev: apart.imported.revid, status: 'pending', conflict: null
+      });
+    } else {
+      expect(apart.saved.status, apart.saved.says()).to.equal(200);
+      expect(formOf(apart.saved.html).conflict).to.be.true;
+    }
+
+    // Overlapping: MediaWiki's conflict screen, not a save over the site's text
+    const overlap = await unknownBaseOn('בסיס לא ידוע, חופף', 96022, lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
+    expect(overlap.saved.status, overlap.saved.says()).to.equal(200);
+    const screen = formOf(overlap.saved.html);
+    expect(screen.conflict).to.be.true;
+    expect(screen.fields.wpTextbox1.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה באתר'));
+    expect((await topOf('בסיס לא ידוע, חופף')).revid).to.equal(overlap.imported.revid);
+    const resolved = await submit('בסיס לא ידוע, חופף', { ...screen.fields, wpTextbox1: lines(null, null, null, null, 'שורה ה משניהם'), wpSave: '1' });
+    expect(resolved.status, resolved.says()).to.equal(302);
+    await outbox.scan();
+    expect(entryOf('בסיס לא ידוע, חופף')).to.deep.include({ base: { rev: overlap.siteRev, timestamp: '2030-01-01T10:00:00Z' }, status: 'pending', conflict: null });
+  });
+
+  // settleHere and what it reads, against the real wiki, in a namespace other
+  // than the main one: the SHA-1 of a revision's text as the API gives it is
+  // the export's, and the title prop=revisions&revids= gives is the entry's
+  it('should see from the texts here, in a page outside the main namespace, what needs no form', async function() {
+    const { topOf, entryOf, lines, importRevision, apiAs, csrftoken, outbox } = await editPageKit();
+    const { settleHere, baseTextSha1, localTextSha1 } = outbox._internal;
+    const hex = text => require('crypto').createHash('sha1').update(text, 'utf8').digest('hex');
+    const pagesFile = path.join(dataDir, 'sync-pages.json');
+    const forget = title => {
+      const records = JSON.parse(fs.readFileSync(pagesFile, 'utf8'));
+      delete records[title];
+      fs.writeFileSync(pagesFile, JSON.stringify(records));
+    };
+    const syncState = require('../../src/sync/state');
+    const recordOf = title => syncState.readPages(dataDir)[title];
+
+    // Made on the site's text: the base B, an edit L, and the site's revision M
+    // with B's text, older than L (imported under it)
+    const title = 'תבנית:בסיס לא ידוע, אותו טקסט';
+    await importRevision(title, 96031, '2026-01-01T10:00:00Z', lines(), 10);
+    const base = (await topOf(title)).revid;
+    forget(title);
+    const mine = lines('שורה א מקומית');
+    expect((await apiAs({ action: 'edit', title, text: mine, summary: 'עריכה מקומית', token: csrftoken })).edit).to.include({ result: 'Success' });
+    await outbox.scan();
+    const entry = entryOf(title);
+    expect(entry).to.include({ conflict: 'baseUnknown', baseLocalRev: base });
+    expect(await baseTextSha1(base, title)).to.equal(hex(lines()));
+    expect(await localTextSha1(entry.localRev)).to.equal(hex(mine));
+    const siteRev = await importRevision(title, 96031, '2026-06-01T10:00:00Z', lines(), 10);
+    expect((await topOf(title)).revid).to.equal(entry.localRev);
+    const record = recordOf(title);
+    expect(record).to.include({ rev: siteRev });
+    // The export's SHA-1 (base 36) is the one of the text here
+    expect(BigInt(`0x${hex(lines())}`).toString(36).padStart(31, '0')).to.equal(record.sha1);
+    expect(await settleHere(entry, record)).to.include({ settled: 'pending' });
+    await outbox.scan();
+    expect(entryOf(title)).to.deep.include({ base: { rev: siteRev, timestamp: '2026-06-01T10:00:00Z' }, baseLocalRev: base, status: 'pending', conflict: null });
+
+    // The edit's text is the site's: nothing to upload
+    const same = 'תבנית:בסיס לא ידוע, טקסט האתר';
+    await importRevision(same, 96032, '2026-01-01T10:00:00Z', lines(), 10);
+    forget(same);
+    const theirs = lines(null, null, null, null, 'שורה ה באתר');
+    expect((await apiAs({ action: 'edit', title: same, text: theirs, summary: 'עריכה מקומית', token: csrftoken })).edit).to.include({ result: 'Success' });
+    await outbox.scan();
+    const sameEntry = entryOf(same);
+    expect(sameEntry).to.include({ conflict: 'baseUnknown' });
+    await importRevision(same, 96032, '2030-01-01T10:00:00Z', theirs, 10);
+    expect(await settleHere(sameEntry, recordOf(same))).to.include({ settled: 'uploaded' });
+    await outbox.scan();
+    expect(entryOf(same)).to.be.undefined;
+  });
+
+  // TwoColConflict, which the app downloads next to MediaWiki (a clone of
+  // its branch here, as the CI workflow makes one): the conflict screen of the
+  // resolution is the extension's, and saving the choice made there works
+  it('should show TwoColConflict\'s conflict screen once the extension is there, and take the resolution saved from it', async function() {
+    const source = process.env.HAMICHLOL_TEST_TWOCOLCONFLICT_DIR;
+    if (!source || !fs.existsSync(path.join(source, 'extension.json'))) {
+      skipUnlessRequired(this, 'HAMICHLOL_TEST_TWOCOLCONFLICT_DIR does not point at a clone of TwoColConflict');
+    }
+    const { mediaWikiPath } = getPaths();
+    const target = path.join(mediaWikiPath, 'extensions', 'TwoColConflict');
+    fs.cpSync(source, target, { recursive: true, filter: file => path.basename(file) !== '.git' });
+    // A start with the new settings runs update.php, as for a wiki that got it
+    await stopServers();
+    ports = await startServers();
+    const settings = fs.readFileSync(path.join(mediaWikiPath, 'HamichlolSettings.php'), 'utf8');
+    expect(settings).to.include("wfLoadExtension( 'TwoColConflict' );").and.to.include('$wgTwoColConflictBetaFeature = false;');
+    expect(getStatus().syncBlocked).to.be.null;
+
+    const { submit, formOf, topOf, entryOf, lines, conflictOn, siteCopyOn, outbox } = await editPageKit();
+    const mine = lines(null, null, null, null, 'שורה ה מקומית');
+    const theirs = lines(null, null, null, null, 'שורה ה באתר');
+    const { saved, siteRev, imported } = await conflictOn('פתרון בשני טורים', 96004, mine, theirs);
+    expect(saved.status).to.equal(200);
+    // The extension's screen, in place of MediaWiki's two boxes
+    expect(saved.html).to.include('mw-twocolconflict-split-view');
+    const screen = formOf(saved.html);
+    expect(screen.conflict).to.be.false;
+    expect(screen.fields.editRevId).to.equal(String(imported.revid));
+    const rows = Object.keys(screen.fields).filter(name => /^mw-twocolconflict-split-content\[\d+\]\[(your|other|copy)\]$/.test(name));
+    expect(rows.some(name => name.endsWith('[your]'))).to.be.true;
+    expect(rows.some(name => name.endsWith('[other]'))).to.be.true;
+    // The user's side of every conflicting row, as the radio buttons send it
+    const choice = {};
+    for (const [, row] of saved.html.matchAll(/name=["']mw-twocolconflict-side-selector\[(\d+)\]["']/g)) {
+      choice[`mw-twocolconflict-side-selector[${row}]`] = 'your';
+    }
+    expect(Object.keys(choice)).not.to.be.empty;
+    const resolved = await submit('פתרון בשני טורים', { ...screen.fields, ...choice, wpSave: '1' });
+    expect(resolved.status, resolved.says()).to.equal(302);
+    const top = await topOf('פתרון בשני טורים');
+    expect(top.parentid).to.equal(imported.revid);
+    expect(top.slots.main.content).to.equal(mine);
+    await outbox.scan();
+    expect(entryOf('פתרון בשני טורים')).to.deep.include({
+      localRev: top.revid, base: { rev: siteRev, timestamp: '2030-01-01T10:00:00Z' }, baseLocalRev: imported.revid, status: 'pending', conflict: null
+    });
+
+    // The same on a copy of a revision of the site older than the edit
+    const old = await siteCopyOn('ישנה מהאתר, בשני טורים', 96013, mine, theirs);
+    expect(old.saved.status, old.saved.says()).to.equal(200);
+    expect(old.saved.html).to.include('mw-twocolconflict-split-view');
+    expect(formOf(old.saved.html).fields.editRevId).to.equal(String(old.copy));
   });
 
   it('should listen on the loopback interface only', async function() {

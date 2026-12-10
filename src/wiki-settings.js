@@ -12,7 +12,9 @@
 //
 // Goal: pages imported from the Hamichlol site (www.hamichlol.org.il, MediaWiki
 // 1.46.2) render as they do there, using only extensions that ship inside the
-// MediaWiki release archive. Nothing is downloaded from elsewhere.
+// MediaWiki release archive. The one exception is TwoColConflict (the owner's
+// decision, 8 December 2026), which the app downloads next to MediaWiki (see
+// EXTENSION_DOWNLOADS in versions.js) and enables only when it is there.
 //
 // Extensions that add database tables need update.php: the app runs it when
 // the generated file changes (see server-manager's syncWikiSettings), and
@@ -26,6 +28,13 @@ const fs = require('fs');
 const path = require('path');
 
 const SETTINGS_FILE = 'HamichlolSettings.php';
+// The field of the edit form the app posts to resolve a conflict (main.js):
+// no VisualEditor on that form
+const RESOLVE_FIELD = 'hamichlolResolve';
+// Around the lines of the downloaded extensions, which need no update.php
+// (see settingsHash)
+const DOWNLOADED_BLOCK_START = '## Not in the release archive: downloaded by the app (the owner\'s exception, 8 December 2026)';
+const DOWNLOADED_BLOCK_END = '## End of the downloaded extensions';
 // Which settings file update.php last ran for, successfully
 const SCHEMA_STAMP_FILE = 'HamichlolSettings.schema.json';
 // Which settings file the update failed for, and since when the wiki runs
@@ -67,6 +76,11 @@ const EXTENSIONS = [
   'CodeEditor', //         editing modules, CSS and JSON (needs WikiEditor)
   'VisualEditor' //        visual editing; Parsoid runs inside MediaWiki, no service
 ];
+
+// Not in the release archive; enabled when the app downloaded it (or the user
+// put it there). The edit conflict screen in two columns, on for every user
+// rather than as a beta feature.
+const DOWNLOADED_EXTENSIONS = ['TwoColConflict'];
 
 // On the site but not enabled here:
 //   AbuseFilter, CheckUser, ConfirmEdit, Nuke - protection against other
@@ -156,7 +170,7 @@ function phpArrayLines(entries, indent = '\t') {
 
 // Extensions of EXTENSIONS that are present in `mediaWikiDir`.
 function availableExtensions(mediaWikiDir) {
-  return EXTENSIONS.filter(name => fs.existsSync(path.join(mediaWikiDir, 'extensions', name, 'extension.json')));
+  return [...EXTENSIONS, ...DOWNLOADED_EXTENSIONS].filter(name => fs.existsSync(path.join(mediaWikiDir, 'extensions', name, 'extension.json')));
 }
 
 // Content of HamichlolSettings.php for the MediaWiki tree in `mediaWikiDir`.
@@ -176,9 +190,17 @@ function buildSettings(mediaWikiDir) {
     '',
     '## Extensions bundled with MediaWiki that the Hamichlol site uses',
     'wfLoadExtensions( [',
-    ...loaded.map(name => `\t${phpString(name)},`),
+    ...loaded.filter(name => EXTENSIONS.includes(name)).map(name => `\t${phpString(name)},`),
     '] );',
     '',
+    ...(extensions.includes('TwoColConflict') ? [
+      DOWNLOADED_BLOCK_START,
+      '# The edit conflict screen in two columns, for every user (not a beta feature)',
+      "wfLoadExtension( 'TwoColConflict' );",
+      '$wgTwoColConflictBetaFeature = false;',
+      DOWNLOADED_BLOCK_END,
+      ''
+    ] : []),
     '## Namespaces as on the site, so imported titles land in the same namespace',
     '# The name of namespace 4 install.php derived from the site name stays an alias,',
     "# so links to the wiki's own project pages keep working",
@@ -207,6 +229,19 @@ function buildSettings(mediaWikiDir) {
     '# Off on the site too: {{#len:}} and the other string functions stay unparsed there',
     '$wgPFEnableStringFunctions = false;',
     '',
+    '## Resolving a conflict: the app posts the edit form with the field hamichlolResolve.',
+    '## No VisualEditor there: its switch would take the text box into an editor that saves',
+    '## over the current revision, without the three-way merge the form makes.',
+    "$wgHooks['VisualEditorBeforeEditor'][] = static function () {",
+    `\treturn !\\MediaWiki\\Context\\RequestContext::getMain()->getRequest()->getCheck( ${phpString(RESOLVE_FIELD)} );`,
+    '};',
+    '# The field goes on in the form, through the conflict screen to the save',
+    "$wgHooks['EditPage::showEditForm:fields'][] = static function ( $editPage, $output ) {",
+    `\tif ( $output->getRequest()->getCheck( ${phpString(RESOLVE_FIELD)} ) ) {`,
+    `\t\t$output->addHTML( \\MediaWiki\\Html\\Html::hidden( ${phpString(RESOLVE_FIELD)}, '1' ) );`,
+    '\t}',
+    '};',
+    '',
     '## Offline: nothing may wait for a service on the network',
     '$wgUseInstantCommons = false;',
     '$wgPingback = false;',
@@ -227,9 +262,23 @@ function buildSettings(mediaWikiDir) {
   return lines.join('\n');
 }
 
-// Fingerprint of a settings file's content, for SCHEMA_STAMP_FILE.
+// Whether the settings file in `mediaWikiDir`, as it is now, loads one of
+// DOWNLOADED_EXTENSIONS (for TwoColConflict: which conflict screen the wiki shows)
+function loadsDownloadedExtension(mediaWikiDir, name) {
+  const source = readIfExists(path.join(mediaWikiDir, SETTINGS_FILE));
+  return Boolean(source) && DOWNLOADED_EXTENSIONS.includes(name) && source.includes(`wfLoadExtension( ${phpString(name)} );`);
+}
+
+// Fingerprint of a settings file's content, for SCHEMA_STAMP_FILE: of what
+// may need update.php. The block of the downloaded extensions is left out:
+// TwoColConflict has no tables, and an optional download must never cost a
+// copy of the database and update.php at the next start, nor block
+// synchronisation when that update fails. The file is still rewritten with it.
 function settingsHash(content) {
-  return crypto.createHash('sha256').update(content).digest('hex');
+  const start = content.indexOf(DOWNLOADED_BLOCK_START);
+  const end = content.indexOf(DOWNLOADED_BLOCK_END);
+  const schemaPart = start !== -1 && end > start ? content.slice(0, start) + content.slice(end + `${DOWNLOADED_BLOCK_END}\n\n`.length) : content;
+  return crypto.createHash('sha256').update(schemaPart).digest('hex');
 }
 
 function readIfExists(file) {
@@ -499,15 +548,18 @@ module.exports = {
   SCHEMA_FAILURE_FILE,
   INCLUDE_MARKER,
   EXTENSIONS,
+  DOWNLOADED_EXTENSIONS,
   EXTRA_NAMESPACES,
   NAMESPACE_ALIASES,
   PROJECT_NAMESPACE,
   BUNDLED_PROGRAMS,
   availableExtensions,
   buildSettings,
+  loadsDownloadedExtension,
   addInclude,
   removeInclude,
   settingsHash,
+  RESOLVE_FIELD,
   makeProgramsExecutable,
   LUA_INTERPRETER_FILE,
   fixWindowsLuaLaunch,
