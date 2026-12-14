@@ -906,13 +906,15 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
       expect(first.html).to.match(/"wgAction":"submit"/);
       expect(first.html).not.to.include(VE_INIT);
       expect(uploadButton(first.html)).to.be.true;
+      expect(softwareOnly(first.html), first.html.slice(0, 3000)).to.be.true;
       return first;
     }
 
     // One page through the loop: `mine` the local edit, `theirs` the site's
     // newer revision. Resolves with the form that came back from "save".
     async function conflictOn(title, pageId, mine, theirs, options = {}) {
-      await importRevision(title, pageId, '2026-01-01T10:00:00Z', lines());
+      const ns = options.ns || 0;
+      await importRevision(title, pageId, '2026-01-01T10:00:00Z', lines(), ns);
       const base = (await topOf(title)).revid;
       const edit = await apiAs({ action: 'edit', title, text: mine, summary: 'עריכה מקומית', token: csrftoken });
       expect(edit.edit, JSON.stringify(edit)).to.include({ result: 'Success' });
@@ -923,7 +925,7 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
       Object.assign(kept.entries[title], { status: 'conflict', conflict: 'changedOnSite' });
       syncState.writeOutbox(dataDir, kept);
       // Its newer revision, imported: the page's current one here
-      const siteRev = await importRevision(title, pageId, '2030-01-01T10:00:00Z', theirs);
+      const siteRev = await importRevision(title, pageId, '2030-01-01T10:00:00Z', theirs, ns);
       const imported = await topOf(title);
       expect(imported.slots.main.content).to.equal(theirs);
       await outbox.scan();
@@ -1010,8 +1012,16 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
   const uploadButton = html => /<input[^>]*name=["']hamichlolUpload["']/.test(html);
   const says = (html, name) => html.includes(wikiSettings.RESOLVE_TEXTS[name].replace(/"/g, '&quot;')) || html.includes(wikiSettings.RESOLVE_TEXTS[name]) ||
     html.includes(wikiSettings.RESOLVE_TEXTS[name].replace(/"/g, '&#34;'));
-  // The address MediaWiki redirected to after a save: whether it carries the code
-  const carriesCode = answer => new URL(answer.location, 'http://127.0.0.1/').searchParams.get(wikiSettings.RESOLVE_UPLOADED_PARAM) === NONCE;
+  // The address MediaWiki redirected to after a save: what it carries for
+  // the app (the code and the revision saved), or null
+  const carried = answer => new URL(answer.location, 'http://127.0.0.1/').searchParams.get(wikiSettings.RESOLVE_UPLOADED_PARAM);
+  const carriesCode = answer => carried(answer) !== null;
+  // The page modules and styles of a page, as its HTML lists them
+  const pageModules = html => JSON.parse((/RLPAGEMODULES=(\[[^\]]*\])/.exec(html) || [null, '[]'])[1]);
+  // Only the software's own scripts and styles: no site script (MediaWiki:Common.js),
+  // gadget or user script, none to be loaded later (safemode), no site styles
+  const softwareOnly = html => !pageModules(html).some(name => name === 'site' || name === 'user' || name.startsWith('ext.gadget.')) &&
+    /modules=startup[^"]*safemode=1/.test(html) && !/modules=[^"]*site\.styles/.test(html);
 
   // The module that offers the switch to VisualEditor on a page
   const VE_INIT = 'ext.visualEditor.desktopArticleTarget.init';
@@ -1025,13 +1035,34 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
   }
 
   it('should resolve a conflict in the local edit page, and take the result for an edit on the site\'s revision', async function() {
-    const { submit, page, formOf, topOf, entryOf, lines, conflictOn, outbox, saveFrom } = await editPageKit();
+    const { submit, page, formOf, topOf, entryOf, lines, conflictOn, outbox, saveFrom, apiAs, csrftoken } = await editPageKit();
 
-    // A normal edit still offers VisualEditor, and has no second save button:
-    // only the app's form is kept off it
+    // A site script that would press "save and upload" as the page loads:
+    // never on the app's forms (softwareOnly, in firstPost), as on the login
+    // page; on a normal edit page it loads
+    const common = await apiAs({ action: 'edit', title: 'MediaWiki:Common.js', text: "$( function () { $( '#hamichlolUpload' ).trigger( 'click' ); } );", token: csrftoken });
+    expect(common.edit, JSON.stringify(common)).to.include({ result: 'Success' });
+    await apiAs({ action: 'edit', title: 'MediaWiki:Common.css', text: '#hamichlolUploadWidget { opacity: 0; }', token: csrftoken });
+    // A normal edit still offers VisualEditor, the site's script and styles,
+    // and has no second save button: only the app's form is kept off them
     const normal = await page({ title: 'עמוד ראשי', action: 'edit' });
     expect(normal).to.include(VE_INIT);
     expect(uploadButton(normal)).to.be.false;
+    expect(pageModules(normal)).to.include('site');
+    expect(softwareOnly(normal)).to.be.false;
+    // The local API says the hooks are there (the app asks before its first post)
+    const general = (await apiAs({ action: 'query', meta: 'siteinfo', siprop: 'general' }, 'GET')).query.general;
+    expect(general[wikiSettings.RESOLVE_HOOKS_FLAG]).to.equal(wikiSettings.RESOLVE_HOOKS_VERSION);
+    // Nor by a link: the app's form is a post with its code
+    const linked = await page({ title: 'עמוד ראשי', action: 'edit', hamichlolResolve: '1', hamichlolNonce: NONCE });
+    expect(linked).to.include(VE_INIT);
+    expect(uploadButton(linked)).to.be.false;
+    expect(softwareOnly(linked)).to.be.false;
+    expect(says(linked, 'merge')).to.be.false;
+    // Posted without a well-formed code: an ordinary form
+    const noCode = await submit('עמוד ראשי', { wpTextbox1: 'x', wpDiff: '1', hamichlolResolve: '1', hamichlolNonce: 'abc', wpUltimateParam: '1' });
+    expect(uploadButton(noCode.html)).to.be.false;
+    expect(says(noCode.html, 'merge')).to.be.false;
 
     // Overlapping: MediaWiki's conflict screen, as the answer to the first
     // post. Its upper box holds the site's text, the lower one the user's,
@@ -1043,6 +1074,8 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     expect(screen.fields.wpTextbox1.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה באתר'));
     expect(screen.fields.wpTextbox2.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה מקומית'));
     expect(screen.fields.editRevId).to.equal(String(overlap.imported.revid));
+    // The extension's and the core's own scripts still load there
+    expect(pageModules(overlap.first.html)).to.include('ext.wikiEditor');
     // "Save and upload" on a save that does not go through (the form posted
     // again on the old base: a conflict again): no redirect, no code
     const again = await saveFrom('פתרון חופף', overlap.first, { editRevId: String(overlap.base), wpTextbox1: lines(null, null, null, null, 'שורה ה מקומית') }, { upload: true });
@@ -1051,10 +1084,14 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     // Saved from the screen with "save and upload": the address after the
     // save carries the code
     const resolvedText = lines(null, null, null, null, 'שורה ה באתר ומקומית');
-    const resolved = await saveFrom('פתרון חופף', overlap.first, { wpTextbox1: resolvedText }, { upload: true });
+    // (and a field that asks MediaWiki to add the app's parameter to the
+    // address after the save, as a script could add: dropped)
+    const resolved = await saveFrom('פתרון חופף', overlap.first, { wpTextbox1: resolvedText, wpExtraQueryRedirect: `${wikiSettings.RESOLVE_UPLOADED_PARAM}=${NONCE}.1` }, { upload: true });
     expect(resolved.status, resolved.says()).to.equal(302);
-    expect(carriesCode(resolved), resolved.location).to.be.true;
     const top = await topOf('פתרון חופף');
+    // The code, and the revision that save made
+    expect(carried(resolved), resolved.location).to.equal(`${NONCE}.${top.revid}`);
+    expect(new URL(resolved.location, 'http://127.0.0.1/').searchParams.getAll(wikiSettings.RESOLVE_UPLOADED_PARAM)).to.have.lengthOf(1);
     expect(top.parentid).to.equal(overlap.imported.revid);
     expect(top.slots.main.content).to.equal(resolvedText);
     await outbox.scan();
@@ -1088,8 +1125,9 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     expect(says(apart.first.html, 'merge')).to.be.false;
     expect(held.fields.wpTextbox1.replace(/\n$/, '')).to.equal(lines('שורה א מקומית'));
     expect(held.fields.editRevId).to.equal(String(apart.base));
-    // Saved with "save": merged; no code after it
-    const merged = await saveFrom('פתרון ממוזג', apart.first);
+    // Saved with "save": merged; no code after it, even when the request asks
+    // MediaWiki to add it (wpExtraQueryRedirect, as a script on the form could)
+    const merged = await saveFrom('פתרון ממוזג', apart.first, { wpExtraQueryRedirect: `${wikiSettings.RESOLVE_UPLOADED_PARAM}=${NONCE}.1` });
     expect(merged.status, merged.says()).to.equal(302);
     expect(carriesCode(merged)).to.be.false;
     expect(merged.location).to.not.include(wikiSettings.RESOLVE_UPLOADED_PARAM);
@@ -1122,6 +1160,7 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     expect((await topOf(title)).revid).to.equal(current);
     expect(says(shown.html, 'overwrite'), shown.html.slice(0, 3000)).to.be.true;
     expect(uploadButton(shown.html)).to.be.true;
+    expect(softwareOnly(shown.html), shown.html.slice(0, 3000)).to.be.true;
     const form = formOf(shown.html);
     expect(form.fields).to.include({ hamichlolResolve: 'overwrite', hamichlolNonce: NONCE });
   });
@@ -1294,10 +1333,12 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     }
     expect(Object.keys(choice)).not.to.be.empty;
     // Saved with "save and upload": the code after the save
+    // The extension's own scripts load on its screen; the site's do not
+    expect(pageModules(saved.html).some(name => name.startsWith('ext.TwoColConflict'))).to.be.true;
     const resolved = await submit('פתרון בשני טורים', { ...screen.fields, ...choice, [wikiSettings.RESOLVE_UPLOAD_BUTTON]: wikiSettings.RESOLVE_UPLOAD_LABEL });
     expect(resolved.status, resolved.says()).to.equal(302);
-    expect(carriesCode(resolved), resolved.location).to.be.true;
     const top = await topOf('פתרון בשני טורים');
+    expect(carried(resolved), resolved.location).to.equal(`${NONCE}.${top.revid}`);
     expect(top.parentid).to.equal(imported.revid);
     expect(top.slots.main.content).to.equal(mine);
     await outbox.scan();
@@ -1314,6 +1355,15 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     expect(plain.status, plain.says()).to.equal(302);
     expect(carriesCode(plain)).to.be.false;
     expect((await topOf('ישנה מהאתר, בשני טורים')).slots.main.content).to.equal(theirs);
+
+    // A talk page: no "suggested resolution" ($wgTwoColConflictSuggestResolution
+    // off), so the extension leaves it to MediaWiki's screen, and the notice
+    // says that one
+    expect(settings).to.include('$wgTwoColConflictSuggestResolution = false;');
+    const talk = await conflictOn('שיחה:פתרון בדף שיחה', 96014, mine, theirs, { ns: 1 });
+    expect(talk.first.html).to.not.include('mw-twocolconflict-split-view');
+    expect(formOf(talk.first.html).conflict).to.be.true;
+    expect(says(talk.first.html, 'core'), talk.first.html.slice(0, 3000)).to.be.true;
   });
 
   it('should listen on the loopback interface only', async function() {

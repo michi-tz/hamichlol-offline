@@ -80,13 +80,21 @@ class WikiView {
   // `onNavigate(url)` when the main frame has gone to another page
   // `onRedirect(event)` when a load is redirected to another page of the wiki
   // (event.url; event.preventDefault() stops the load)
-  constructor({ onChange = () => {}, onNavigate = () => {}, onRedirect = () => {} } = {}) {
+  // `askToLeave()` when the page asks before it is left (its beforeunload: an
+  // edit page with changes not saved), whoever navigates; true lets it go
+  constructor({ onChange = () => {}, onNavigate = () => {}, onRedirect = () => {}, askToLeave = () => false } = {}) {
     this.window = null;
     this.view = null;
     this.port = null;
     this.onChange = onChange;
     this.onNavigate = onNavigate;
     this.onRedirect = onRedirect;
+    this.askToLeave = askToLeave;
+    // While a load of load() starts: the page it leaves was submitted already
+    this.leaving = false;
+    // The address the main frame's current load started at (the request a
+    // redirect answers: a form's action, say)
+    this.startedUrl = null;
     this.layout = this.layout.bind(this);
   }
 
@@ -143,6 +151,20 @@ class WikiView {
       }
     };
     contents.on('will-navigate', keepInside);
+    // Electron cancels a navigation the page's beforeunload objects to, with
+    // no question (MediaWiki's editWarning does on every edit page whose text
+    // was changed: the bar's buttons, links and the app's own loads did
+    // nothing there). Asked here as a browser would ask.
+    contents.on('did-start-navigation', event => {
+      if (this.view === view && event.isMainFrame && !event.isSameDocument) {
+        this.startedUrl = event.url;
+      }
+    });
+    contents.on('will-prevent-unload', event => {
+      if (this.view === view && (this.leaving || this.askToLeave())) {
+        event.preventDefault();
+      }
+    });
     contents.on('will-redirect', event => {
       if (!isWikiUrl(event.url, port)) {
         keepInside(event);
@@ -197,6 +219,7 @@ class WikiView {
     this.view = null;
     this.window = null;
     this.port = null;
+    this.startedUrl = null;
     if (window && !window.isDestroyed()) {
       window.removeListener('resize', this.layout);
       window.removeListener('enter-full-screen', this.layout);
@@ -238,38 +261,52 @@ class WikiView {
     });
   }
 
-  // The edit token of whoever uses the wiki in the view (logged in or not), as
-  // the local API gives it to the view's own session (its cookies). Never
-  // through the page, never in an address that is shown or kept, never
-  // logged: the errors do not say what came back.
-  async editToken() {
+  // What the app's edit form needs from the local wiki, as its API gives it to
+  // the view's own session (its cookies): { token, hooks }. token: the edit
+  // token of whoever uses the wiki in the view (logged in or not), or null.
+  // hooks: whether the hooks of a resolution are loaded (`flag` in siteinfo,
+  // at `version`). The token never goes through the page, never in an
+  // address that is shown or kept, and is never logged: the errors do not
+  // say what came back.
+  async resolveState(flag, version) {
     if (!this.view) {
       throw new Error('הוויקי אינו מוצג');
     }
-    const url = `${this.homeUrl()}api.php?${new URLSearchParams({ action: 'query', meta: 'tokens', type: 'csrf', format: 'json', formatversion: '2' })}`;
+    const url = `${this.homeUrl()}api.php?${new URLSearchParams({ action: 'query', meta: 'tokens|siteinfo', siprop: 'general', type: 'csrf', format: 'json', formatversion: '2' })}`;
     const response = await this.view.webContents.session.fetch(url, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(15000) });
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
-    let token;
+    let answer;
     try {
-      const answer = await response.json();
-      token = answer && answer.query && answer.query.tokens && answer.query.tokens.csrftoken;
+      answer = await response.json();
     } catch (error) {
       throw new Error('the answer is not JSON');
     }
+    const query = (answer && answer.query) || {};
+    const token = query.tokens && query.tokens.csrftoken;
+    const hooks = Boolean(query.general) && query.general[flag] === version;
     // MediaWiki's tokens end with "+\\"
-    if (typeof token !== 'string' || !token.endsWith('+\\') || token.length > 200) {
-      throw new Error('the answer has no edit token');
-    }
-    return token;
+    return { token: typeof token === 'string' && token.endsWith('+\\') && token.length <= 200 ? token : null, hooks };
   }
 
-  // Load `url`, a page of the local wiki
+  // Remove the service workers (and their caches) pages of the wiki left in
+  // the view's session: one could answer the app's form in the wiki's place
+  async clearServiceWorkers() {
+    if (this.view && this.view.webContents.session.clearStorageData) {
+      await this.view.webContents.session.clearStorageData({ storages: ['serviceworkers', 'cachestorage'] });
+    }
+  }
+
+  // Load `url`, a page of the local wiki, in place of the page a submitted
+  // form is leaving (see main.js, wikiRedirected): without asking
   load(url) {
     if (this.view && isWikiUrl(url, this.port)) {
+      this.leaving = true;
       // A load replaced by another one rejects; nothing waits for it
-      Promise.resolve(this.view.webContents.loadURL(url)).catch(() => {});
+      Promise.resolve(this.view.webContents.loadURL(url)).catch(() => {}).finally(() => {
+        this.leaving = false;
+      });
     }
   }
 

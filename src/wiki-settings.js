@@ -44,6 +44,14 @@ const RESOLVE_FIRST_FIELD = 'hamichlolResolveFirst';
 const RESOLVE_NONCE_FIELD = 'hamichlolNonce';
 const RESOLVE_UPLOAD_BUTTON = 'hamichlolUpload';
 const RESOLVE_UPLOADED_PARAM = 'hamichlolUploaded';
+// Answered by the local API's siteinfo (general) when the hooks below are
+// loaded: without them (the user switched the settings file off) the first
+// post must not be a save attempt, which nothing would hold back
+const RESOLVE_HOOKS_FLAG = 'hamichlolresolve';
+const RESOLVE_HOOKS_VERSION = 2;
+// The value of RESOLVE_UPLOADED_PARAM: the code, and the revision the save
+// made ("<code>.<revision>"), or the code alone when it made none (a null edit)
+const RESOLVE_UPLOADED_PATTERN = /^([0-9a-f]{32})(?:\.([1-9][0-9]{0,14}))?$/;
 
 // What the edit page says while a conflict is resolved (Hebrew, plain text).
 // The label of the second button, and what each button does
@@ -73,10 +81,14 @@ const RESOLVE_TEXTS = {
 // merge held back (RESOLVE_FIRST_FIELD). An overwrite shows the changes
 // (wpDiff, which needs no token). Without a token (none could be had),
 // MediaWiki shows the form back (session_fail_preview) and saves nothing.
-function resolveFormFields({ text, summary, editRevId, againstCurrent, token, nonce }) {
+// Where the hooks are not loaded (saveFirst false), a merge shows the changes
+// too: its save is then the user's own, from the form.
+function resolveFormFields({ text, summary, editRevId, againstCurrent, token, nonce, saveFirst = true }) {
   const fields = { wpTextbox1: text, wpSummary: summary, editRevId: String(editRevId) };
   if (againstCurrent) {
     Object.assign(fields, { wpDiff: '1', [RESOLVE_FIELD]: RESOLVE_OVERWRITE });
+  } else if (!saveFirst) {
+    Object.assign(fields, { wpDiff: '1', [RESOLVE_FIELD]: '1' });
   } else {
     Object.assign(fields, { wpSave: '1', [RESOLVE_FIELD]: '1', [RESOLVE_FIRST_FIELD]: '1' }, token ? { wpEditToken: token } : {});
   }
@@ -92,6 +104,27 @@ const escapeHtml = text => String(text).replace(/[&<>"']/g, char => `&#${char.ch
 // (see settingsHash)
 const DOWNLOADED_BLOCK_START = '## Not in the release archive: downloaded by the app (the owner\'s exception, 8 December 2026)';
 const DOWNLOADED_BLOCK_END = '## End of the downloaded extensions';
+// Around the hooks of a resolution (resolveHooks): no tables, and their
+// wording changes; see settingsHash
+const RESOLVE_BLOCK_START = '## Resolving a conflict in the local edit page (the app\'s hooks; no tables: see settingsHash in the app)';
+const RESOLVE_BLOCK_END = '## End of resolving a conflict';
+// What stood in the block's place before it was one (the app's commit
+// 8d8f433, 13 December 2026): the block is hashed as this text, so that a wiki
+// updated for those settings needs no update.php for these
+const RESOLVE_BLOCK_HASHED_AS = [
+  '## Resolving a conflict: the app posts the edit form with the field hamichlolResolve.',
+  '## No VisualEditor there: its switch would take the text box into an editor that saves',
+  '## over the current revision, without the three-way merge the form makes.',
+  "$wgHooks['VisualEditorBeforeEditor'][] = static function () {",
+  "\treturn !\\MediaWiki\\Context\\RequestContext::getMain()->getRequest()->getCheck( 'hamichlolResolve' );",
+  '};',
+  '# The field goes on in the form, through the conflict screen to the save',
+  "$wgHooks['EditPage::showEditForm:fields'][] = static function ( $editPage, $output ) {",
+  "\tif ( $output->getRequest()->getCheck( 'hamichlolResolve' ) ) {",
+  "\t\t$output->addHTML( \\MediaWiki\\Html\\Html::hidden( 'hamichlolResolve', '1' ) );",
+  '\t}',
+  '};'
+].join('\n');
 // Which settings file update.php last ran for, successfully
 const SCHEMA_STAMP_FILE = 'HamichlolSettings.schema.json';
 // Which settings file the update failed for, and since when the wiki runs
@@ -231,48 +264,76 @@ function availableExtensions(mediaWikiDir) {
 }
 
 // The hooks of a conflict resolved in the local edit page (main.js), active
-// only on requests that carry RESOLVE_FIELD. Checked against MediaWiki 1.46.2
-// and TwoColConflict REL1_46.
+// only on requests that are the app's: posted, with RESOLVE_FIELD and a
+// well-formed one-time code (a link, a GET, switches nothing on). Checked
+// against MediaWiki 1.46.2 and TwoColConflict REL1_46. Between
+// RESOLVE_BLOCK_START and RESOLVE_BLOCK_END (see settingsHash).
+//
+// The pages of the local wiki, and their scripts (MediaWiki:Common.js,
+// gadgets, user scripts: imported from the site or from a dump), are not
+// trusted with "save and upload": on the app's forms only the software's own
+// scripts and styles load (as on the login page), and the address after the
+// save is made here alone (wpExtraQueryRedirect, which MediaWiki appends to
+// it from the request, is dropped).
 function resolveHooks() {
   const field = phpString(RESOLVE_FIELD);
   const nonce = phpString(RESOLVE_NONCE_FIELD);
+  const upload = phpString(RESOLVE_UPLOAD_BUTTON);
   const request = '\\MediaWiki\\Context\\RequestContext::getMain()->getRequest()';
   const notice = name => phpString(escapeHtml(RESOLVE_TEXTS[name]));
   return [
-    '## Resolving a conflict: the app posts the edit form with the field hamichlolResolve.',
-    '## No VisualEditor there: its switch would take the text box into an editor that saves',
-    '## over the current revision, without the three-way merge the form makes.',
-    "$wgHooks['VisualEditorBeforeEditor'][] = static function () {",
-    `\treturn !${request}->getCheck( ${field} );`,
+    RESOLVE_BLOCK_START,
+    '# A request of the app: posted, with the field and its one-time code',
+    '$hamichlolResolving = static function ( $request ) {',
+    `\treturn $request->wasPosted() && $request->getCheck( ${field} )`,
+    `\t\t&& preg_match( '/^[0-9a-f]{32}$/D', (string)$request->getVal( ${nonce}, '' ) ) === 1;`,
     '};',
-    '# The kind of resolution and the app\'s one-time code go on in the form, through the',
-    '# conflict screen to the save (the field of the first post does not)',
-    "$wgHooks['EditPage::showEditForm:fields'][] = static function ( $editPage, $output ) {",
-    `\t$mode = $output->getRequest()->getVal( ${field} );`,
-    '\tif ( $mode === null ) {',
+    '# The app asks the local API whether these hooks are there',
+    "$wgHooks['APIQuerySiteInfoGeneralInfo'][] = static function ( $module, &$results ) {",
+    `\t$results[${phpString(RESOLVE_HOOKS_FLAG)}] = ${RESOLVE_HOOKS_VERSION};`,
+    '};',
+    '# No VisualEditor there: its switch would take the text box into an editor that saves',
+    '# over the current revision, without the three-way merge the form makes',
+    "$wgHooks['VisualEditorBeforeEditor'][] = static function () use ( $hamichlolResolving ) {",
+    `\treturn !$hamichlolResolving( ${request} );`,
+    '};',
+    '# The kind of resolution and the one-time code go on in the form, through the conflict',
+    '# screen to the save (the field of the first post does not)',
+    "$wgHooks['EditPage::showEditForm:fields'][] = static function ( $editPage, $output ) use ( $hamichlolResolving ) {",
+    '\tif ( !$hamichlolResolving( $output->getRequest() ) ) {',
     '\t\treturn;',
     '\t}',
-    `\t$output->addHTML( \\MediaWiki\\Html\\Html::hidden( ${field}, $mode === ${phpString(RESOLVE_OVERWRITE)} ? ${phpString(RESOLVE_OVERWRITE)} : '1' ) );`,
-    `\t$code = (string)$output->getRequest()->getVal( ${nonce}, '' );`,
-    "\tif ( preg_match( '/^[0-9a-f]{32}$/D', $code ) ) {",
-    `\t\t$output->addHTML( \\MediaWiki\\Html\\Html::hidden( ${nonce}, $code ) );`,
+    `\t$mode = $output->getRequest()->getVal( ${field} ) === ${phpString(RESOLVE_OVERWRITE)} ? ${phpString(RESOLVE_OVERWRITE)} : '1';`,
+    `\t$output->addHTML( \\MediaWiki\\Html\\Html::hidden( ${field}, $mode ) );`,
+    `\t$output->addHTML( \\MediaWiki\\Html\\Html::hidden( ${nonce}, $output->getRequest()->getVal( ${nonce} ) ) );`,
+    '};',
+    '# The address after the save is the app\'s alone: never extended from the request',
+    "$wgHooks['EditPage::attemptSave'][] = static function ( $editPage ) use ( $hamichlolResolving ) {",
+    '\t$request = $editPage->getContext()->getRequest();',
+    `\tif ( $hamichlolResolving( $request ) || str_contains( (string)$request->getVal( 'wpExtraQueryRedirect', '' ), ${phpString(RESOLVE_UPLOADED_PARAM)} ) ) {`,
+    "\t\t$request->unsetVal( 'wpExtraQueryRedirect' );",
     '\t}',
     '};',
     '# The first post is a save attempt. It runs only after a merge succeeded (no conflict),',
     '# and holds it back with a message: nothing is saved before the user saw it. The next',
     '# save, without the field, merges and saves.',
-    "$wgHooks['EditFilterMergedContent'][] = static function ( $context, $content, $status, $summary, $user, $minorEdit ) {",
-    `\tif ( !$context->getRequest()->getCheck( ${phpString(RESOLVE_FIRST_FIELD)} ) || !$context->getRequest()->getCheck( ${field} ) ) {`,
+    "$wgHooks['EditFilterMergedContent'][] = static function ( $context, $content, $status, $summary, $user, $minorEdit ) use ( $hamichlolResolving ) {",
+    `\tif ( !$context->getRequest()->getCheck( ${phpString(RESOLVE_FIRST_FIELD)} ) || !$hamichlolResolving( $context->getRequest() ) ) {`,
     '\t\treturn true;',
     '\t}',
     "\t$GLOBALS['hamichlolResolveHeld'] = true;",
     `\t$status->fatal( new \\MediaWiki\\Language\\RawMessage( ${phpString(RESOLVE_TEXTS.held)} ) );`,
     '\treturn false;',
     '};',
-    '# What the screen shows and what saving does, at its top (not with the message above)',
-    "$wgHooks['EditPage::showEditForm:initial'][] = static function ( $editPage, $output ) {",
-    `\t$mode = $output->getRequest()->getVal( ${field} );`,
-    "\tif ( $mode === null || !empty( $GLOBALS['hamichlolResolveHeld'] ) ) {",
+    '# Only the software\'s own scripts and styles on the app\'s forms; and what the screen',
+    '# shows and what saving does, at its top (not with the message above)',
+    "$wgHooks['EditPage::showEditForm:initial'][] = static function ( $editPage, $output ) use ( $hamichlolResolving ) {",
+    '\tif ( !$hamichlolResolving( $output->getRequest() ) ) {',
+    '\t\treturn;',
+    '\t}',
+    '\t$output->reduceAllowedModules( \\MediaWiki\\ResourceLoader\\Module::TYPE_SCRIPTS, \\MediaWiki\\ResourceLoader\\Module::ORIGIN_CORE_INDIVIDUAL );',
+    '\t$output->reduceAllowedModules( \\MediaWiki\\ResourceLoader\\Module::TYPE_STYLES, \\MediaWiki\\ResourceLoader\\Module::ORIGIN_CORE_INDIVIDUAL );',
+    "\tif ( !empty( $GLOBALS['hamichlolResolveHeld'] ) ) {",
     '\t\treturn;',
     '\t}',
     '\tif ( $editPage->isConflict ) {',
@@ -281,19 +342,19 @@ function resolveHooks() {
     '\t\t\t\t->shouldTwoColConflictBeShown( $editPage->getContext()->getUser(), $editPage->getTitle() );',
     `\t\t$text = $twoColumns ? ${notice('twoColumns')} : ${notice('core')};`,
     '\t} else {',
-    `\t\t$text = $mode === ${phpString(RESOLVE_OVERWRITE)} ? ${notice('overwrite')} : ${notice('merge')};`,
+    `\t\t$text = $output->getRequest()->getVal( ${field} ) === ${phpString(RESOLVE_OVERWRITE)} ? ${notice('overwrite')} : ${notice('merge')};`,
     '\t}',
     "\t$editPage->editFormPageTop .= \\MediaWiki\\Html\\Html::noticeBox( $text, 'hamichlol-resolve-notice' );",
     '};',
     '# A second button next to "save": saves the same, and the app then uploads the edit',
-    "$wgHooks['EditPageBeforeEditButtons'][] = static function ( $editPage, &$buttons, &$tabindex ) {",
-    `\tif ( !$editPage->getContext()->getRequest()->getCheck( ${field} ) || !isset( $buttons['save'] ) ) {`,
+    "$wgHooks['EditPageBeforeEditButtons'][] = static function ( $editPage, &$buttons, &$tabindex ) use ( $hamichlolResolving ) {",
+    "\tif ( !$hamichlolResolving( $editPage->getContext()->getRequest() ) || !isset( $buttons['save'] ) ) {",
     '\t\treturn;',
     '\t}',
-    '\t$upload = new \\OOUI\\ButtonInputWidget( [',
-    `\t\t'name' => ${phpString(RESOLVE_UPLOAD_BUTTON)},`,
+    '\t$button = new \\OOUI\\ButtonInputWidget( [',
+    `\t\t'name' => ${upload},`,
     `\t\t'id' => ${phpString(`${RESOLVE_UPLOAD_BUTTON}Widget`)},`,
-    `\t\t'inputId' => ${phpString(RESOLVE_UPLOAD_BUTTON)},`,
+    `\t\t'inputId' => ${upload},`,
     "\t\t'useInputTag' => true,",
     "\t\t'type' => 'submit',",
     "\t\t'flags' => [ 'progressive' ],",
@@ -301,25 +362,37 @@ function resolveHooks() {
     "\t\t'tabIndex' => ++$tabindex,",
     '\t] );',
     '\t$ordered = [];',
-    '\tforeach ( $buttons as $key => $button ) {',
-    '\t\t$ordered[$key] = $button;',
+    '\tforeach ( $buttons as $key => $value ) {',
+    '\t\t$ordered[$key] = $value;',
     "\t\tif ( $key === 'save' ) {",
-    `\t\t\t$ordered[${phpString(RESOLVE_UPLOAD_BUTTON)}] = $upload;`,
+    `\t\t\t$ordered[${upload}] = $button;`,
     '\t\t}',
     '\t}',
     '\t$buttons = $ordered;',
     '};',
-    '# Saved with that button: the address MediaWiki goes to after the save carries the',
-    '# one-time code (only after a successful save of an existing page, AS_SUCCESS_UPDATE)',
-    "$wgHooks['ArticleUpdateBeforeRedirect'][] = static function ( $article, &$sectionanchor, &$extraq ) {",
+    '# The revision a save with that button made (none for a null edit)',
+    "$wgHooks['RevisionFromEditComplete'][] = static function ( $wikiPage, $revisionRecord ) use ( $hamichlolResolving ) {",
     `\t$request = ${request};`,
-    `\t$code = (string)$request->getVal( ${nonce}, '' );`,
-    `\tif ( $request->wasPosted() && $request->getCheck( ${field} ) && $request->getCheck( ${phpString(RESOLVE_UPLOAD_BUTTON)} )`,
-    "\t\t&& preg_match( '/^[0-9a-f]{32}$/D', $code )",
-    '\t) {',
-    `\t\t$extraq .= ( $extraq === '' ? '' : '&' ) . ${phpString(`${RESOLVE_UPLOADED_PARAM}=`)} . $code;`,
+    `\tif ( $hamichlolResolving( $request ) && $request->getCheck( ${upload} ) ) {`,
+    "\t\t$GLOBALS['hamichlolSavedRevision'] = $revisionRecord->getId();",
     '\t}',
-    '};'
+    '};',
+    '# Saved with that button: the address MediaWiki goes to after the save carries the',
+    '# one-time code and the revision saved (only after a successful save of an existing',
+    '# page, AS_SUCCESS_UPDATE)',
+    "$wgHooks['ArticleUpdateBeforeRedirect'][] = static function ( $article, &$sectionanchor, &$extraq ) use ( $hamichlolResolving ) {",
+    `\t$request = ${request};`,
+    `\tif ( !$hamichlolResolving( $request ) || !$request->getCheck( ${upload} ) ) {`,
+    '\t\treturn;',
+    '\t}',
+    `\t$value = $request->getVal( ${nonce} );`,
+    "\tif ( !empty( $GLOBALS['hamichlolSavedRevision'] ) ) {",
+    "\t\t$value .= '.' . (int)$GLOBALS['hamichlolSavedRevision'];",
+    '\t}',
+    `\t$extraq .= ( $extraq === '' ? '' : '&' ) . ${phpString(`${RESOLVE_UPLOADED_PARAM}=`)} . $value;`,
+    '};',
+    'unset( $hamichlolResolving );',
+    RESOLVE_BLOCK_END
   ];
 }
 
@@ -348,6 +421,9 @@ function buildSettings(mediaWikiDir) {
       '# The edit conflict screen in two columns, for every user (not a beta feature)',
       "wfLoadExtension( 'TwoColConflict' );",
       '$wgTwoColConflictBetaFeature = false;',
+      '# No "suggested resolution" on talk and project pages: the app\'s notice describes the',
+      '# two-column screen (shouldTwoColConflictBeShown is false there now: the core screen)',
+      '$wgTwoColConflictSuggestResolution = false;',
       DOWNLOADED_BLOCK_END,
       ''
     ] : []),
@@ -413,10 +489,23 @@ function loadsDownloadedExtension(mediaWikiDir, name) {
 // TwoColConflict has no tables, and an optional download must never cost a
 // copy of the database and update.php at the next start, nor block
 // synchronisation when that update fails. The file is still rewritten with it.
+//
+// The hooks of a resolution (RESOLVE_BLOCK_START) add no tables either, and
+// their wording changes: the block is hashed as a fixed text, the lines that
+// stood in its place before it was a block (RESOLVE_BLOCK_HASHED_AS), so the
+// settings of 8d8f433 and these hash the same.
 function settingsHash(content) {
-  const start = content.indexOf(DOWNLOADED_BLOCK_START);
-  const end = content.indexOf(DOWNLOADED_BLOCK_END);
-  const schemaPart = start !== -1 && end > start ? content.slice(0, start) + content.slice(end + `${DOWNLOADED_BLOCK_END}\n\n`.length) : content;
+  let schemaPart = content;
+  const start = schemaPart.indexOf(DOWNLOADED_BLOCK_START);
+  const end = schemaPart.indexOf(DOWNLOADED_BLOCK_END);
+  if (start !== -1 && end > start) {
+    schemaPart = schemaPart.slice(0, start) + schemaPart.slice(end + `${DOWNLOADED_BLOCK_END}\n\n`.length);
+  }
+  const resolveStart = schemaPart.indexOf(RESOLVE_BLOCK_START);
+  const resolveEnd = schemaPart.indexOf(RESOLVE_BLOCK_END);
+  if (resolveStart !== -1 && resolveEnd > resolveStart) {
+    schemaPart = schemaPart.slice(0, resolveStart) + RESOLVE_BLOCK_HASHED_AS + schemaPart.slice(resolveEnd + RESOLVE_BLOCK_END.length);
+  }
   return crypto.createHash('sha256').update(schemaPart).digest('hex');
 }
 
@@ -704,6 +793,9 @@ module.exports = {
   RESOLVE_NONCE_FIELD,
   RESOLVE_UPLOAD_BUTTON,
   RESOLVE_UPLOADED_PARAM,
+  RESOLVE_UPLOADED_PATTERN,
+  RESOLVE_HOOKS_FLAG,
+  RESOLVE_HOOKS_VERSION,
   RESOLVE_UPLOAD_LABEL,
   RESOLVE_TEXTS,
   UNICODE_CHECK,

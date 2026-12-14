@@ -31,7 +31,11 @@
 //                                 describing how it was started, but for the
 //                                 local API's requests of outbox.js
 //                                 (api.php: meta=siteinfo, the namespaces;
-//                                 meta=tokens, an anonymous edit token;
+//                                 meta=tokens, the edit token of the
+//                                 browser's session (a cookie set on the
+//                                 first request), with siteinfo's
+//                                 general.hamichlolresolve (the hooks of a
+//                                 resolution: not with noResolveHooks);
 //                                 prop=revisions with revids, a revision's text;
 //                                 with titles, a page's current revision;
 //                                 action=compare, a diff's table rows),
@@ -152,16 +156,29 @@ function outboxRows(sql) {
 }
 
 // The local API's answers outbox.js asks for, or null for any other request
-function localApi(url) {
+// The session of a request (the cookie of the web server), and the edit
+// token of that session, as MediaWiki's: hexadecimal digits and "+\\"
+const SESSION_COOKIE = 'fakewiki_session';
+function sessionOf(request) {
+  const found = new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([0-9a-f]{32})`).exec(request.headers.cookie || '');
+  return found ? found[1] : null;
+}
+const tokenOf = session => `${session}+\\`;
+
+function localApi(url, session) {
   if (url.pathname !== '/api.php') {
     return null;
   }
   const params = url.searchParams;
   const wiki = readWiki();
   const names = { ...NAMESPACES, ...(wiki.namespaces || {}) };
-  if (params.get('meta') === 'tokens') {
-    // An anonymous user's edit token, as MediaWiki gives it
-    return { batchcomplete: true, query: { tokens: { csrftoken: '+\\' } } };
+  const meta = String(params.get('meta') || '').split('|');
+  if (meta.includes('tokens')) {
+    // The session's edit token, and whether the hooks of a resolution are there
+    return {
+      batchcomplete: true,
+      query: { tokens: { csrftoken: tokenOf(session) }, ...(meta.includes('siteinfo') ? { general: { sitename: 'Test Wiki', ...(wiki.noResolveHooks ? {} : { hamichlolresolve: 2 }) } } : {}) }
+    };
   }
   if (params.get('meta') === 'siteinfo') {
     return { batchcomplete: true, query: { namespaces: Object.fromEntries(Object.entries(names).map(([id, name]) => [id, { id: Number(id), name }])) } };
@@ -285,22 +302,24 @@ function editInWiki(title, text, summary) {
 
 // What a save from the edit page does to the wiki in $FAKE_PHP_WIKI: the
 // text becomes the page's new current revision, made here
+// Returns the revision made, or null
 function saveInWiki(title, text, summary) {
   const file = process.env.FAKE_PHP_WIKI;
   if (!file || !fs.existsSync(file)) {
-    return;
+    return null;
   }
   const wiki = JSON.parse(fs.readFileSync(file, 'utf8'));
   const names = { ...NAMESPACES, ...(wiki.namespaces || {}) };
   const page = wiki.pages.find(entry => fullTitle(names, entry) === title.replace(/_/g, ' '));
   if (!page) {
-    return;
+    return null;
   }
   const id = Math.max(0, ...wiki.revisions.map(revision => revision.id)) + 1;
   const timestamp = new Date().toISOString().replace(/[-:TZ]|\.\d+/g, '');
   wiki.revisions.push({ id, page: page.id, parent: page.latest, timestamp, local: true, user: 'WikiAdmin', comment: summary, text });
   page.latest = id;
   fs.writeFileSync(file, JSON.stringify(wiki));
+  return id;
 }
 
 // What importDump.php does to the wiki in $FAKE_PHP_WIKI, if there is one:
@@ -499,11 +518,13 @@ if (args[0] === '-r') {
         const form = new URLSearchParams(body);
         const title = address.searchParams.get('title');
         const nonce = /^[0-9a-f]{32}$/.test(form.get('hamichlolNonce') || '') ? form.get('hamichlolNonce') : null;
-        if (!form.has('wpDiff') && !form.has('wpPreview') && form.get('wpEditToken') === '+\\' && !form.has('hamichlolResolveFirst')) {
+        const session = sessionOf(request);
+        if (!form.has('wpDiff') && !form.has('wpPreview') && session && form.get('wpEditToken') === tokenOf(session) && !form.has('hamichlolResolveFirst')) {
           // Line ends as MediaWiki keeps them (a browser sends \r\n)
-          saveInWiki(title, (form.get('wpTextbox1') || '').replace(/\r\n/g, '\n'), form.get('wpSummary') || '');
-          const uploaded = form.has('hamichlolResolve') && form.has('hamichlolUpload') && nonce ? `&hamichlolUploaded=${nonce}` : '';
-          response.writeHead(302, { Location: `/index.php?${new URLSearchParams({ title })}${uploaded}` });
+          const saved = saveInWiki(title, (form.get('wpTextbox1') || '').replace(/\r\n/g, '\n'), form.get('wpSummary') || '');
+          const uploaded = form.has('hamichlolResolve') && form.has('hamichlolUpload') && nonce ? `&hamichlolUploaded=${nonce}${saved ? `.${saved}` : ''}` : '';
+          // An absolute address, as MediaWiki's
+          response.writeHead(302, { Location: `http://${request.headers.host}/index.php?${new URLSearchParams({ title })}${uploaded}` });
           response.end();
           return;
         }
@@ -512,11 +533,18 @@ if (args[0] === '-r') {
         response.end(`<!DOCTYPE html><html dir="rtl" lang="he"><head><meta charset="utf-8"><title>עריכת הדף "${escapeHtml(title)}"</title></head>
 <body style="font-family: Arial; padding: 16px"><h1>עריכת הדף "${escapeHtml(title)}"</h1>
 <form id="editform" method="post" action="/index.php?title=${encodeURIComponent(title)}&amp;action=submit">
-${hidden('editRevId', form.get('editRevId'))}${hidden('wpEditToken', '+\\')}${hidden('wpUnicodeCheck', form.get('wpUnicodeCheck'))}${hidden('hamichlolResolve', form.get('hamichlolResolve'))}${hidden('hamichlolNonce', nonce)}<input name="wpSummary" value="${escapeHtml(form.get('wpSummary'))}">
+${hidden('editRevId', form.get('editRevId'))}${hidden('wpEditToken', session ? tokenOf(session) : '+\\')}${hidden('wpUnicodeCheck', form.get('wpUnicodeCheck'))}${hidden('hamichlolResolve', form.get('hamichlolResolve'))}${hidden('hamichlolNonce', nonce)}<input name="wpSummary" value="${escapeHtml(form.get('wpSummary'))}">
 <textarea id="wpTextbox1" name="wpTextbox1" rows="10" cols="60">${escapeHtml(form.get('wpTextbox1'))}</textarea>
 <input type="submit" id="wpSave" name="wpSave" value="שמירה">
 ${form.has('hamichlolResolve') ? '<input type="submit" id="hamichlolUpload" name="hamichlolUpload" value="שמירה והעלאה לאתר">' : ''}
-<input type="hidden" name="wpUltimateParam" value="1"></form></body></html>`);
+<input type="hidden" name="wpUltimateParam" value="1"></form>
+<script>
+// As MediaWiki's editWarning: once the text was changed, leaving asks (until the form is sent)
+document.getElementById('wpTextbox1').addEventListener('input', () => {
+  window.onbeforeunload = event => { event.preventDefault(); event.returnValue = ''; return ''; };
+});
+document.getElementById('editform').addEventListener('submit', () => { window.onbeforeunload = null; });
+</script></body></html>`);
       });
       return;
     }
@@ -542,7 +570,12 @@ ${form.has('hamichlolResolve') ? '<input type="submit" id="hamichlolUpload" name
       return;
     }
     response.setHeader('Content-Type', 'application/json');
-    const answer = localApi(new URL(request.url, 'http://127.0.0.1'));
+    let session = sessionOf(request);
+    if (!session) {
+      session = require('crypto').randomBytes(16).toString('hex');
+      response.setHeader('Set-Cookie', `${SESSION_COOKIE}=${session}; Path=/; HttpOnly`);
+    }
+    const answer = localApi(new URL(request.url, 'http://127.0.0.1'), session);
     if (answer) {
       response.end(JSON.stringify(answer));
       return;

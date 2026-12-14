@@ -76,13 +76,32 @@ const wikiView = new WikiView({
     sendToPage('wiki-changed', wikiInfo());
   },
   onNavigate: url => resolutionNavigated(url),
-  onRedirect: event => wikiRedirected(event)
+  onRedirect: event => wikiRedirected(event),
+  askToLeave: () => askToLeaveWikiPage()
 });
+
+// The wiki's page asks before it is left (an edit page with changes not
+// saved): asked as a browser would, over the window. True: leave.
+function askToLeaveWikiPage() {
+  const options = {
+    type: 'question',
+    title: 'יציאה מהדף',
+    message: 'לצאת מהדף בלי לשמור?',
+    detail: 'השינויים שלא נשמרו בדף הזה יאבדו.',
+    buttons: ['לצאת בלי לשמור', 'להישאר בדף'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true
+  };
+  const answer = mainWindow && !mainWindow.isDestroyed() ? dialog.showMessageBoxSync(mainWindow, options) : dialog.showMessageBoxSync(options);
+  return answer === 0;
+}
 
 // A conflict being resolved in the wiki's own edit page (see
 // resolveFromScreen): { title, localRev (of the conflict), againstCurrent,
 // siteCopy, seenForm, nonce (the one-time code of its form, until used),
-// upload (saved with the button that also uploads) }, or null
+// upload (saved with the button that also uploads), savedRev (the revision
+// that save made, as the wiki's redirect said; null for none) }, or null
 let resolving = null;
 
 // What the bar says while a conflict is resolved. The edit page itself says
@@ -137,13 +156,19 @@ function resolutionNavigated(url) {
 }
 
 // A redirect of the wiki view. MediaWiki's redirect after a save made with
-// "save and upload" carries the resolution's one-time code
-// (wikiSettings.RESOLVE_UPLOADED_PARAM). Such an address is never followed:
-// the page is loaded without it, so the code stays out of the history and the
-// address. The code counts once, only while that title is resolved, only from
-// its edit page, and only if it is the one sent with its form; whether the
-// edit is uploaded is then up to the scan (afterResolution).
+// "save and upload" carries the resolution's one-time code and the revision
+// the save made (wikiSettings.RESOLVE_UPLOADED_PARAM). Such an address is
+// never followed: the page is loaded without it, so the code stays out of
+// the history and the address. The code counts once, only while that title
+// is resolved, only from its edit page, and only if it is the one sent with
+// its form, posted to its edit page; whether the edit is uploaded is then up
+// to the scan (afterResolution). Saved from an edit page with a code that does not count
+// (an old form, opened again with "back"), the screen says nothing went up.
 function wikiRedirected(event) {
+  // A frame's redirect is the frame's own
+  if (event.isMainFrame === false) {
+    return;
+  }
   let target;
   try {
     target = new URL(event.url);
@@ -153,15 +178,38 @@ function wikiRedirected(event) {
   if (!target.searchParams.has(wikiSettings.RESOLVE_UPLOADED_PARAM)) {
     return;
   }
-  const code = target.searchParams.get(wikiSettings.RESOLVE_UPLOADED_PARAM);
+  const found = wikiSettings.RESOLVE_UPLOADED_PATTERN.exec(target.searchParams.get(wikiSettings.RESOLVE_UPLOADED_PARAM) || '');
   target.searchParams.delete(wikiSettings.RESOLVE_UPLOADED_PARAM);
   event.preventDefault();
-  if (resolving && resolving.nonce && code === resolving.nonce && event.isMainFrame !== false &&
-    wikiView.webContents && isEditFormOf(wikiView.webContents.getURL(), resolving.title)) {
+  // The request MediaWiki redirected: a form posted to the edit page (not
+  // what the view shows, which a page can change within itself)
+  const from = wikiView.startedUrl || '';
+  if (found && resolving && resolving.nonce && found[1] === resolving.nonce && isEditFormOf(from, resolving.title)) {
     resolving.nonce = null;
     resolving.upload = true;
+    resolving.savedRev = found[2] ? Number(found[2]) : null;
+  } else if (found && isEditForm(from)) {
+    showNotUploaded('הטופס שממנו נשמר אינו של פתרון ההתנגשות שמתבצע עכשיו (למשל טופס ישן שנפתח שוב בכפתור "הקודם")');
   }
   wikiView.load(target.href);
+}
+
+// Whether `url` is an edit page of the wiki, as a submitted form
+function isEditForm(url) {
+  try {
+    return new URL(url).searchParams.get('action') === 'submit';
+  } catch (error) {
+    return false;
+  }
+}
+
+// Saved with "save and upload", and not uploaded: the screen says why
+const NOT_UPLOADED = 'נשמר בוויקי המקומי, לא הועלה';
+function showNotUploaded(reason) {
+  outboxScreen.results = null;
+  outboxScreen.error = `${NOT_UPLOADED}: ${reason}`;
+  openOutbox();
+  sendOutbox();
 }
 
 function endResolution() {
@@ -182,26 +230,54 @@ function endResolution() {
 // an upload from the screen but no question (the button said it), and the
 // screen shows how it went. Planner's decision after the owner's wet test
 // and the owner's decision, 14 December 2026.
+//
+// What goes up is the revision that save made (savedRev), never another one:
+// when the edit of the title is not at it (edited again, still a conflict),
+// nothing goes up and the screen says why. "Save and upload" never ends with
+// nothing said.
 async function afterResolution(ended) {
-  await outbox.scan();
-  const entry = outbox.getStatus().entries.find(item => item.title === ended.title);
-  if (!entry || !entry.uploadable || entry.localRev === ended.localRev) {
+  let entry;
+  try {
+    await outbox.scan();
+    entry = outbox.getStatus().entries.find(item => item.title === ended.title);
+  } catch (error) {
+    console.error('Looking for local edits failed:', error.message);
+    if (ended.upload) {
+      showNotUploaded(`החיפוש של העריכות המקומיות נכשל (${error.message})`);
+    }
     return;
   }
   if (!mainWindow || mainWindow.isDestroyed() || !getStatus().running) {
     return;
   }
   if (!ended.upload) {
-    openOutbox();
+    if (entry && entry.uploadable && entry.localRev !== ended.localRev) {
+      openOutbox();
+    }
+    return;
+  }
+  if (!ended.savedRev) {
+    showNotUploaded('השמירה לא יצרה גרסה חדשה של הדף');
+    return;
+  }
+  if (!entry) {
+    showNotUploaded('אין בדף הזה עריכה מקומית שממתינה להעלאה');
+    return;
+  }
+  if (!entry.uploadable) {
+    showNotUploaded('העריכה עדיין בהתנגשות');
+    return;
+  }
+  if (entry.localRev !== ended.savedRev) {
+    showNotUploaded('הגרסה האחרונה של הדף אינה הגרסה שנשמרה בטופס: הדף נערך שוב מאז');
     return;
   }
   // Taken before the screen opens: its opening imports nothing meanwhile
-  const started = uploadFromScreen([{ title: entry.title, localRev: entry.localRev }], { confirm: false });
+  const started = uploadFromScreen([{ title: entry.title, localRev: ended.savedRev }], { confirm: false });
   openOutbox();
   const outcome = await started;
   if (!outcome.success) {
-    outboxScreen.error = outcome.error;
-    sendOutbox();
+    showNotUploaded(outcome.error);
   }
 }
 
@@ -866,15 +942,27 @@ async function resolveFromScreen(value) {
     return { success: false, error: 'הוויקי אינו מוצג' };
   }
   const now = outbox.getStatus().entries.find(item => item.title === title);
-  // The user's edit token, as the edit page would have it. Without one the
-  // form comes back unsaved (MediaWiki's session_fail_preview), with a token
-  let token = null;
+  // The user's edit token, as the edit page would have it, and whether the
+  // hooks that hold a merge back are there (the user may have switched the
+  // app's settings off): without them the first post shows the changes, as
+  // an overwrite does. Without a token the form comes back unsaved
+  // (MediaWiki's session_fail_preview), with a token
+  let state = { token: null, hooks: false };
   if (!prepared.againstCurrent) {
     try {
-      token = await wikiView.editToken();
+      state = await wikiView.resolveState(wikiSettings.RESOLVE_HOOKS_FLAG, wikiSettings.RESOLVE_HOOKS_VERSION);
     } catch (error) {
-      console.error('Could not get an edit token from the local wiki:', error.message);
+      console.error('Could not ask the local wiki for an edit token:', error.message);
     }
+    if (!state.hooks) {
+      console.error('The hooks of a resolution are not loaded in the local wiki: its form shows the changes first');
+    }
+  }
+  // A service worker a page of the wiki left could answer the form instead
+  try {
+    await wikiView.clearServiceWorkers();
+  } catch (error) {
+    return { success: false, error: `לא הצלחתי להכין את טופס העריכה: ${error.message}` };
   }
   closeOutbox({ refocus: false });
   const current = {
@@ -884,8 +972,12 @@ async function resolveFromScreen(value) {
     siteCopy: Boolean(prepared.siteCopy),
     seenForm: false,
     nonce: crypto.randomBytes(16).toString('hex'),
-    upload: false
+    upload: false,
+    savedRev: null
   };
+  // The resolution whose form is shown, if any: it goes on if this one's
+  // form does not open (its page would not be left, say)
+  const previous = resolving;
   resolving = current;
   sendToPage('wiki-changed', wikiInfo());
   try {
@@ -894,13 +986,19 @@ async function resolveFromScreen(value) {
       summary: prepared.summary,
       editRevId: prepared.editRevId,
       againstCurrent: prepared.againstCurrent,
-      token,
+      token: state.token,
+      saveFirst: state.hooks,
       nonce: current.nonce
     }));
   } catch (error) {
     if (resolving === current) {
-      resolving = null;
+      resolving = previous && wikiView.webContents && isEditFormOf(wikiView.webContents.getURL(), previous.title) ? previous : null;
       sendToPage('wiki-changed', wikiInfo());
+    }
+    // Not left (the user stayed on a page with changes not saved), or another
+    // load took its place
+    if (error.code === 'ERR_ABORTED') {
+      return { success: false, error: 'טופס העריכה לא נפתח: הדף שמוצג בוויקי נשאר פתוח' };
     }
     return { success: false, error: `לא הצלחתי לפתוח את טופס העריכה: ${error.message}` };
   }

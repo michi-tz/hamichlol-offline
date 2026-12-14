@@ -553,6 +553,14 @@ describe('Application window (dev mode)', function() {
           global.messages.push(args[args.length - 1]);
           return { response: 0 };
         };
+        // The questions asked at once (leaving a page with changes), and
+        // what they answer, in turn (the second button when none is left)
+        global.syncMessages = [];
+        global.syncAnswers = [];
+        dialog.showMessageBoxSync = (...args) => {
+          global.syncMessages.push(args[args.length - 1]);
+          return global.syncAnswers.length ? global.syncAnswers.shift() : 1;
+        };
         shell.openExternal = async url => {
           if (url.includes('/oauth2/authorize')) {
             const target = new URL(url);
@@ -1055,7 +1063,10 @@ describe('Application window (dev mode)', function() {
     // site it was made on is not known: its record names another time), and
     // a newer revision on the site; resolved in the edit page, saved there
     // with one of its two buttons
-    async function resolveExperiments(button) {
+    // The experiments page resolved in the edit page, up to its form:
+    // { code (the form's one-time code), wiki(script) (the view's address,
+    // history and the script's result) }
+    async function openResolveForm() {
       fs.writeFileSync(path.join(dataDir, 'sync-pages.json'), JSON.stringify({
         'ירושלים': { rev: 5000, timestamp: '2026-11-01T10:00:00Z' },
         [EXPERIMENTS]: { rev: 7000, timestamp: '2026-11-02T11:00:00Z' },
@@ -1094,6 +1105,13 @@ describe('Application window (dev mode)', function() {
       await page.waitForSelector('#wikiNotice', { state: 'visible' });
       expect(await page.textContent('#wikiNoticeText')).to.equal('פתרון התנגשות בוויקי המקומי. מה לעשות, ומה עושה כל אחד משני כפתורי השמירה, כתוב בראש הדף');
       expect(site.edits).to.deep.equal([]);
+      return { code: shown.result, wiki };
+    }
+
+    // The same, then saved with `button`: the screen of the edits waiting
+    // to be uploaded opens again
+    async function resolveExperiments(button) {
+      const { code, wiki } = await openResolveForm();
       await wiki(`document.getElementById('${button}').click()`);
       // The screen of the edits waiting to be uploaded, again
       for (let i = 0; i < 150 && !(await screenInfo()); i++) {
@@ -1101,8 +1119,66 @@ describe('Application window (dev mode)', function() {
       }
       expect(await screenInfo()).to.not.be.null;
       await page.waitForSelector('#wikiNotice', { state: 'hidden' });
-      return { code: shown.result, wiki, screen: await panelPage('outbox.html') };
+      return { code, wiki, screen: await panelPage('outbox.html') };
     }
+
+    // Typed into the edit page's text box, as the user types (real input
+    // events: the page may then ask before it is left)
+    async function typeInWiki(text) {
+      await app.evaluate(async ({ BrowserWindow, WebContentsView }, typed) => {
+        const view = BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
+          child.webContents.getURL().startsWith('http://127.0.0.1:'));
+        view.webContents.focus();
+        await view.webContents.executeJavaScript("document.getElementById('wpTextbox1').focus(); document.getElementById('wpTextbox1').setSelectionRange(0, 0)");
+        // A key pressed (not a character alone) gives the page the user's
+        // activation, which a beforeunload question needs
+        for (const keyCode of typed) {
+          view.webContents.sendInputEvent({ type: 'keyDown', keyCode });
+          view.webContents.sendInputEvent({ type: 'char', keyCode });
+          view.webContents.sendInputEvent({ type: 'keyUp', keyCode });
+        }
+        await new Promise(resolve => setTimeout(resolve, 300));
+      }, text);
+    }
+
+    it('should ask before the bar leaves an edit page whose text was changed, and leave only when told to', async function() {
+      const { wiki } = await openResolveForm();
+      await typeInWiki('שינוי ');
+      expect((await wiki("document.getElementById('wpTextbox1').value")).result).to.match(/^שינוי /);
+      // Stay: the form stays, and so does the resolution
+      await page.click('#wikiHomeBtn');
+      for (let i = 0; i < 50 && (await app.evaluate(() => global.syncMessages.length)) === 0; i++) {
+        await page.waitForTimeout(100);
+      }
+      await page.waitForTimeout(500);
+      expect((await app.evaluate(() => global.syncMessages)).map(message => message.message)).to.deep.equal(['לצאת מהדף בלי לשמור?']);
+      expect((await wiki()).url).to.match(/action=submit$/);
+      expect(await page.isVisible('#wikiNotice')).to.be.true;
+      // Leave: the main page, the resolution over, nothing saved or uploaded
+      await app.evaluate(() => global.syncAnswers.push(0));
+      await page.click('#wikiHomeBtn');
+      await page.waitForSelector('#wikiNotice', { state: 'hidden' });
+      expect((await wiki()).url).to.not.include('action=submit');
+      expect(await app.evaluate(() => global.syncMessages.length)).to.equal(2);
+      expect(await screenInfo()).to.be.null;
+      expect(site.edits).to.deep.equal([]);
+    });
+
+    it('should say that nothing went up when "save and upload" is pressed on a form whose resolution is over', async function() {
+      const { wiki } = await openResolveForm();
+      // The page leaves the form within itself (history.pushState, as
+      // VisualEditor does): the resolution is over, the form still shown
+      await wiki("history.pushState(null, '', location.pathname + '?title=x')");
+      await page.waitForSelector('#wikiNotice', { state: 'hidden' });
+      await wiki("document.getElementById('hamichlolUpload').click()");
+      for (let i = 0; i < 150 && !(await screenInfo()); i++) {
+        await page.waitForTimeout(100);
+      }
+      const screen = await panelPage('outbox.html');
+      await screen.waitForFunction(() => /נשמר בוויקי המקומי, לא הועלה/.test(document.getElementById('problemNotice').textContent));
+      await page.waitForTimeout(500);
+      expect(site.edits).to.deep.equal([]);
+    });
 
     it('should go back to the screen after "save" in the edit page, the edit chosen, and upload nothing', async function() {
       const { screen } = await resolveExperiments('wpSave');

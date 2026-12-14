@@ -87,24 +87,61 @@ describe('App-managed wiki settings', function() {
       expect(withIt).to.include("wfLoadExtension( 'TwoColConflict' );");
       expect(wikiSettings.settingsHash(withIt)).to.equal(wikiSettings.settingsHash(without));
       expect(wikiSettings.planSettings(mw).schemaUpToDate).to.be.true;
-      // The same fingerprint as before for a wiki without it: no update.php for it either
-      expect(wikiSettings.settingsHash(without)).to.equal(require('crypto').createHash('sha256').update(without).digest('hex'));
       // The rest still counts
       expect(wikiSettings.settingsHash(withIt.replace('$wgMaxArticleSize = 30000;', '$wgMaxArticleSize = 1;'))).not.to.equal(wikiSettings.settingsHash(withIt));
+    });
+
+    it('should keep the hooks of a resolution out of what needs update.php: their wording changes, and settings written before hash the same', function() {
+      tree(['Cite', 'TwoColConflict']);
+      const source = buildSettings(mw);
+      const start = source.indexOf('## Resolving a conflict in the local edit page');
+      const end = source.indexOf('## End of resolving a conflict');
+      expect(start).to.be.above(0);
+      expect(end).to.be.above(start);
+      expect(source.slice(start, end)).to.include("$wgHooks['ArticleUpdateBeforeRedirect']");
+      // Hashed as the lines that stood there in the app's commit 8d8f433
+      // (13 December 2026), so a wiki updated for those needs no update.php
+      const before = [
+        '## Resolving a conflict: the app posts the edit form with the field hamichlolResolve.',
+        '## No VisualEditor there: its switch would take the text box into an editor that saves',
+        '## over the current revision, without the three-way merge the form makes.',
+        "$wgHooks['VisualEditorBeforeEditor'][] = static function () {",
+        "\treturn !\\MediaWiki\\Context\\RequestContext::getMain()->getRequest()->getCheck( 'hamichlolResolve' );",
+        '};',
+        '# The field goes on in the form, through the conflict screen to the save',
+        "$wgHooks['EditPage::showEditForm:fields'][] = static function ( $editPage, $output ) {",
+        "\tif ( $output->getRequest()->getCheck( 'hamichlolResolve' ) ) {",
+        "\t\t$output->addHTML( \\MediaWiki\\Html\\Html::hidden( 'hamichlolResolve', '1' ) );",
+        '\t}',
+        '};'
+      ].join('\n');
+      const downloaded = /## Not in the release archive[\s\S]*?## End of the downloaded extensions\n\n/;
+      const asBefore = source.replace(downloaded, '').slice(0, source.replace(downloaded, '').indexOf('## Resolving a conflict in the local edit page')) + before +
+        source.replace(downloaded, '').slice(source.replace(downloaded, '').indexOf('## End of resolving a conflict') + '## End of resolving a conflict'.length);
+      expect(wikiSettings.settingsHash(source)).to.equal(require('crypto').createHash('sha256').update(asBefore).digest('hex'));
+      // Another wording: the same
+      expect(wikiSettings.settingsHash(source.replace('עדיין לא נשמר דבר', 'שום דבר לא נשמר'))).to.equal(wikiSettings.settingsHash(source));
     });
 
     it('should keep VisualEditor off the edit form the app posts to resolve a conflict, through to the save', function() {
       tree(['VisualEditor']);
       const source = buildSettings(mw);
       expect(wikiSettings.RESOLVE_FIELD).to.equal('hamichlolResolve');
-      expect(source).to.include("$wgHooks['VisualEditorBeforeEditor'][] = static function () {")
-        .and.to.include("getRequest()->getCheck( 'hamichlolResolve' )")
+      expect(source).to.include("$wgHooks['VisualEditorBeforeEditor'][] = static function () use ( $hamichlolResolving ) {")
+        .and.to.include("return !$hamichlolResolving( \\MediaWiki\\Context\\RequestContext::getMain()->getRequest() );")
         .and.to.include("$wgHooks['EditPage::showEditForm:fields'][]")
         // The kind of resolution and the one-time code, carried on; the
         // field of the first post, not
-        .and.to.include("Html::hidden( 'hamichlolResolve', $mode === 'overwrite' ? 'overwrite' : '1' )")
-        .and.to.include("Html::hidden( 'hamichlolNonce', $code )");
+        .and.to.include("Html::hidden( 'hamichlolResolve', $mode )")
+        .and.to.include("Html::hidden( 'hamichlolNonce', $output->getRequest()->getVal( 'hamichlolNonce' ) )");
       expect(source).not.to.include("Html::hidden( 'hamichlolResolveFirst'");
+      // Only on the app's requests: posted, with a well-formed code
+      expect(source).to.include("return $request->wasPosted() && $request->getCheck( 'hamichlolResolve' )\n\t\t&& preg_match( '/^[0-9a-f]{32}$/D', (string)$request->getVal( 'hamichlolNonce', '' ) ) === 1;");
+    });
+
+    it('should switch off TwoColConflict\'s suggested resolution of talk pages, which the notice does not describe', function() {
+      tree(['TwoColConflict']);
+      expect(buildSettings(mw)).to.include('$wgTwoColConflictSuggestResolution = false;');
     });
 
     // Their effect on a real MediaWiki: the system test (real-software.system.js)
@@ -127,12 +164,19 @@ describe('App-managed wiki settings', function() {
       for (const name of ['twoColumns', 'core', 'merge', 'overwrite']) {
         expect(notice, name).to.include(`'${html(wikiSettings.RESOLVE_TEXTS[name])}'`);
       }
+      // Only the software's own scripts and styles on the app's forms
+      expect(notice).to.include('reduceAllowedModules( \\MediaWiki\\ResourceLoader\\Module::TYPE_SCRIPTS, \\MediaWiki\\ResourceLoader\\Module::ORIGIN_CORE_INDIVIDUAL )')
+        .and.to.include('reduceAllowedModules( \\MediaWiki\\ResourceLoader\\Module::TYPE_STYLES, \\MediaWiki\\ResourceLoader\\Module::ORIGIN_CORE_INDIVIDUAL )');
       // The second button, right after "save", on forms of a resolution alone
-      expect(hook('EditPageBeforeEditButtons')).to.include("getCheck( 'hamichlolResolve' )").and.to.include("'name' => 'hamichlolUpload'")
+      expect(hook('EditPageBeforeEditButtons')).to.include('$hamichlolResolving( $editPage->getContext()->getRequest() )').and.to.include("'name' => 'hamichlolUpload'")
         .and.to.include("'label' => 'שמירה והעלאה לאתר'").and.to.include("if ( $key === 'save' )");
-      // The code after a save made with it alone
-      expect(hook('ArticleUpdateBeforeRedirect')).to.include("getCheck( 'hamichlolUpload' )").and.to.include("'hamichlolUploaded=' . $code")
-        .and.to.include("preg_match( '/^[0-9a-f]{32}$/D', $code )");
+      // The code and the revision saved, after a save made with it alone;
+      // never what the request asks to add to the address
+      expect(hook('ArticleUpdateBeforeRedirect')).to.include("getCheck( 'hamichlolUpload' )").and.to.include("'hamichlolUploaded=' . $value")
+        .and.to.include("$GLOBALS['hamichlolSavedRevision']");
+      expect(hook('RevisionFromEditComplete')).to.include("$GLOBALS['hamichlolSavedRevision'] = $revisionRecord->getId();");
+      expect(hook('EditPage::attemptSave')).to.include("unsetVal( 'wpExtraQueryRedirect' )");
+      expect(hook('APIQuerySiteInfoGeneralInfo')).to.include("$results['hamichlolresolve'] = 2;");
       // Plain Hebrew; each says what the two buttons do
       for (const [name, text] of Object.entries(wikiSettings.RESOLVE_TEXTS)) {
         expect(text, name).to.include('"שמירה והעלאה לאתר"').and.to.include('כפתור השמירה הרגיל');
@@ -148,6 +192,10 @@ describe('App-managed wiki settings', function() {
       });
       expect(Object.keys(merge).pop()).to.equal('wpUltimateParam');
       expect(wikiSettings.resolveFormFields({ text: 'טקסט', summary: '', editRevId: 7, againstCurrent: false, token: null, nonce })).to.not.have.property('wpEditToken');
+      // The hooks not loaded: the changes first, the save the user's own
+      expect(wikiSettings.resolveFormFields({ text: 'טקסט', summary: '', editRevId: 7, againstCurrent: false, token: 'abc+\\', nonce, saveFirst: false })).to.deep.equal({
+        wpTextbox1: 'טקסט', wpSummary: '', editRevId: '7', wpDiff: '1', hamichlolResolve: '1', hamichlolNonce: nonce, wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ', wpUltimateParam: '1'
+      });
       const overwrite = wikiSettings.resolveFormFields({ text: 'טקסט', summary: '', editRevId: 8, againstCurrent: true, token: 'abc+\\', nonce });
       expect(overwrite).to.deep.equal({
         wpTextbox1: 'טקסט', wpSummary: '', editRevId: '8', wpDiff: '1', hamichlolResolve: 'overwrite', hamichlolNonce: nonce, wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ', wpUltimateParam: '1'
