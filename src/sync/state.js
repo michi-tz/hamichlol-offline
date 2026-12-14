@@ -48,10 +48,11 @@
 //                        text saved here on top of a local edit, for resolving
 //                        its conflict, and the revision of the site it stands
 //                        for: outbox.bringSiteRevisionUp),
-//                      resolved: { "<title>": { localRev, kind } } (the kind
-//                        of form an edit at that local revision was saved
-//                        from, resolving its conflict, which the question
-//                        before its upload names: outbox.recordResolution) }
+//                      resolved: { "<pageId>": { kind } } (the strongest
+//                        kind of form the page's edit waiting to be uploaded
+//                        was saved from in resolving its conflicts, which the
+//                        question before its upload names:
+//                        outbox.recordResolution) }
 //
 // All are written aside and renamed, so a crash never leaves half a file.
 
@@ -171,6 +172,13 @@ function readOutbox(dataPath) {
   for (const key of ['refreshes', 'siteCopies', 'resolved']) {
     if (!outbox[key] || typeof outbox[key] !== 'object' || Array.isArray(outbox[key])) {
       outbox[key] = {};
+    }
+  }
+  // The first shape of resolved (by title, bound to one local revision,
+  // 8e1103a) names no page: dropped
+  for (const [key, record] of Object.entries(outbox.resolved)) {
+    if (!/^[0-9]+$/.test(key) || !record || typeof record !== 'object' || 'localRev' in record) {
+      delete outbox.resolved[key];
     }
   }
   return outbox;

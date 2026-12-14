@@ -45,6 +45,8 @@ describe('Downloads', function() {
   let truncated;   // URL paths whose download is cut off half-way
   let limited;     // URL paths answered with 429 Too Many Requests
   let userAgents;  // the User-Agent of each request, in order
+  let endless;     // URL path -> { declared (a Content-Length, or none), sent (bytes), closed }:
+                   // answered with zeros that never end
   let restoreEnv;
   let savedUrls;
   let savedPhpReleases;
@@ -62,6 +64,21 @@ describe('Downloads', function() {
       if (redirects[request.url]) {
         response.writeHead(302, { Location: redirects[request.url] });
         response.end();
+        return;
+      }
+      const stream = endless[request.url];
+      if (stream) {
+        response.writeHead(200, { 'Content-Type': 'application/gzip', ...(stream.declared ? { 'Content-Length': stream.declared } : {}) });
+        const chunk = Buffer.alloc(1024 * 1024);
+        response.on('close', () => { stream.closed = true; });
+        const more = () => {
+          if (stream.closed || response.destroyed) {
+            return;
+          }
+          stream.sent += chunk.length;
+          response.write(chunk, () => setImmediate(more));
+        };
+        more();
         return;
       }
       const body = files[request.url];
@@ -98,6 +115,7 @@ describe('Downloads', function() {
     truncated = new Set();
     limited = new Set();
     userAgents = [];
+    endless = {};
     savedUrls = {};
     for (const [name, entry] of Object.entries(DOWNLOADS)) {
       savedUrls[name] = entry.urls;
@@ -498,8 +516,10 @@ describe('Downloads', function() {
         expect(refused(archive, { maxPacked: archive.length - 1 })).to.equal('the archive is larger than an extension can be');
         expect(refused(archive, { maxUnpacked: 4096 })).to.equal('the archive is larger than an extension can be');
         expect(refused(tarGzOf({ 'one.txt': '1' }, { gzip: false }), { maxUnpacked: 1024 })).to.equal('the archive is larger than an extension can be');
-        expect(refused(archive, { maxEntries: 2 })).to.equal('the archive is larger than an extension can be');
-        expect(refused(archive, { maxEntries: 3 })).to.equal(null);
+        // Every header counts, the records that only describe the next entry
+        // too (here the global one: four headers for three files)
+        expect(refused(archive, { maxEntries: 3 })).to.equal('the archive is larger than an extension can be');
+        expect(refused(archive, { maxEntries: 4 })).to.equal(null);
       });
     });
 
@@ -1001,6 +1021,53 @@ describe('Downloads', function() {
         expect(await _internal.ensureDownloadedExtensions(getPaths().mediaWikiPath)).to.deep.equal({ TwoColConflict: 'not-ours' });
         expect(requests).to.deep.equal([]);
         expect(fs.readFileSync(path.join(extensionDir(), 'extension.json'), 'utf8')).to.include('"mine":true');
+      });
+
+      // The review of 8e1103a: not read whole before the cap is checked
+      it('should stop reading a download of the extension once it is larger than the cap', async function() {
+        const cap = _internal.TAR_MAX_PACKED;
+        await downloadAsWindows();
+        // Its length declared: refused before the body is read
+        endless['/declared'] = { declared: cap + 1, sent: 0, closed: false };
+        expect((await _internal.downloadFile(`${baseUrl}/declared`, { maxBytes: cap }).catch(e => e)).message).to.include('larger than an extension can be');
+        // Not declared: counted as it arrives, and the connection dropped
+        endless['/TwoColConflict/REL9_9.tar.gz'] = { declared: null, sent: 0, closed: false };
+        const { error } = console;
+        console.error = () => {};
+        try {
+          expect(await _internal.ensureDownloadedExtensions(getPaths().mediaWikiPath)).to.deep.equal({ TwoColConflict: 'failed' });
+        } finally {
+          console.error = error;
+        }
+        await new Promise(resolve => setTimeout(resolve, 200));
+        const stream = endless['/TwoColConflict/REL9_9.tar.gz'];
+        expect(stream.closed).to.be.true;
+        expect(stream.sent).to.be.below(cap + 16 * 1024 * 1024);
+        expect(fs.readdirSync(path.join(getPaths().mediaWikiPath, 'extensions'))).to.deep.equal([]);
+        // The large downloads have no cap
+        files['/big.zip'] = Buffer.alloc(cap + 1024);
+        expect((await _internal.downloadFile(`${baseUrl}/big.zip`)).length).to.equal(cap + 1024);
+      });
+
+      it('should not download it while the window\'s tests run (HAMICHLOL_TEST_NO_EXTENSION_DOWNLOADS)', async function() {
+        files['/TwoColConflict/REL9_9.tar.gz'] = extensionArchive();
+        await downloadAsWindows();
+        fs.rmSync(extensionDir(), { recursive: true, force: true });
+        requests = [];
+        const restore = setEnv({ HAMICHLOL_TEST_NO_EXTENSION_DOWNLOADS: '1' });
+        try {
+          expect(await _internal.ensureDownloadedExtensions(getPaths().mediaWikiPath)).to.deep.equal({ TwoColConflict: 'skipped' });
+        } finally {
+          restore();
+        }
+        expect(requests).to.deep.equal([]);
+        // Any other value is not the switch
+        const other = setEnv({ HAMICHLOL_TEST_NO_EXTENSION_DOWNLOADS: 'true' });
+        try {
+          expect(await _internal.ensureDownloadedExtensions(getPaths().mediaWikiPath)).to.deep.equal({ TwoColConflict: 'downloaded' });
+        } finally {
+          other();
+        }
       });
 
       it('should read the MediaWiki versions extension.json asks for', function() {

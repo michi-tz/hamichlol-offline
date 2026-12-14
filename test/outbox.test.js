@@ -707,31 +707,66 @@ describe('Sync: local edits waiting to be uploaded', function() {
       expect(outbox.uploadAllowed('ירושלים')).to.be.false;
     });
 
-    it('should keep the kind of a resolution with its edit, in the file, until the edit is at another revision or gone', async function() {
+    // The review of 8e1103a: kept with the edit (by its page), until it is
+    // no longer waiting
+    it('should keep the strongest kind of a resolution with its edit, across later edits, a move and a discard, until the edit goes', async function() {
       await outbox.scan();
       const kindOf = title => outbox.getStatus().entries.find(entry => entry.title === title).resolvedKind;
+      const kept = () => syncState.readOutbox(tempDir).resolved;
       expect(kindOf('ירושלים')).to.equal(null);
-      await outbox.recordResolution('ירושלים', 101, 'columns');
-      await outbox.recordResolution('טיוטה חדשה', entries()['טיוטה חדשה'].localRev, 'replace');
-      expect(syncState.readOutbox(tempDir).resolved['ירושלים']).to.deep.equal({ localRev: 101, kind: 'columns' });
+      await outbox.recordResolution('ירושלים', 'columns');
+      expect(kept()).to.deep.equal({ 1: { kind: 'columns' } });
       expect(kindOf('ירושלים')).to.equal('columns');
-      // Not a kind it keeps (a merge): forgotten
-      await outbox.recordResolution('טיוטה חדשה', entries()['טיוטה חדשה'].localRev, 'merge');
-      expect(syncState.readOutbox(tempDir).resolved).to.not.have.property('טיוטה חדשה');
-      await outbox.recordResolution('טיוטה חדשה', entries()['טיוטה חדשה'].localRev, 'unknown');
-      expect(kindOf('טיוטה חדשה')).to.equal('unknown');
-      // A scan that leaves the edits as they are keeps it
-      await outbox.scan();
+      // A merge, or a weaker kind, takes nothing away; a stronger one wins
+      await outbox.recordResolution('ירושלים', 'merge');
       expect(kindOf('ירושלים')).to.equal('columns');
+      await outbox.recordResolution('ירושלים', 'replace');
+      await outbox.recordResolution('ירושלים', 'columns');
+      expect(kept()).to.deep.equal({ 1: { kind: 'replace' } });
+      // No edit of that title: nothing kept
+      await outbox.recordResolution('לא נערך', 'replace');
+      expect(kept()).to.deep.equal({ 1: { kind: 'replace' } });
 
-      // Edited again: not the text saved in the form, and forgotten
+      // Edited again: the same edit, on the same base
       addRevision(1, { id: 102, timestamp: '20261206100000', comment: 'עוד תיקון', text: 'עריכה מקומית שנייה' });
-      // Gone: its record goes too
+      await outbox.scan();
+      expect(entries()['ירושלים']).to.include({ localRev: 102 });
+      expect(kindOf('ירושלים')).to.equal('replace');
+      // Given up on: kept while the given-up revisions are (a later edit
+      // takes them along) ...
+      await outbox.discard('ירושלים');
+      await outbox.scan();
+      expect(kept()).to.deep.equal({ 1: { kind: 'replace' } });
+      addRevision(1, { id: 105, timestamp: '20261207100000', comment: 'אחרי הוויתור', text: 'עוד' });
+      await outbox.scan();
+      expect(entries()['ירושלים']).to.include({ localRev: 105, includesDiscarded: true });
+      expect(kindOf('ירושלים')).to.equal('replace');
+      // ... and forgotten once the site's text is the page's current one
+      // again, with no edit waiting
+      await outbox.discard('ירושלים');
+      addRevision(1, { id: 106, timestamp: '20261208090000', local: false, text: 'מהאתר, חדש' });
+      syncState.recordPages(tempDir, [{ title: 'ירושלים', revId: 5005, timestamp: '2026-12-08T09:00:00Z', sha1: 'sha1of106' }]);
+      await outbox.scan();
+      expect(kept()).to.deep.equal({});
+
+      // Moved here: the edit under the new title, of the same page
+      await outbox.recordResolution(EXPERIMENTS, 'columns');
+      page(3).title = 'מוטי_בוט/ניסויים_אחרים';
+      addRevision(3, { id: 302, timestamp: '20261206110000', comment: 'הועבר', text: 'ניסוי מקומי' });
+      await outbox.scan();
+      expect(kindOf('משתמש:מוטי בוט/ניסויים אחרים')).to.equal('columns');
+
+      // A page made here and deleted: gone with its edit
+      await outbox.recordResolution('טיוטה חדשה', 'unknown');
       wiki.pages = wiki.pages.filter(entry => entry.id !== 2);
       writeWiki();
       await outbox.scan();
-      expect(kindOf('ירושלים')).to.equal(null);
-      expect(syncState.readOutbox(tempDir).resolved).to.deep.equal({});
+      expect(kept()).to.deep.equal({ 3: { kind: 'columns' } });
+    });
+
+    it('should drop resolutions kept in the first shape (by title, at one revision)', function() {
+      syncState.writeOutbox(tempDir, { entries: {}, anchors: {}, resolved: { 'ירושלים': { localRev: 101, kind: 'replace' }, 1948: { localRev: 7, kind: 'replace' }, 3: { kind: 'columns' } } });
+      expect(syncState.readOutbox(tempDir).resolved).to.deep.equal({ 3: { kind: 'columns' } });
     });
   });
 
@@ -807,7 +842,12 @@ describe('Sync: local edits waiting to be uploaded', function() {
     });
 
     it('should send the edit on its base, and take the site\'s new revision as the base of the next one', async function() {
+      // Resolved in a form that put the user's text over the site's: the
+      // kind goes with the upload (the review of 8e1103a)
+      await outbox.scan();
+      await outbox.recordResolution('ירושלים', 'replace');
       const results = await outbox.upload(['ירושלים']);
+      expect(syncState.readOutbox(tempDir).resolved).to.deep.equal({});
 
       expect(results).to.deep.equal([{ title: 'ירושלים', result: 'uploaded', siteRev: 1000, nochange: false }]);
       expect(site.edits).to.have.lengthOf(1);
@@ -1005,8 +1045,11 @@ describe('Sync: local edits waiting to be uploaded', function() {
     it('should take an edit the site merged with a change made there meanwhile as uploaded, and import the page again from the site', async function() {
       fiveLines();
       site.changeBeforeEdit = 'ירושלים';
+      await outbox.scan();
+      await outbox.recordResolution('ירושלים', 'columns');
       const told = [];
       const results = await outbox.upload(['ירושלים'], { onProgress: result => told.push({ ...result }) });
+      expect(syncState.readOutbox(tempDir).resolved).to.deep.equal({});
 
       expect(results).to.deep.equal([{ title: 'ירושלים', result: 'uploaded', merged: true, siteRev: 1001, nochange: false, otherChange: true, refreshed: true, refreshStatus: 'done' }]);
       expect(site.edits).to.have.lengthOf(1);

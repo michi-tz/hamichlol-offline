@@ -219,36 +219,52 @@ function getStatus() {
   };
 }
 
-// The kind of form a conflict of `entry` was resolved in, recorded for its
-// current local revision (recordResolution); null for none, or for one
-// recorded for another revision
+// The kind of form a conflict of the edit `entry` was resolved in
+// (recordResolution), or null
 function resolvedKindOf(entry, resolved) {
-  const record = resolved[entry.title];
-  return record && record.localRev === entry.localRev && RESOLVED_KINDS.includes(record.kind) ? record.kind : null;
+  const record = resolved[String(entry.pageId)];
+  return record && RESOLVED_KINDS.includes(record.kind) ? record.kind : null;
 }
 
-// The kinds recordResolution keeps: forms in which saving puts the user's
-// text over the site's ('overwrite', 'replace'), TwoColConflict's screen
-// ('columns'), or one not known ('unknown'), which the question takes for
-// an overwrite. A merge is recorded as nothing.
-const RESOLVED_KINDS = ['overwrite', 'replace', 'columns', 'unknown'];
+// The kinds recordResolution keeps, by what an upload does to the site's
+// text: forms in which saving put the user's text over the site's
+// ('overwrite', 'replace') or one not known ('unknown', taken for an
+// overwrite), then TwoColConflict's screen ('columns'). A merge adds nothing.
+const RESOLVED_STRENGTH = { overwrite: 2, replace: 2, unknown: 2, columns: 1 };
+const RESOLVED_KINDS = Object.keys(RESOLVED_STRENGTH);
 
-// Record that the edit of `title` at the local revision `localRev` was saved
-// in resolving its conflict, from a form of the kind `kind` (RESOLVED_KINDS;
-// anything else forgets the record). It is kept with the edit, across
-// restarts, until the edit's local revision changes or the edit goes (scan),
-// so that a later upload from the screen asks what an upload right after the
-// save would have asked.
-function recordResolution(title, localRev, kind) {
+// Record that the edit of `title` was saved in resolving its conflict, from
+// a form of the kind `kind` (RESOLVED_KINDS; a merge, or anything else, adds
+// nothing). Kept with the edit, by its page, across restarts, until the edit
+// is no longer waiting: the strongest kind of every resolution of it, since
+// what a later save carries on (an edit of the page made since, a move, a
+// second resolution that merges) still has the text saved in that form above
+// the same base. The review of 8e1103a, 14 December 2026. What "the edit" is:
+// the local revisions of the page above the site's revision last taken here
+// (an upload, an import): forgotten when an upload of it went through
+// (uploaded, mergedUpload, settleHere), and in a scan once the page has no
+// edit waiting nor one given up on (forgetDismissed keeps those until the
+// site's revision is the page's current one again: an edit made after a
+// discard takes the given-up changes along).
+function recordResolution(title, kind) {
   return serial('resolution', async () => {
     const outbox = syncState.readOutbox(dataPath());
-    if (RESOLVED_KINDS.includes(kind) && Number.isInteger(localRev)) {
-      outbox.resolved[title] = { localRev, kind };
-    } else {
-      delete outbox.resolved[title];
+    const entry = typeof title === 'string' ? outbox.entries[title] : null;
+    if (!entry || !RESOLVED_KINDS.includes(kind)) {
+      return;
     }
-    syncState.writeOutbox(dataPath(), outbox);
+    const key = String(entry.pageId);
+    const kept = outbox.resolved[key];
+    if (!kept || !RESOLVED_KINDS.includes(kept.kind) || RESOLVED_STRENGTH[kind] > RESOLVED_STRENGTH[kept.kind]) {
+      outbox.resolved[key] = { kind };
+      syncState.writeOutbox(dataPath(), outbox);
+    }
   });
+}
+
+// The edit of `pageId` is no longer waiting (uploaded): its resolutions go
+function forgetResolution(outbox, pageId) {
+  delete outbox.resolved[String(pageId)];
 }
 
 // ---------------------------------------------------------------------------
@@ -663,12 +679,12 @@ async function runScan() {
   }
 
   forgetDismissed(outbox, pages, known, titleOf);
-  // A resolution's kind is forgotten with its edit, or once the edit is at
-  // another local revision (edited again: that text was not saved in the form)
-  for (const [title, record] of Object.entries(outbox.resolved)) {
-    const entry = outbox.entries[title];
-    if (!entry || entry.localRev !== record.localRev) {
-      delete outbox.resolved[title];
+  // A resolution's kind goes once its page has no edit waiting, nor one
+  // given up on (see recordResolution)
+  const waiting = new Set(Object.values(outbox.entries).map(entry => String(entry.pageId)));
+  for (const key of Object.keys(outbox.resolved)) {
+    if (!waiting.has(key) && !outbox.dismissed[key]) {
+      delete outbox.resolved[key];
     }
   }
   if (JSON.stringify(outbox) !== before) {
@@ -924,6 +940,7 @@ function uploaded(entry, { siteRev, siteTimestamp, record, nochange }) {
   const { title } = entry;
   const outbox = syncState.readOutbox(dataPath());
   delete outbox.entries[title];
+  forgetResolution(outbox, entry.pageId);
   outbox.anchors[title] = { localRev: entry.localRev, siteRev, siteTimestamp };
   syncState.writeOutbox(dataPath(), outbox);
   if (record) {
@@ -941,6 +958,7 @@ function mergedUpload(entry, { siteRev, nochange = false, otherChange = false, w
   const { title } = entry;
   const outbox = syncState.readOutbox(dataPath());
   delete outbox.entries[title];
+  forgetResolution(outbox, entry.pageId);
   const key = String(entry.pageId);
   outbox.merged[key] = [...new Set([...(outbox.merged[key] || []), entry.localRev])];
   outbox.refreshes[title] = {
@@ -1380,6 +1398,7 @@ async function settleHere(entry, record) {
   if (await localTextSha1(latest.localRev) === wanted) {
     outbox.anchors[title] = { localRev: latest.localRev, siteRev: record.rev, siteTimestamp: record.timestamp };
     delete outbox.entries[title];
+    forgetResolution(outbox, latest.pageId);
     syncState.writeOutbox(dataPath(), outbox);
     return { title, settled: 'uploaded', message: SETTLED_SAME_TEXT };
   }

@@ -1888,9 +1888,9 @@ describe('Electron main process', function() {
           expect(uploads).to.deep.equal([]);
           expect(view()).to.not.be.undefined;
           expect(await screenError()).to.equal(null);
-          // Kept in the outbox's file
-          const kept = syncState().readOutbox(serverManager.getPaths().dataPath).resolved[EXPERIMENTS];
-          expect(kept).to.deep.equal(kind === 'merge' ? undefined : { localRev: 302, kind: kind || 'unknown' });
+          // Kept in the outbox's file, by the page
+          const kept = syncState().readOutbox(serverManager.getPaths().dataPath).resolved['3'];
+          expect(kept).to.deep.equal(kind === 'merge' ? undefined : { kind: kind || 'unknown' });
           expect(await fromScreen()).to.include({ success: true });
           expect(fake.dialog.shown).to.deep.equal([{ ...UPLOAD_QUESTION, detail }]);
           expect(uploads).to.deep.equal([[{ title: EXPERIMENTS, localRev: 302 }]]);
@@ -1904,18 +1904,66 @@ describe('Electron main process', function() {
         expect(fake.dialog.shown).to.deep.equal([{ ...UPLOAD_QUESTION, detail: OVERWRITES }]);
       });
 
-      it('should keep the kind across a restart, and forget it once the edit is at another revision', async function() {
+      // The kind stays with the edit until it is uploaded (the review of
+      // 8e1103a): what is saved over it carries the text of that form on
+      it('should keep the kind across a restart and a later edit of the page, which goes up over the site\'s text all the same', async function() {
         const dataPath = serverManager.getPaths().dataPath;
-        await saveWith(nonce(), 302, 'columns', 'hamichlolSaved');
+        await saveWith(nonce(), 302, 'replace', 'hamichlolSaved');
         // Kept in the file alone (getStatus reads it each time, as after a restart)
-        expect(outbox.getStatus().entries.find(item => item.title === EXPERIMENTS)).to.include({ localRev: 302, resolvedKind: 'columns' });
-        // Edited again: that text was not saved in the form
+        expect(outbox.getStatus().entries.find(item => item.title === EXPERIMENTS)).to.include({ localRev: 302, resolvedKind: 'replace' });
+        // A typo fixed in the page since: the same edit, on the same base
         const now = syncState().readOutbox(dataPath);
         now.entries[EXPERIMENTS].localRev = 303;
         syncState().writeOutbox(dataPath, now);
-        expect(outbox.getStatus().entries.find(item => item.title === EXPERIMENTS)).to.include({ localRev: 303, resolvedKind: null });
+        expect(outbox.getStatus().entries.find(item => item.title === EXPERIMENTS)).to.include({ localRev: 303, resolvedKind: 'replace' });
         expect(await invoke('outbox-upload', [{ title: EXPERIMENTS, localRev: 303 }])).to.include({ success: true });
-        expect(fake.dialog.shown).to.deep.equal([UPLOAD_QUESTION]);
+        expect(fake.dialog.shown).to.deep.equal([{ ...UPLOAD_QUESTION, detail: OVERWRITES }]);
+      });
+
+      it('should keep the kind when the page is moved', async function() {
+        const dataPath = serverManager.getPaths().dataPath;
+        const siteUrl = process.env.HAMICHLOL_SITE_URL;
+        process.env.HAMICHLOL_SITE_URL = 'http://127.0.0.1:9';
+        try {
+          await saveWith(nonce(), 302, 'columns', 'hamichlolSaved');
+          // Moved here: the edit under the new title, of the same page
+          const now = syncState().readOutbox(dataPath);
+          now.entries['ניסויים אחרים'] = { ...now.entries[EXPERIMENTS], title: 'ניסויים אחרים', localRev: 304 };
+          delete now.entries[EXPERIMENTS];
+          syncState().writeOutbox(dataPath, now);
+          expect(await invoke('outbox-upload', [{ title: 'ניסויים אחרים', localRev: 304 }])).to.include({ success: true });
+          expect(fake.dialog.shown[0].detail).to.equal(
+            'העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט יעלה כפי שנשמר: שורות מהטקסט שבאתר שלא נבחרו במסך ההתנגשות לא יישארו באתר.\n\nניסויים אחרים');
+        } finally {
+          if (siteUrl === undefined) {
+            delete process.env.HAMICHLOL_SITE_URL;
+          } else {
+            process.env.HAMICHLOL_SITE_URL = siteUrl;
+          }
+        }
+      });
+
+      it('should keep the strongest kind of the edit\'s resolutions: a later one that merges takes nothing away', async function() {
+        const dataPath = serverManager.getPaths().dataPath;
+        await saveWith(nonce(), 302, 'replace', 'hamichlolSaved');
+        // A conflict again (the site changed again), resolved by a merge
+        saved = false;
+        const now = syncState().readOutbox(dataPath);
+        Object.assign(now.entries[EXPERIMENTS], { status: 'conflict', conflict: 'changedOnSite' });
+        syncState().writeOutbox(dataPath, now);
+        contents.loadURL(pageUrl());
+        await settle();
+        await reopen();
+        expect(await invoke('outbox-resolve', EXPERIMENTS)).to.deep.equal({ success: true });
+        await saveWith(nonce(), 302, 'merge', 'hamichlolSaved');
+        expect(outbox.getStatus().entries.find(item => item.title === EXPERIMENTS)).to.include({ resolvedKind: 'replace' });
+        expect(syncState().readOutbox(dataPath).resolved).to.deep.equal({ 3: { kind: 'replace' } });
+        // ... and one of TwoColConflict's screen keeps the stronger one too
+        await outbox.recordResolution(EXPERIMENTS, 'columns');
+        expect(syncState().readOutbox(dataPath).resolved).to.deep.equal({ 3: { kind: 'replace' } });
+        await reopen();
+        expect(await fromScreen()).to.include({ success: true });
+        expect(fake.dialog.shown).to.deep.equal([{ ...UPLOAD_QUESTION, detail: OVERWRITES }]);
       });
 
       it('should name, in a question of several edits, which pages each sentence is about', async function() {
@@ -1928,7 +1976,7 @@ describe('Electron main process', function() {
           const now = syncState().readOutbox(dataPath);
           now.entries['חיפה'] = { ...now.entries[EXPERIMENTS], title: 'חיפה', pageId: 7, localRev: 401 };
           now.entries['עכו'] = { ...now.entries[EXPERIMENTS], title: 'עכו', pageId: 8, localRev: 501 };
-          now.resolved['חיפה'] = { localRev: 401, kind: 'columns' };
+          now.resolved['7'] = { kind: 'columns' };
           syncState().writeOutbox(dataPath, now);
           const chosen = [{ title: EXPERIMENTS, localRev: 302 }, { title: 'חיפה', localRev: 401 }, { title: 'עכו', localRev: 501 }];
           expect(await invoke('outbox-upload', chosen)).to.include({ success: true });
@@ -1943,7 +1991,7 @@ describe('Electron main process', function() {
 
           // All with the same: said once, as of one edit
           fake.dialog.shown.length = 0;
-          now.resolved['חיפה'] = { localRev: 401, kind: 'overwrite' };
+          now.resolved['7'] = { kind: 'overwrite' };
           delete now.entries['עכו'];
           syncState().writeOutbox(dataPath, now);
           expect(await invoke('outbox-upload', chosen.slice(0, 2))).to.include({ success: true });

@@ -254,12 +254,12 @@ async function afterResolution(ended) {
     // Kept before the scan too, should the scan fail: the record goes with
     // the scan that finds the edit at another revision
     if (ended.saved && ended.savedRev) {
-      await rememberResolution(ended, ended.title, ended.savedRev);
+      await rememberResolution(ended, ended.savedRev);
     }
     await outbox.scan();
     entry = outbox.getStatus().entries.find(item => item.title === ended.title);
     if (entry && entry.uploadable && entry.localRev !== ended.localRev) {
-      await rememberResolution(ended, entry.title, entry.localRev);
+      await rememberResolution(ended, entry.localRev);
       entry = outbox.getStatus().entries.find(item => item.title === ended.title);
     }
   } catch (error) {
@@ -306,8 +306,9 @@ async function afterResolution(ended) {
 }
 
 // Saved in resolving a conflict, the edit became one waiting to be uploaded
-// (of `title`, at the new local revision `localRev`): what kind of form it was saved from is
-// kept with it (outbox.recordResolution), for the question before its upload,
+// (at the new local revision `localRev`): what kind of form it was saved from is
+// kept with it (outbox.recordResolution: the strongest kind, until the edit
+// is uploaded), for the question before its upload,
 // whenever that comes (right after "save and upload", or from the screen, also
 // after a restart). The site's text replaced, after an overwrite (decided
 // before the form was posted) or a save from the form shown in place of
@@ -318,14 +319,14 @@ async function afterResolution(ended) {
 // (an address of earlier hooks, which names no kind; no redirect that counted;
 // the edit at another revision than the save made) is a kind not known, which
 // the question takes for an overwrite. Review of d4bfadd, 14 December 2026.
-function rememberResolution(ended, title, localRev) {
+function rememberResolution(ended, localRev) {
   let kind = 'unknown';
   if (ended.againstCurrent) {
     kind = wikiSettings.RESOLVE_OVERWRITE;
   } else if (ended.saved && ended.savedRev === localRev && ended.savedKind) {
     kind = ended.savedKind;
   }
-  return outbox.recordResolution(title, localRev, kind);
+  return outbox.recordResolution(ended.title, kind);
 }
 
 // Hebrew user interface for what Chromium draws itself: the menu bar (right to

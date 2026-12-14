@@ -1059,7 +1059,11 @@ function getStatus() {
 // Download `url` into memory. The archive is never written to disk: on
 // Windows, a scanner can keep a freshly written archive with thousands of
 // entries (MediaWiki) locked for minutes, without reporting anything.
-async function downloadFile(url) {
+// With `maxBytes` (an extension's archive), more than that is refused before
+// it is all read: by its Content-Length when the server sends one, and by
+// counting as it arrives (what the transport unpacked, when the server sent
+// it compressed). The large downloads (MediaWiki, PHP, MariaDB) have no cap.
+async function downloadFile(url, { maxBytes = null } = {}) {
   const response = await fetchImpl(url, downloadOptions(url, { redirect: 'follow' }));
   if (response.status === 429) {
     throw new RateLimitedError(url, response.headers && response.headers.get('retry-after'));
@@ -1067,10 +1071,29 @@ async function downloadFile(url) {
   if (!response.ok || !response.body) {
     throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
   }
-  return Buffer.from(await response.arrayBuffer());
+  if (!maxBytes) {
+    return Buffer.from(await response.arrayBuffer());
+  }
+  const tooBig = () => new Error('the download is larger than an extension can be');
+  const declared = Number(response.headers && response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body.cancel().catch(() => {});
+    throw tooBig();
+  }
+  const chunks = [];
+  let length = 0;
+  // Leaving the loop early cancels the stream
+  for await (const chunk of response.body) {
+    length += chunk.length;
+    if (length > maxBytes) {
+      throw tooBig();
+    }
+    chunks.push(Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks, length);
 }
 
-async function downloadFirstAvailable(urls) {
+async function downloadFirstAvailable(urls, options = {}) {
   let lastError = null;
   const limited = new Set();
   for (const url of urls) {
@@ -1086,7 +1109,7 @@ async function downloadFirstAvailable(urls) {
     }
     try {
       console.log(`Downloading ${url}`);
-      return await downloadFile(url);
+      return await downloadFile(url, options);
     } catch (error) {
       console.error(`Download failed from ${url}: ${error.message}`);
       if (error instanceof RateLimitedError) {
@@ -1233,6 +1256,9 @@ function extractTarGz(data, dir, { maxPacked = TAR_MAX_PACKED, maxUnpacked = TAR
   let longName = null;
   let sawEnd = false;
   let entries = 0;
+  // Every header counts towards the cap, the records that only describe the
+  // next entry too (pax, global, long names)
+  let headers = 0;
   while (offset + TAR_BLOCK <= tar.length) {
     const header = tar.subarray(offset, offset + TAR_BLOCK);
     offset += TAR_BLOCK;
@@ -1265,6 +1291,10 @@ function extractTarGz(data, dir, { maxPacked = TAR_MAX_PACKED, maxUnpacked = TAR
       throw new Error('the archive is cut off');
     }
     offset += Math.ceil(size / TAR_BLOCK) * TAR_BLOCK;
+    headers += 1;
+    if (headers > maxEntries) {
+      throw tooBig();
+    }
 
     if (type === 'x') {
       longName = paxPath(content) || longName;
@@ -1289,9 +1319,6 @@ function extractTarGz(data, dir, { maxPacked = TAR_MAX_PACKED, maxUnpacked = TAR
     }
     const target = tarEntryPath(dir, name);
     entries += 1;
-    if (entries > maxEntries) {
-      throw tooBig();
-    }
     if (target === null) {
       continue;
     }
@@ -1317,7 +1344,7 @@ function extractTarGz(data, dir, { maxPacked = TAR_MAX_PACKED, maxUnpacked = TAR
 
 // With `sha256`, an archive whose checksum differs is rejected before anything is unpacked.
 // `format`: 'zip' (the default) or 'tar.gz'.
-async function downloadAndExtract(urls, targetDir, { stripRootFolder = false, prepare, sha256, format = 'zip' } = {}) {
+async function downloadAndExtract(urls, targetDir, { stripRootFolder = false, prepare, sha256, format = 'zip', maxBytes = null } = {}) {
   const partialDir = `${targetDir}.partial`;
   // Left behind by earlier versions, which saved the archive before extracting it
   await removeQuietly(`${targetDir}.zip`);
@@ -1325,7 +1352,7 @@ async function downloadAndExtract(urls, targetDir, { stripRootFolder = false, pr
   fs.mkdirSync(partialDir, { recursive: true });
 
   try {
-    const zipData = await downloadFirstAvailable(urls);
+    const zipData = await downloadFirstAvailable(urls, { maxBytes });
     if (sha256 && crypto.createHash('sha256').update(zipData).digest('hex') !== sha256) {
       throw new Error('הקובץ שהורד אינו תואם לסכום הביקורת (SHA-256) שפורסם');
     }
@@ -1622,7 +1649,10 @@ async function ensureDownloadedExtensions(mediaWikiDir, { throttled = false, fro
   for (const [name, download] of Object.entries(EXTENSION_DOWNLOADS)) {
     const target = path.join(mediaWikiDir, 'extensions', name);
     try {
-      if (isDevMode() || !branch) {
+      // HAMICHLOL_TEST_NO_EXTENSION_DOWNLOADS: the window's tests (e2e) run
+      // the app on a fake wiki, and must not reach Gerrit. A switch for tests
+      // alone, not a setting: nothing else is skipped with it
+      if (isDevMode() || !branch || process.env.HAMICHLOL_TEST_NO_EXTENSION_DOWNLOADS === '1') {
         results[name] = 'skipped';
         continue;
       }
@@ -1661,6 +1691,8 @@ async function ensureDownloadedExtensions(mediaWikiDir, { throttled = false, fro
       try {
         await downloadAndExtract(urls, target, {
           format: download.format,
+          // Stopped once past what extractTarGz would take anyway
+          maxBytes: TAR_MAX_PACKED,
           // Gerrit's archive has the files at its root; one with a single top
           // folder (as GitHub's had) is read too
           stripRootFolder: true,
@@ -3377,6 +3409,8 @@ module.exports = {
     removeOlderPhp,
     downloadAndExtract,
     extractTarGz,
+    downloadFile,
+    TAR_MAX_PACKED,
     copyMediaWiki,
     lockRetry,
     identifyProcess,

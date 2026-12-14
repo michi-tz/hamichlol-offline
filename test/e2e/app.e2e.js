@@ -45,7 +45,9 @@ describe('Application window (dev mode)', function() {
       // installation, and the single-instance lock cannot clash with an app
       // that is already open. Kept for the whole test, so restarts share it.
       args: [...(NO_SANDBOX ? ['--no-sandbox'] : []), `--user-data-dir=${profileDir}`, ...extraArgs, APP_DIR],
-      env: { ...process.env, DEV_MODE: 'true', HAMICHLOL_DATA_DIR: dataDir, ...extraEnv }
+      // Never TwoColConflict from Gerrit: the fake wikis declare a real
+      // MediaWiki release (HAMICHLOL_TEST_NO_EXTENSION_DOWNLOADS)
+      env: { ...process.env, DEV_MODE: 'true', HAMICHLOL_DATA_DIR: dataDir, HAMICHLOL_TEST_NO_EXTENSION_DOWNLOADS: '1', ...extraEnv }
     });
     page = await app.firstWindow();
     pageErrors = [];
@@ -1224,7 +1226,7 @@ describe('Application window (dev mode)', function() {
       const kept = JSON.parse(fs.readFileSync(path.join(dataDir, 'sync-outbox.json'), 'utf8'));
       expect(kept.entries[EXPERIMENTS]).to.deep.include({ status: 'pending', base: { rev: 7005, timestamp: '2026-12-06T09:00:00Z' } });
       // The kind of the form saved from, kept with the edit (the review of d4bfadd)
-      expect(kept.resolved[EXPERIMENTS]).to.deep.equal({ localRev: kept.entries[EXPERIMENTS].localRev, kind: 'replace' });
+      expect(kept.resolved[String(kept.entries[EXPERIMENTS].pageId)]).to.deep.equal({ kind: 'replace' });
       // Uploaded from the screen: the question says that the site's text is replaced
       await screen.click('#uploadBtn');
       await screen.waitForFunction(() => /הועלתה/.test(document.getElementById('resultList').textContent));
