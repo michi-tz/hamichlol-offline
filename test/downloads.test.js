@@ -779,7 +779,7 @@ describe('Downloads', function() {
         expect(getStatus()).to.include({ downloaded: true });
         expect(fs.existsSync(path.join(getPaths().mediaWikiPath, 'index.php'))).to.be.true;
         expect(fs.readdirSync(path.join(getPaths().mediaWikiPath, 'extensions'))).to.deep.equal([]);
-        expect(settings()).not.to.include('TwoColConflict');
+        expect(settings()).not.to.include("wfLoadExtension( 'TwoColConflict' )").and.not.to.include('$wgTwoColConflict');
       });
 
       it('should refuse an archive for another branch of MediaWiki, or of another extension', async function() {

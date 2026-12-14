@@ -78,12 +78,15 @@ function errorPage(homeUrl, description) {
 class WikiView {
   // `onChange` is called when the page shown in the view changes (title, history)
   // `onNavigate(url)` when the main frame has gone to another page
-  constructor({ onChange = () => {}, onNavigate = () => {} } = {}) {
+  // `onRedirect(event)` when a load is redirected to another page of the wiki
+  // (event.url; event.preventDefault() stops the load)
+  constructor({ onChange = () => {}, onNavigate = () => {}, onRedirect = () => {} } = {}) {
     this.window = null;
     this.view = null;
     this.port = null;
     this.onChange = onChange;
     this.onNavigate = onNavigate;
+    this.onRedirect = onRedirect;
     this.layout = this.layout.bind(this);
   }
 
@@ -140,7 +143,13 @@ class WikiView {
       }
     };
     contents.on('will-navigate', keepInside);
-    contents.on('will-redirect', keepInside);
+    contents.on('will-redirect', event => {
+      if (!isWikiUrl(event.url, port)) {
+        keepInside(event);
+      } else if (this.view === view) {
+        this.onRedirect(event);
+      }
+    });
     contents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL, isMainFrame) => {
       if (isMainFrame && errorCode !== ERR_ABORTED && this.view === view) {
         contents.loadURL(errorPage(this.homeUrl(), `${errorDescription} (${errorCode})`));
@@ -227,6 +236,41 @@ class WikiView {
       postData: [{ type: 'rawData', bytes: Buffer.from(body, 'utf8') }],
       extraHeaders: 'Content-Type: application/x-www-form-urlencoded'
     });
+  }
+
+  // The edit token of whoever uses the wiki in the view (logged in or not), as
+  // the local API gives it to the view's own session (its cookies). Never
+  // through the page, never in an address that is shown or kept, never
+  // logged: the errors do not say what came back.
+  async editToken() {
+    if (!this.view) {
+      throw new Error('הוויקי אינו מוצג');
+    }
+    const url = `${this.homeUrl()}api.php?${new URLSearchParams({ action: 'query', meta: 'tokens', type: 'csrf', format: 'json', formatversion: '2' })}`;
+    const response = await this.view.webContents.session.fetch(url, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(15000) });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    let token;
+    try {
+      const answer = await response.json();
+      token = answer && answer.query && answer.query.tokens && answer.query.tokens.csrftoken;
+    } catch (error) {
+      throw new Error('the answer is not JSON');
+    }
+    // MediaWiki's tokens end with "+\\"
+    if (typeof token !== 'string' || !token.endsWith('+\\') || token.length > 200) {
+      throw new Error('the answer has no edit token');
+    }
+    return token;
+  }
+
+  // Load `url`, a page of the local wiki
+  load(url) {
+    if (this.view && isWikiUrl(url, this.port)) {
+      // A load replaced by another one rejects; nothing waits for it
+      Promise.resolve(this.view.webContents.loadURL(url)).catch(() => {});
+    }
   }
 
   // Navigation for the menu and the bar

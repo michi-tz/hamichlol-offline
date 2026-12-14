@@ -438,7 +438,7 @@ describe('Upgrading an installed wiki', function() {
       expect(version()).to.equal(NEW_VERSION);
       expect(fs.existsSync(extensionDir())).to.be.false;
       expect(fs.readdirSync(path.join(getPaths().mediaWikiPath, 'extensions'))).to.deep.equal(['Cite']);
-      expect(fs.readFileSync(path.join(getPaths().mediaWikiPath, wikiSettings.SETTINGS_FILE), 'utf8')).not.to.include('TwoColConflict');
+      expect(fs.readFileSync(path.join(getPaths().mediaWikiPath, wikiSettings.SETTINGS_FILE), 'utf8')).not.to.include("wfLoadExtension( 'TwoColConflict' )").and.not.to.include('$wgTwoColConflict');
     });
 
     it('should refuse an archive of another branch, and upgrade without it', async function() {

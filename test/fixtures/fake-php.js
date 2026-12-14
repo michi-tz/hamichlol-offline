@@ -31,6 +31,7 @@
 //                                 describing how it was started, but for the
 //                                 local API's requests of outbox.js
 //                                 (api.php: meta=siteinfo, the namespaces;
+//                                 meta=tokens, an anonymous edit token;
 //                                 prop=revisions with revids, a revision's text;
 //                                 with titles, a page's current revision;
 //                                 action=compare, a diff's table rows),
@@ -158,6 +159,10 @@ function localApi(url) {
   const params = url.searchParams;
   const wiki = readWiki();
   const names = { ...NAMESPACES, ...(wiki.namespaces || {}) };
+  if (params.get('meta') === 'tokens') {
+    // An anonymous user's edit token, as MediaWiki gives it
+    return { batchcomplete: true, query: { tokens: { csrftoken: '+\\' } } };
+  }
   if (params.get('meta') === 'siteinfo') {
     return { batchcomplete: true, query: { namespaces: Object.fromEntries(Object.entries(names).map(([id, name]) => [id, { id: Number(id), name }])) } };
   }
@@ -274,6 +279,26 @@ function editInWiki(title, text, summary) {
   const id = Math.max(0, ...wiki.revisions.map(revision => revision.id)) + 1;
   const timestamp = new Date().toISOString().replace(/[-:TZ]|\.\d+/g, '');
   wiki.revisions.push({ id, page: page.id, parent: page.latest, timestamp, local: false, user: 'Maintenance script', sha1: sha1Base36(saved), comment: summary, text: saved });
+  page.latest = id;
+  fs.writeFileSync(file, JSON.stringify(wiki));
+}
+
+// What a save from the edit page does to the wiki in $FAKE_PHP_WIKI: the
+// text becomes the page's new current revision, made here
+function saveInWiki(title, text, summary) {
+  const file = process.env.FAKE_PHP_WIKI;
+  if (!file || !fs.existsSync(file)) {
+    return;
+  }
+  const wiki = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const names = { ...NAMESPACES, ...(wiki.namespaces || {}) };
+  const page = wiki.pages.find(entry => fullTitle(names, entry) === title.replace(/_/g, ' '));
+  if (!page) {
+    return;
+  }
+  const id = Math.max(0, ...wiki.revisions.map(revision => revision.id)) + 1;
+  const timestamp = new Date().toISOString().replace(/[-:TZ]|\.\d+/g, '');
+  wiki.revisions.push({ id, page: page.id, parent: page.latest, timestamp, local: true, user: 'WikiAdmin', comment: summary, text });
   page.latest = id;
   fs.writeFileSync(file, JSON.stringify(wiki));
 }
@@ -460,23 +485,38 @@ if (args[0] === '-r') {
   http.createServer((request, response) => {
     const address = new URL(request.url, 'http://127.0.0.1');
     // The edit page, as a submitted form shows it (a minimal stand-in for
-    // MediaWiki's): the text in its box, the fields it came with
+    // MediaWiki's): the text in its box, the fields it came with, and its two
+    // save buttons on a form of a resolution. A save (no "show changes", the
+    // edit token, not the first post of a resolution, which MediaWiki answers
+    // with its conflict screen or the merge held back) puts the text on top of
+    // the page as a revision made here, and redirects to the page; with
+    // "save and upload", with the one-time code (HamichlolSettings.php)
     if (request.method === 'POST' && address.pathname === '/index.php' && address.searchParams.get('action') === 'submit') {
       let body = '';
       request.setEncoding('utf8');
       request.on('data', chunk => { body += chunk; });
       request.on('end', () => {
         const form = new URLSearchParams(body);
+        const title = address.searchParams.get('title');
+        const nonce = /^[0-9a-f]{32}$/.test(form.get('hamichlolNonce') || '') ? form.get('hamichlolNonce') : null;
+        if (!form.has('wpDiff') && !form.has('wpPreview') && form.get('wpEditToken') === '+\\' && !form.has('hamichlolResolveFirst')) {
+          // Line ends as MediaWiki keeps them (a browser sends \r\n)
+          saveInWiki(title, (form.get('wpTextbox1') || '').replace(/\r\n/g, '\n'), form.get('wpSummary') || '');
+          const uploaded = form.has('hamichlolResolve') && form.has('hamichlolUpload') && nonce ? `&hamichlolUploaded=${nonce}` : '';
+          response.writeHead(302, { Location: `/index.php?${new URLSearchParams({ title })}${uploaded}` });
+          response.end();
+          return;
+        }
+        const hidden = (name, value) => (value === null || value === undefined ? '' : `<input type="hidden" name="${name}" value="${escapeHtml(value)}">\n`);
         response.setHeader('Content-Type', 'text/html; charset=utf-8');
-        response.end(`<!DOCTYPE html><html dir="rtl" lang="he"><head><meta charset="utf-8"><title>עריכת הדף "${escapeHtml(address.searchParams.get('title'))}"</title></head>
-<body style="font-family: Arial; padding: 16px"><h1>עריכת הדף "${escapeHtml(address.searchParams.get('title'))}"</h1>
-<form id="editform" method="post" action="/index.php?title=${encodeURIComponent(address.searchParams.get('title'))}&amp;action=submit">
-<input type="hidden" name="editRevId" value="${escapeHtml(form.get('editRevId'))}">
-<input type="hidden" name="wpDiff" value="${escapeHtml(form.get('wpDiff'))}">
-<input type="hidden" name="wpUnicodeCheck" value="${escapeHtml(form.get('wpUnicodeCheck'))}">
-<input name="wpSummary" value="${escapeHtml(form.get('wpSummary'))}">
+        response.end(`<!DOCTYPE html><html dir="rtl" lang="he"><head><meta charset="utf-8"><title>עריכת הדף "${escapeHtml(title)}"</title></head>
+<body style="font-family: Arial; padding: 16px"><h1>עריכת הדף "${escapeHtml(title)}"</h1>
+<form id="editform" method="post" action="/index.php?title=${encodeURIComponent(title)}&amp;action=submit">
+${hidden('editRevId', form.get('editRevId'))}${hidden('wpEditToken', '+\\')}${hidden('wpUnicodeCheck', form.get('wpUnicodeCheck'))}${hidden('hamichlolResolve', form.get('hamichlolResolve'))}${hidden('hamichlolNonce', nonce)}<input name="wpSummary" value="${escapeHtml(form.get('wpSummary'))}">
 <textarea id="wpTextbox1" name="wpTextbox1" rows="10" cols="60">${escapeHtml(form.get('wpTextbox1'))}</textarea>
-<button type="submit" name="wpSave" value="1">שמירה</button></form></body></html>`);
+<input type="submit" id="wpSave" name="wpSave" value="שמירה">
+${form.has('hamichlolResolve') ? '<input type="submit" id="hamichlolUpload" name="hamichlolUpload" value="שמירה והעלאה לאתר">' : ''}
+<input type="hidden" name="wpUltimateParam" value="1"></form></body></html>`);
       });
       return;
     }

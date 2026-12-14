@@ -29,8 +29,65 @@ const path = require('path');
 
 const SETTINGS_FILE = 'HamichlolSettings.php';
 // The field of the edit form the app posts to resolve a conflict (main.js):
-// no VisualEditor on that form
+// no VisualEditor on that form. Its value is the kind of resolution: merged
+// from the edit's base ('1'), or saved over the current revision
+// (RESOLVE_OVERWRITE: where the base is not known)
 const RESOLVE_FIELD = 'hamichlolResolve';
+const RESOLVE_OVERWRITE = 'overwrite';
+// Sent with the first post of a merge alone (the save attempt), and not
+// carried on: a merge that succeeds there is held back, with a message,
+// instead of being saved before the user saw anything
+const RESOLVE_FIRST_FIELD = 'hamichlolResolveFirst';
+// The app's one-time code of the resolution (32 hexadecimal digits), carried
+// through the form; the button that saves and uploads; and the parameter of
+// the address MediaWiki redirects to after a save made with that button
+const RESOLVE_NONCE_FIELD = 'hamichlolNonce';
+const RESOLVE_UPLOAD_BUTTON = 'hamichlolUpload';
+const RESOLVE_UPLOADED_PARAM = 'hamichlolUploaded';
+
+// What the edit page says while a conflict is resolved (Hebrew, plain text).
+// The label of the second button, and what each button does
+const RESOLVE_UPLOAD_LABEL = 'שמירה והעלאה לאתר';
+const RESOLVE_BUTTONS = 'כפתור השמירה הרגיל שומר בוויקי המקומי בלבד, ואחריו נפתח מסך העריכות הממתינות להעלאה; "שמירה והעלאה לאתר" שומר ומעלה את העריכה לאתר מיד, בלי שאלה נוספת.';
+const RESOLVE_BUTTONS_OVERWRITE = 'כפתור השמירה הרגיל שומר בוויקי המקומי בלבד, ואחריו נפתח מסך העריכות הממתינות להעלאה; "שמירה והעלאה לאתר" שומר ומחליף מיד גם את הטקסט שבאתר, בלי שאלה נוספת.';
+const RESOLVE_TEXTS = {
+  // TwoColConflict's screen: a two-way diff of the current text and the
+  // user's, every row that differs preselected to the user's (its
+  // HtmlSideSelectorComponent), so a save without a choice drops every change
+  // of the site, also the ones the user did not touch
+  twoColumns: `פתרון התנגשות: המיזוג האוטומטי לא הצליח. בכל שורה שבה הטקסט שבאתר שונה מהטקסט שלכם, בוחרים אחד מהם. מראש מסומן בכל שורה כזו הטקסט שלכם, ולכן שמירה בלי לבחור מוחקת את כל מה שהשתנה באתר בשורות האלה. ${RESOLVE_BUTTONS}`,
+  // MediaWiki's own conflict screen: the upper box is the current text, saved
+  core: `פתרון התנגשות: המיזוג האוטומטי לא הצליח. התיבה העליונה מכילה את הטקסט שבאתר, והיא מה שיישמר. התיבה התחתונה מכילה את הטקסט שלכם, ובין שתיהן מוצגים ההבדלים. העתיקו לתיבה העליונה את מה שאתם רוצים לשמור מהטקסט שלכם, ואז שמרו. ${RESOLVE_BUTTONS}`,
+  // The form before a save was tried (a session that failed, say)
+  merge: `פתרון התנגשות: בשמירה, השינויים שלכם ימוזגו עם השינויים שבאתר. אם הם נוגעים באותן שורות או בשורות סמוכות, ייפתח מסך שבו בוחרים מה לשמור. ${RESOLVE_BUTTONS}`,
+  // A merge that succeeded on the first post, held back (an error box)
+  held: `השינויים שלכם והשינויים שבאתר לא נוגעים באותן שורות, ולכן אפשר למזג אותם: בשמירה יישמרו גם שינויי האתר וגם השינויים שלכם. עדיין לא נשמר דבר. ${RESOLVE_BUTTONS}`,
+  overwrite: `פתרון התנגשות: לא ידוע על איזו גרסה נעשתה העריכה, ולכן אי אפשר למזג. ההבדלים מראים מה ישתנה: שמירה תחליף את הטקסט שבאתר בטקסט שבטופס. ${RESOLVE_BUTTONS_OVERWRITE}`
+};
+
+// The fields of the first post of a resolution (main.js; the system test
+// sends the same): the edit's text and summary, the local revision it was
+// made on (editRevId; never wpEdittime, which MediaWiki does not move on
+// after a conflict), and the one-time code. A merge is a save attempt with
+// the user's edit token, so the first answer is the conflict screen, or the
+// merge held back (RESOLVE_FIRST_FIELD). An overwrite shows the changes
+// (wpDiff, which needs no token). Without a token (none could be had),
+// MediaWiki shows the form back (session_fail_preview) and saves nothing.
+function resolveFormFields({ text, summary, editRevId, againstCurrent, token, nonce }) {
+  const fields = { wpTextbox1: text, wpSummary: summary, editRevId: String(editRevId) };
+  if (againstCurrent) {
+    Object.assign(fields, { wpDiff: '1', [RESOLVE_FIELD]: RESOLVE_OVERWRITE });
+  } else {
+    Object.assign(fields, { wpSave: '1', [RESOLVE_FIELD]: '1', [RESOLVE_FIRST_FIELD]: '1' }, token ? { wpEditToken: token } : {});
+  }
+  // MediaWiki takes a form without its last field for a cut one
+  return { ...fields, [RESOLVE_NONCE_FIELD]: nonce, wpUnicodeCheck: UNICODE_CHECK, wpUltimateParam: '1' };
+}
+
+// MediaWiki's check that the form came through as Unicode (EditPage::UNICODE_CHECK)
+const UNICODE_CHECK = 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ';
+
+const escapeHtml = text => String(text).replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`);
 // Around the lines of the downloaded extensions, which need no update.php
 // (see settingsHash)
 const DOWNLOADED_BLOCK_START = '## Not in the release archive: downloaded by the app (the owner\'s exception, 8 December 2026)';
@@ -173,6 +230,99 @@ function availableExtensions(mediaWikiDir) {
   return [...EXTENSIONS, ...DOWNLOADED_EXTENSIONS].filter(name => fs.existsSync(path.join(mediaWikiDir, 'extensions', name, 'extension.json')));
 }
 
+// The hooks of a conflict resolved in the local edit page (main.js), active
+// only on requests that carry RESOLVE_FIELD. Checked against MediaWiki 1.46.2
+// and TwoColConflict REL1_46.
+function resolveHooks() {
+  const field = phpString(RESOLVE_FIELD);
+  const nonce = phpString(RESOLVE_NONCE_FIELD);
+  const request = '\\MediaWiki\\Context\\RequestContext::getMain()->getRequest()';
+  const notice = name => phpString(escapeHtml(RESOLVE_TEXTS[name]));
+  return [
+    '## Resolving a conflict: the app posts the edit form with the field hamichlolResolve.',
+    '## No VisualEditor there: its switch would take the text box into an editor that saves',
+    '## over the current revision, without the three-way merge the form makes.',
+    "$wgHooks['VisualEditorBeforeEditor'][] = static function () {",
+    `\treturn !${request}->getCheck( ${field} );`,
+    '};',
+    '# The kind of resolution and the app\'s one-time code go on in the form, through the',
+    '# conflict screen to the save (the field of the first post does not)',
+    "$wgHooks['EditPage::showEditForm:fields'][] = static function ( $editPage, $output ) {",
+    `\t$mode = $output->getRequest()->getVal( ${field} );`,
+    '\tif ( $mode === null ) {',
+    '\t\treturn;',
+    '\t}',
+    `\t$output->addHTML( \\MediaWiki\\Html\\Html::hidden( ${field}, $mode === ${phpString(RESOLVE_OVERWRITE)} ? ${phpString(RESOLVE_OVERWRITE)} : '1' ) );`,
+    `\t$code = (string)$output->getRequest()->getVal( ${nonce}, '' );`,
+    "\tif ( preg_match( '/^[0-9a-f]{32}$/D', $code ) ) {",
+    `\t\t$output->addHTML( \\MediaWiki\\Html\\Html::hidden( ${nonce}, $code ) );`,
+    '\t}',
+    '};',
+    '# The first post is a save attempt. It runs only after a merge succeeded (no conflict),',
+    '# and holds it back with a message: nothing is saved before the user saw it. The next',
+    '# save, without the field, merges and saves.',
+    "$wgHooks['EditFilterMergedContent'][] = static function ( $context, $content, $status, $summary, $user, $minorEdit ) {",
+    `\tif ( !$context->getRequest()->getCheck( ${phpString(RESOLVE_FIRST_FIELD)} ) || !$context->getRequest()->getCheck( ${field} ) ) {`,
+    '\t\treturn true;',
+    '\t}',
+    "\t$GLOBALS['hamichlolResolveHeld'] = true;",
+    `\t$status->fatal( new \\MediaWiki\\Language\\RawMessage( ${phpString(RESOLVE_TEXTS.held)} ) );`,
+    '\treturn false;',
+    '};',
+    '# What the screen shows and what saving does, at its top (not with the message above)',
+    "$wgHooks['EditPage::showEditForm:initial'][] = static function ( $editPage, $output ) {",
+    `\t$mode = $output->getRequest()->getVal( ${field} );`,
+    "\tif ( $mode === null || !empty( $GLOBALS['hamichlolResolveHeld'] ) ) {",
+    '\t\treturn;',
+    '\t}',
+    '\tif ( $editPage->isConflict ) {',
+    "\t\t$twoColumns = \\MediaWiki\\Registration\\ExtensionRegistry::getInstance()->isLoaded( 'TwoColConflict' )",
+    "\t\t\t&& \\MediaWiki\\MediaWikiServices::getInstance()->getService( 'TwoColConflictContext' )",
+    '\t\t\t\t->shouldTwoColConflictBeShown( $editPage->getContext()->getUser(), $editPage->getTitle() );',
+    `\t\t$text = $twoColumns ? ${notice('twoColumns')} : ${notice('core')};`,
+    '\t} else {',
+    `\t\t$text = $mode === ${phpString(RESOLVE_OVERWRITE)} ? ${notice('overwrite')} : ${notice('merge')};`,
+    '\t}',
+    "\t$editPage->editFormPageTop .= \\MediaWiki\\Html\\Html::noticeBox( $text, 'hamichlol-resolve-notice' );",
+    '};',
+    '# A second button next to "save": saves the same, and the app then uploads the edit',
+    "$wgHooks['EditPageBeforeEditButtons'][] = static function ( $editPage, &$buttons, &$tabindex ) {",
+    `\tif ( !$editPage->getContext()->getRequest()->getCheck( ${field} ) || !isset( $buttons['save'] ) ) {`,
+    '\t\treturn;',
+    '\t}',
+    '\t$upload = new \\OOUI\\ButtonInputWidget( [',
+    `\t\t'name' => ${phpString(RESOLVE_UPLOAD_BUTTON)},`,
+    `\t\t'id' => ${phpString(`${RESOLVE_UPLOAD_BUTTON}Widget`)},`,
+    `\t\t'inputId' => ${phpString(RESOLVE_UPLOAD_BUTTON)},`,
+    "\t\t'useInputTag' => true,",
+    "\t\t'type' => 'submit',",
+    "\t\t'flags' => [ 'progressive' ],",
+    `\t\t'label' => ${phpString(RESOLVE_UPLOAD_LABEL)},`,
+    "\t\t'tabIndex' => ++$tabindex,",
+    '\t] );',
+    '\t$ordered = [];',
+    '\tforeach ( $buttons as $key => $button ) {',
+    '\t\t$ordered[$key] = $button;',
+    "\t\tif ( $key === 'save' ) {",
+    `\t\t\t$ordered[${phpString(RESOLVE_UPLOAD_BUTTON)}] = $upload;`,
+    '\t\t}',
+    '\t}',
+    '\t$buttons = $ordered;',
+    '};',
+    '# Saved with that button: the address MediaWiki goes to after the save carries the',
+    '# one-time code (only after a successful save of an existing page, AS_SUCCESS_UPDATE)',
+    "$wgHooks['ArticleUpdateBeforeRedirect'][] = static function ( $article, &$sectionanchor, &$extraq ) {",
+    `\t$request = ${request};`,
+    `\t$code = (string)$request->getVal( ${nonce}, '' );`,
+    `\tif ( $request->wasPosted() && $request->getCheck( ${field} ) && $request->getCheck( ${phpString(RESOLVE_UPLOAD_BUTTON)} )`,
+    "\t\t&& preg_match( '/^[0-9a-f]{32}$/D', $code )",
+    '\t) {',
+    `\t\t$extraq .= ( $extraq === '' ? '' : '&' ) . ${phpString(`${RESOLVE_UPLOADED_PARAM}=`)} . $code;`,
+    '\t}',
+    '};'
+  ];
+}
+
 // Content of HamichlolSettings.php for the MediaWiki tree in `mediaWikiDir`.
 function buildSettings(mediaWikiDir) {
   const extensions = availableExtensions(mediaWikiDir);
@@ -229,18 +379,7 @@ function buildSettings(mediaWikiDir) {
     '# Off on the site too: {{#len:}} and the other string functions stay unparsed there',
     '$wgPFEnableStringFunctions = false;',
     '',
-    '## Resolving a conflict: the app posts the edit form with the field hamichlolResolve.',
-    '## No VisualEditor there: its switch would take the text box into an editor that saves',
-    '## over the current revision, without the three-way merge the form makes.',
-    "$wgHooks['VisualEditorBeforeEditor'][] = static function () {",
-    `\treturn !\\MediaWiki\\Context\\RequestContext::getMain()->getRequest()->getCheck( ${phpString(RESOLVE_FIELD)} );`,
-    '};',
-    '# The field goes on in the form, through the conflict screen to the save',
-    "$wgHooks['EditPage::showEditForm:fields'][] = static function ( $editPage, $output ) {",
-    `\tif ( $output->getRequest()->getCheck( ${phpString(RESOLVE_FIELD)} ) ) {`,
-    `\t\t$output->addHTML( \\MediaWiki\\Html\\Html::hidden( ${phpString(RESOLVE_FIELD)}, '1' ) );`,
-    '\t}',
-    '};',
+    ...resolveHooks(),
     '',
     '## Offline: nothing may wait for a service on the network',
     '$wgUseInstantCommons = false;',
@@ -560,6 +699,15 @@ module.exports = {
   removeInclude,
   settingsHash,
   RESOLVE_FIELD,
+  RESOLVE_OVERWRITE,
+  RESOLVE_FIRST_FIELD,
+  RESOLVE_NONCE_FIELD,
+  RESOLVE_UPLOAD_BUTTON,
+  RESOLVE_UPLOADED_PARAM,
+  RESOLVE_UPLOAD_LABEL,
+  RESOLVE_TEXTS,
+  UNICODE_CHECK,
+  resolveFormFields,
   makeProgramsExecutable,
   LUA_INTERPRETER_FILE,
   fixWindowsLuaLaunch,

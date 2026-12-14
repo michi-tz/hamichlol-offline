@@ -1,5 +1,6 @@
 const electron = require('electron');
 const { app, BrowserWindow, Menu, ipcMain, net, shell, dialog } = electron;
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const serverManager = require('./server-manager');
@@ -74,26 +75,27 @@ const wikiView = new WikiView({
     updateWindowTitle();
     sendToPage('wiki-changed', wikiInfo());
   },
-  onNavigate: url => resolutionNavigated(url)
+  onNavigate: url => resolutionNavigated(url),
+  onRedirect: event => wikiRedirected(event)
 });
 
 // A conflict being resolved in the wiki's own edit page (see
-// resolveFromScreen): { title, againstCurrent, seenForm }, or null
+// resolveFromScreen): { title, localRev (of the conflict), againstCurrent,
+// siteCopy, seenForm, nonce (the one-time code of its form, until used),
+// upload (saved with the button that also uploads) }, or null
 let resolving = null;
 
-// The form opens on the edit's base, and MediaWiki merges on save. Its first
-// screen shows the site's current text against the user's, which reads as if
-// the site's changes were to be deleted: the bar says they are kept (the
-// owner's decision, 9 December 2026). MediaWiki's merge (diff3) takes lines
-// next to the user's changes for a conflict too.
-const RESOLVE_NOTICE = 'ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך התנגשות. שמרו כדי לסיים';
-// TwoColConflict's screen: two columns, the site's on the right (RTL), and a choice per row
-const RESOLVE_NOTICE_TWO_COLUMNS = 'ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך שבו בוחרים בכל שורה. שמרו כדי לסיים';
+// What the bar says while a conflict is resolved. The edit page itself says
+// what to do and what each of its two save buttons does (HamichlolSettings.php,
+// wikiSettings.RESOLVE_TEXTS): its first answer is already the conflict screen,
+// the merge held back, or (overwrite) the changes. Planner's decision after the
+// owner's wet test, 14 December 2026, awaiting the owner's confirmation.
+const RESOLVE_NOTICE = 'פתרון התנגשות בוויקי המקומי. מה לעשות, ומה עושה כל אחד משני כפתורי השמירה, כתוב בראש הדף';
 // When the site's text was put on top of the page for the resolution (the
 // site's revision is older than the edit): what the page shows until it is saved
 const RESOLVE_NOTICE_SITE_COPY = 'הדף מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה';
 // No local revision the edit was made on is known: saving replaces the site's text
-const RESOLVE_NOTICE_UNKNOWN = 'האפליקציה לא יכלה לדעת על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר בטקסט שבטופס, כפי שמראים ההבדלים. שמרו כדי לסיים';
+const RESOLVE_NOTICE_UNKNOWN = 'לא ידוע על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר בטקסט שבטופס. פרטים בראש הדף';
 
 // What the bar shows of the wiki: the page, and the guidance while a conflict
 // is resolved (notice), with the title of the page resolved (noticePage). The
@@ -103,7 +105,7 @@ function wikiInfo() {
   if (!resolving) {
     return info;
   }
-  const guidance = resolving.againstCurrent ? RESOLVE_NOTICE_UNKNOWN : resolving.twoColumns ? RESOLVE_NOTICE_TWO_COLUMNS : RESOLVE_NOTICE;
+  const guidance = resolving.againstCurrent ? RESOLVE_NOTICE_UNKNOWN : RESOLVE_NOTICE;
   return { ...info, notice: `${guidance}${resolving.siteCopy ? `. ${RESOLVE_NOTICE_SITE_COPY}` : ''}`, noticePage: resolving.title };
 }
 
@@ -118,8 +120,9 @@ function isEditFormOf(url, title) {
 }
 
 // The resolution ends when the wiki leaves the edit page: saved (MediaWiki
-// shows the page), or left without saving. A scan then finds what became of
-// the edit; leaving without saving changes nothing.
+// redirects to the page), or left without saving. A navigation before the
+// form was seen is the load of the first post itself (see resolveFromScreen).
+// A scan then finds what became of the edit (afterResolution).
 function resolutionNavigated(url) {
   if (!resolving) {
     return;
@@ -133,13 +136,73 @@ function resolutionNavigated(url) {
   }
 }
 
+// A redirect of the wiki view. MediaWiki's redirect after a save made with
+// "save and upload" carries the resolution's one-time code
+// (wikiSettings.RESOLVE_UPLOADED_PARAM). Such an address is never followed:
+// the page is loaded without it, so the code stays out of the history and the
+// address. The code counts once, only while that title is resolved, only from
+// its edit page, and only if it is the one sent with its form; whether the
+// edit is uploaded is then up to the scan (afterResolution).
+function wikiRedirected(event) {
+  let target;
+  try {
+    target = new URL(event.url);
+  } catch (error) {
+    return;
+  }
+  if (!target.searchParams.has(wikiSettings.RESOLVE_UPLOADED_PARAM)) {
+    return;
+  }
+  const code = target.searchParams.get(wikiSettings.RESOLVE_UPLOADED_PARAM);
+  target.searchParams.delete(wikiSettings.RESOLVE_UPLOADED_PARAM);
+  event.preventDefault();
+  if (resolving && resolving.nonce && code === resolving.nonce && event.isMainFrame !== false &&
+    wikiView.webContents && isEditFormOf(wikiView.webContents.getURL(), resolving.title)) {
+    resolving.nonce = null;
+    resolving.upload = true;
+  }
+  wikiView.load(target.href);
+}
+
 function endResolution() {
   if (!resolving) {
     return;
   }
+  const ended = resolving;
   resolving = null;
   sendToPage('wiki-changed', wikiInfo());
-  outbox.scan().catch(error => console.error('Looking for local edits failed:', error.message));
+  afterResolution(ended).catch(error => console.error('Looking for local edits failed:', error.message));
+}
+
+// What the scan after a resolution found: saved (the conflict became an edit
+// waiting to be uploaded, at a new revision of the page) or not (left without
+// saving: nothing changes). Saved, the screen of the edits waiting to be
+// uploaded opens again, the edit chosen (as every edit that can be uploaded);
+// saved with "save and upload", the edit is uploaded first, with the checks of
+// an upload from the screen but no question (the button said it), and the
+// screen shows how it went. Planner's decision after the owner's wet test
+// and the owner's decision, 14 December 2026.
+async function afterResolution(ended) {
+  await outbox.scan();
+  const entry = outbox.getStatus().entries.find(item => item.title === ended.title);
+  if (!entry || !entry.uploadable || entry.localRev === ended.localRev) {
+    return;
+  }
+  if (!mainWindow || mainWindow.isDestroyed() || !getStatus().running) {
+    return;
+  }
+  if (!ended.upload) {
+    openOutbox();
+    return;
+  }
+  // Taken before the screen opens: its opening imports nothing meanwhile
+  const started = uploadFromScreen([{ title: entry.title, localRev: entry.localRev }], { confirm: false });
+  openOutbox();
+  const outcome = await started;
+  if (!outcome.success) {
+    outboxScreen.error = outcome.error;
+    sendOutbox();
+  }
 }
 
 // Hebrew user interface for what Chromium draws itself: the menu bar (right to
@@ -761,18 +824,16 @@ function invalidTitle() {
   return { success: false, error: 'אין בדף הזה עריכה מקומית שממתינה להעלאה' };
 }
 
-// MediaWiki's check that the form came through as Unicode (EditPage::UNICODE_CHECK)
-const UNICODE_CHECK = 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ';
-
 // Resolve the conflict of an edit in the local wiki's own edit page, as the
 // user asks (decided 8 December 2026): the site's current revision is brought
 // here (outbox.prepareResolution), then the screen closes and the wiki shows
-// the edit page of the title, sent as a form: the edit's text, its summary,
-// the local revision it was made on (editRevId; never wpEdittime, which
-// MediaWiki does not move on after a conflict) and "show changes" (wpDiff,
-// which needs no edit token; the page that comes back has the user's own).
-// Saved there, MediaWiki merges it into the site's revision, or shows its
-// conflict screen. Tried against a real local MediaWiki 1.46.2.
+// the edit page of the title, sent as a form (wikiSettings.resolveFormFields).
+// Since 14 December 2026 (the planner's decision after the owner's wet test)
+// the first post of a merge is a save attempt, with the user's edit token,
+// had here through the wiki view's own session: its answer is MediaWiki's
+// conflict screen, or the merge held back with a message (nothing is saved
+// before the user saw it). The overwrite case shows the changes, as before.
+// Tried against a real local MediaWiki 1.46.2.
 async function resolveFromScreen(value) {
   const title = entryTitle(value);
   if (!title) {
@@ -804,40 +865,64 @@ async function resolveFromScreen(value) {
   if (!wikiView.isShown()) {
     return { success: false, error: 'הוויקי אינו מוצג' };
   }
+  const now = outbox.getStatus().entries.find(item => item.title === title);
+  // The user's edit token, as the edit page would have it. Without one the
+  // form comes back unsaved (MediaWiki's session_fail_preview), with a token
+  let token = null;
+  if (!prepared.againstCurrent) {
+    try {
+      token = await wikiView.editToken();
+    } catch (error) {
+      console.error('Could not get an edit token from the local wiki:', error.message);
+    }
+  }
   closeOutbox({ refocus: false });
-  resolving = {
+  const current = {
     title,
+    localRev: now ? now.localRev : entry.localRev,
     againstCurrent: prepared.againstCurrent,
     siteCopy: Boolean(prepared.siteCopy),
-    twoColumns: wikiSettings.loadsDownloadedExtension(getPaths().mediaWikiPath, 'TwoColConflict'),
-    seenForm: false
+    seenForm: false,
+    nonce: crypto.randomBytes(16).toString('hex'),
+    upload: false
   };
+  resolving = current;
   sendToPage('wiki-changed', wikiInfo());
   try {
-    await wikiView.openEditForm(title, {
-      wpTextbox1: prepared.text,
-      wpSummary: prepared.summary,
-      editRevId: String(prepared.editRevId),
-      wpDiff: '1',
-      // No VisualEditor on this form (HamichlolSettings.php)
-      [wikiSettings.RESOLVE_FIELD]: '1',
-      wpUltimateParam: '1',
-      wpUnicodeCheck: UNICODE_CHECK
-    });
+    await wikiView.openEditForm(title, wikiSettings.resolveFormFields({
+      text: prepared.text,
+      summary: prepared.summary,
+      editRevId: prepared.editRevId,
+      againstCurrent: prepared.againstCurrent,
+      token,
+      nonce: current.nonce
+    }));
   } catch (error) {
-    resolving = null;
-    sendToPage('wiki-changed', wikiInfo());
+    if (resolving === current) {
+      resolving = null;
+      sendToPage('wiki-changed', wikiInfo());
+    }
     return { success: false, error: `לא הצלחתי לפתוח את טופס העריכה: ${error.message}` };
+  }
+  // The answer to the first post was not the edit page (a save went through,
+  // and MediaWiki redirected to the page): the resolution ends there
+  if (resolving === current && !current.seenForm) {
+    if (wikiView.webContents && isEditFormOf(wikiView.webContents.getURL(), title)) {
+      current.seenForm = true;
+    } else {
+      endResolution();
+    }
   }
   wikiView.focus();
   return { success: true };
 }
 
-// Upload the edits the user chose, after asking: `chosen` is
+// Upload the edits the user chose, after asking (unless `confirm` is false:
+// see afterResolution): `chosen` is
 // [{ title, localRev }], the revisions the screen showed. Only edits that can
 // be uploaded, and may be, are taken (never a conflict), and only at the
 // revision chosen: the page may have been edited again since.
-async function uploadFromScreen(chosen) {
+async function uploadFromScreen(chosen, { confirm = true } = {}) {
   if (!Array.isArray(chosen) || chosen.length === 0 || chosen.length > 500) {
     return { success: false, error: 'לא נבחרו עריכות להעלאה' };
   }
@@ -856,25 +941,32 @@ async function uploadFromScreen(chosen) {
       items.push({ title, localRev });
     }
   }
+  return startUpload(items, { confirm });
+}
+
+// Upload `items` ([{ title, localRev }], checked as above): after asking, or
+// with no question where the user already said so (confirm false: "save and
+// upload" in the edit page). Refused while another upload or an import runs,
+// or while logged out. The question is asked with the upload taken: a second
+// request meanwhile is refused, not asked again.
+function startUpload(items, { confirm }) {
   if (outboxScreen.uploading) {
-    return { success: false, error: 'העלאה אחרת עדיין מתבצעת' };
+    return Promise.resolve({ success: false, error: 'העלאה אחרת עדיין מתבצעת' });
   }
   if (outbox.getStatus().refreshing) {
-    return { success: false, error: 'דפים מיובאים עכשיו מהאתר. אפשר להעלות כשהייבוא יסתיים' };
+    return Promise.resolve({ success: false, error: 'דפים מיובאים עכשיו מהאתר. אפשר להעלות כשהייבוא יסתיים' });
   }
   const { username, loggedIn } = account.getStatus();
   if (!loggedIn) {
-    return { success: false, error: 'יש להתחבר לאתר לפני העלאת עריכות' };
+    return Promise.resolve({ success: false, error: 'יש להתחבר לאתר לפני העלאת עריכות' });
   }
-  // Taken before asking: a second request meanwhile is refused, not asked again
   outboxScreen.uploading = true;
   sendOutbox();
-  try {
-    return await confirmAndUpload(items, username);
-  } finally {
-    outboxScreen.uploading = false;
-    sendOutbox();
-  }
+  return (confirm ? confirmAndUpload(items, username) : uploadNow(items))
+    .finally(() => {
+      outboxScreen.uploading = false;
+      sendOutbox();
+    });
 }
 
 async function confirmAndUpload(items, username) {
@@ -892,6 +984,10 @@ async function confirmAndUpload(items, username) {
   if (response !== 0) {
     return { success: false, cancelled: true };
   }
+  return uploadNow(items);
+}
+
+async function uploadNow(items) {
   outboxScreen.results = {};
   outboxScreen.error = null;
   sendOutbox();

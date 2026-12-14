@@ -63,7 +63,7 @@ describe('App-managed wiki settings', function() {
     it('should enable the downloaded TwoColConflict for everyone, only when it is there', function() {
       tree(['Cite']);
       const without = buildSettings(mw);
-      expect(without).not.to.include('TwoColConflict');
+      expect(without).not.to.include("wfLoadExtension( 'TwoColConflict' )");
 
       tree(['Cite', 'TwoColConflict']);
       const withIt = buildSettings(mw);
@@ -100,7 +100,58 @@ describe('App-managed wiki settings', function() {
       expect(source).to.include("$wgHooks['VisualEditorBeforeEditor'][] = static function () {")
         .and.to.include("getRequest()->getCheck( 'hamichlolResolve' )")
         .and.to.include("$wgHooks['EditPage::showEditForm:fields'][]")
-        .and.to.include("Html::hidden( 'hamichlolResolve', '1' )");
+        // The kind of resolution and the one-time code, carried on; the
+        // field of the first post, not
+        .and.to.include("Html::hidden( 'hamichlolResolve', $mode === 'overwrite' ? 'overwrite' : '1' )")
+        .and.to.include("Html::hidden( 'hamichlolNonce', $code )");
+      expect(source).not.to.include("Html::hidden( 'hamichlolResolveFirst'");
+    });
+
+    // Their effect on a real MediaWiki: the system test (real-software.system.js)
+    it('should hold back a merge on the first post, explain the screens, and offer to save and upload', function() {
+      tree([]);
+      const source = buildSettings(mw);
+      const hook = name => {
+        const start = source.indexOf(`$wgHooks['${name}'][]`);
+        expect(start, name).to.not.equal(-1);
+        return source.slice(start, source.indexOf('\n};', start));
+      };
+      // After a merge that succeeded, only with the field of the first post
+      expect(hook('EditFilterMergedContent')).to.include("getCheck( 'hamichlolResolveFirst' )").and.to.include('return false;')
+        .and.to.include(`RawMessage( '${wikiSettings.RESOLVE_TEXTS.held}' )`);
+      // A notice by screen, not with the message of the merge held back
+      const notice = hook('EditPage::showEditForm:initial');
+      expect(notice).to.include('$editPage->isConflict').and.to.include("$GLOBALS['hamichlolResolveHeld']")
+        .and.to.include("getService( 'TwoColConflictContext' )").and.to.include('editFormPageTop .=');
+      const html = text => text.replace(/"/g, '&#34;');
+      for (const name of ['twoColumns', 'core', 'merge', 'overwrite']) {
+        expect(notice, name).to.include(`'${html(wikiSettings.RESOLVE_TEXTS[name])}'`);
+      }
+      // The second button, right after "save", on forms of a resolution alone
+      expect(hook('EditPageBeforeEditButtons')).to.include("getCheck( 'hamichlolResolve' )").and.to.include("'name' => 'hamichlolUpload'")
+        .and.to.include("'label' => 'שמירה והעלאה לאתר'").and.to.include("if ( $key === 'save' )");
+      // The code after a save made with it alone
+      expect(hook('ArticleUpdateBeforeRedirect')).to.include("getCheck( 'hamichlolUpload' )").and.to.include("'hamichlolUploaded=' . $code")
+        .and.to.include("preg_match( '/^[0-9a-f]{32}$/D', $code )");
+      // Plain Hebrew; each says what the two buttons do
+      for (const [name, text] of Object.entries(wikiSettings.RESOLVE_TEXTS)) {
+        expect(text, name).to.include('"שמירה והעלאה לאתר"').and.to.include('כפתור השמירה הרגיל');
+      }
+    });
+
+    it('should post a merge as a save attempt with the token, and an overwrite as "show changes"', function() {
+      const nonce = 'a'.repeat(32);
+      const merge = wikiSettings.resolveFormFields({ text: 'טקסט', summary: 'תקציר', editRevId: 7, againstCurrent: false, token: 'abc+\\', nonce });
+      expect(merge).to.deep.equal({
+        wpTextbox1: 'טקסט', wpSummary: 'תקציר', editRevId: '7', wpSave: '1', hamichlolResolve: '1', hamichlolResolveFirst: '1', wpEditToken: 'abc+\\',
+        hamichlolNonce: nonce, wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ', wpUltimateParam: '1'
+      });
+      expect(Object.keys(merge).pop()).to.equal('wpUltimateParam');
+      expect(wikiSettings.resolveFormFields({ text: 'טקסט', summary: '', editRevId: 7, againstCurrent: false, token: null, nonce })).to.not.have.property('wpEditToken');
+      const overwrite = wikiSettings.resolveFormFields({ text: 'טקסט', summary: '', editRevId: 8, againstCurrent: true, token: 'abc+\\', nonce });
+      expect(overwrite).to.deep.equal({
+        wpTextbox1: 'טקסט', wpSummary: '', editRevId: '8', wpDiff: '1', hamichlolResolve: 'overwrite', hamichlolNonce: nonce, wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ', wpUltimateParam: '1'
+      });
     });
 
     it('should leave CodeEditor off without WikiEditor, which it needs', function() {

@@ -938,7 +938,7 @@ describe('Application window (dev mode)', function() {
       expect(shown.editRevId).to.equal('500');
       // The guidance, in the bar, in place of the title
       await page.waitForSelector('#wikiNotice', { state: 'visible' });
-      expect(await page.textContent('#wikiNoticeText')).to.equal('ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך התנגשות. שמרו כדי לסיים');
+      expect(await page.textContent('#wikiNoticeText')).to.equal('פתרון התנגשות בוויקי המקומי. מה לעשות, ומה עושה כל אחד משני כפתורי השמירה, כתוב בראש הדף');
       expect(await page.textContent('#wikiNoticePage')).to.equal('תל אביב');
       expect(await page.isVisible('#wikiTitle')).to.be.false;
       if (SCREENS) {
@@ -992,7 +992,7 @@ describe('Application window (dev mode)', function() {
         fs.writeFileSync(path.join(SCREENS, '10-site-copy-bar.png'), Buffer.from(bar, 'base64'));
       }
       // The guidance comes first and the title after it, apart
-      expect(await page.textContent('#wikiNoticeText')).to.match(/^ההבדלים מוצגים/);
+      expect(await page.textContent('#wikiNoticeText')).to.match(/^פתרון התנגשות/);
       expect(await page.textContent('#wikiNoticePage')).to.equal('תל אביב');
       expect(await page.getAttribute('#wikiNotice', 'title')).to.match(/העריכה שלך שמורה\nדף: תל אביב$/);
 
@@ -1009,11 +1009,9 @@ describe('Application window (dev mode)', function() {
       const copy = 'הדף מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה';
       const guidance = {
         mergeWithCopy: await page.textContent('#wikiNoticeText'),
-        overwrite: 'האפליקציה לא יכלה לדעת על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר בטקסט שבטופס, כפי שמראים ההבדלים. שמרו כדי לסיים',
-        twoColumns: 'ההבדלים מוצגים מול הטקסט שבאתר, אבל בשמירה שינויי האתר נשמרים, אלא אם הם בשורות ששיניתם או לידן: אז נפתח מסך שבו בוחרים בכל שורה. שמרו כדי לסיים'
+        overwrite: 'לא ידוע על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר בטקסט שבטופס. פרטים בראש הדף'
       };
       guidance.overwriteWithCopy = `${guidance.overwrite}. ${copy}`;
-      guidance.twoColumnsWithCopy = `${guidance.twoColumns}. ${copy}`;
       const fits = await page.evaluate(texts => {
         const indicator = document.getElementById('serversIndicator');
         indicator.className = 'bar-status error';
@@ -1051,6 +1049,82 @@ describe('Application window (dev mode)', function() {
       }
       const kept = JSON.parse(fs.readFileSync(path.join(dataDir, 'sync-outbox.json'), 'utf8')).entries['תל אביב'];
       expect(kept).to.include({ status: 'conflict', localRev: 501, showsSiteCopy: true });
+    });
+
+    // The edit in the experiments page in conflict (which revision of the
+    // site it was made on is not known: its record names another time), and
+    // a newer revision on the site; resolved in the edit page, saved there
+    // with one of its two buttons
+    async function resolveExperiments(button) {
+      fs.writeFileSync(path.join(dataDir, 'sync-pages.json'), JSON.stringify({
+        'ירושלים': { rev: 5000, timestamp: '2026-11-01T10:00:00Z' },
+        [EXPERIMENTS]: { rev: 7000, timestamp: '2026-11-02T11:00:00Z' },
+        'תל אביב': { rev: 9001, timestamp: '2026-11-04T12:00:00Z' }
+      }));
+      site.pages[EXPERIMENTS] = { revid: 7005, timestamp: '2026-12-06T09:00:00Z', text: 'ניסוי באתר, אחרי שינוי באתר' };
+      await launch(env(), [RESOLVE]);
+      await page.click('#startServersBtn');
+      for (let i = 0; i < 200 && !/בהתנגשות/.test(((await menuItem('outbox')) || {}).label || ''); i++) {
+        await page.waitForTimeout(100);
+      }
+      await stubDialogs();
+      const screen = await openScreen();
+      await screen.click('#loginBtn');
+      await screen.waitForSelector('#blockedNotice', { state: 'hidden' });
+      await screen.click(`.entry[data-title="${EXPERIMENTS}"]`);
+      await screen.click('#resolveBtn');
+      for (let i = 0; i < 100 && await screenInfo(); i++) {
+        await page.waitForTimeout(100);
+      }
+      expect(await screenInfo()).to.be.null;
+      const wiki = async (code = 'null') => app.evaluate(async ({ BrowserWindow, WebContentsView }, script) => {
+        const view = BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
+          child.webContents.getURL().startsWith('http://127.0.0.1:'));
+        return view ? { url: view.webContents.getURL(), history: view.webContents.navigationHistory.getAllEntries().map(entry => entry.url), result: await view.webContents.executeJavaScript(script) } : null;
+      }, code);
+      // The first answer: the form of the resolution, with both buttons (the
+      // fake shows it as MediaWiki shows its conflict screen)
+      let shown = null;
+      for (let i = 0; i < 100 && !(shown && shown.result); i++) {
+        await page.waitForTimeout(100);
+        shown = await wiki("document.getElementById('hamichlolUpload') && document.getElementById('wpSave') ? document.querySelector('input[name=hamichlolNonce]').value : null");
+      }
+      expect(shown.result).to.match(/^[0-9a-f]{32}$/);
+      expect(shown.url).to.match(/action=submit$/);
+      await page.waitForSelector('#wikiNotice', { state: 'visible' });
+      expect(await page.textContent('#wikiNoticeText')).to.equal('פתרון התנגשות בוויקי המקומי. מה לעשות, ומה עושה כל אחד משני כפתורי השמירה, כתוב בראש הדף');
+      expect(site.edits).to.deep.equal([]);
+      await wiki(`document.getElementById('${button}').click()`);
+      // The screen of the edits waiting to be uploaded, again
+      for (let i = 0; i < 150 && !(await screenInfo()); i++) {
+        await page.waitForTimeout(100);
+      }
+      expect(await screenInfo()).to.not.be.null;
+      await page.waitForSelector('#wikiNotice', { state: 'hidden' });
+      return { code: shown.result, wiki, screen: await panelPage('outbox.html') };
+    }
+
+    it('should go back to the screen after "save" in the edit page, the edit chosen, and upload nothing', async function() {
+      const { screen } = await resolveExperiments('wpSave');
+      await screen.waitForSelector(`.entry[data-title="${EXPERIMENTS}"] input:not(:disabled)`);
+      expect(await screen.$eval(`.entry[data-title="${EXPERIMENTS}"] input`, box => box.checked)).to.be.true;
+      expect(await screen.isDisabled('#uploadBtn')).to.be.false;
+      await page.waitForTimeout(500);
+      expect(site.edits).to.deep.equal([]);
+      const kept = JSON.parse(fs.readFileSync(path.join(dataDir, 'sync-outbox.json'), 'utf8')).entries[EXPERIMENTS];
+      expect(kept).to.deep.include({ status: 'pending', base: { rev: 7005, timestamp: '2026-12-06T09:00:00Z' } });
+    });
+
+    it('should upload the edit saved with "save and upload" in the edit page, on the site\'s revision, with no question', async function() {
+      const { code, wiki, screen } = await resolveExperiments('hamichlolUpload');
+      await screen.waitForFunction(() => /הועלתה/.test(document.getElementById('resultList').textContent));
+      expect(site.edits.map(edit => [edit.title, edit.text, edit.baserevid])).to.deep.equal([[EXPERIMENTS, 'ניסוי באתר\nשורה שנוספה בוויקי המקומי', '7005']]);
+      expect((await app.evaluate(() => global.messages)).filter(message => message.title === 'העלאה לאתר המכלול')).to.deep.equal([]);
+      // The address with the code was never kept, nor shown
+      const after = await wiki();
+      expect(after.url).to.not.include(code);
+      expect(after.history.join('\n')).to.not.include(code);
+      expect(await page.textContent('#wikiBar')).to.not.include(code);
     });
 
     it('should rebuild a diff from its allowlist alone, whatever it holds', async function() {
