@@ -195,7 +195,7 @@ function resolvable(entry) {
 // refreshPages), refreshing (a re-import runs), refreshNote (what it waits
 // for) }
 function getStatus() {
-  const { entries, refreshes } = syncState.readOutbox(dataPath());
+  const { entries, refreshes, resolved } = syncState.readOutbox(dataPath());
   const list = Object.values(entries)
     .sort((a, b) => String(a.firstSeen).localeCompare(String(b.firstSeen)) || a.title.localeCompare(b.title))
     .map(entry => ({
@@ -203,7 +203,8 @@ function getStatus() {
       conflictMessage: reasonOf(entry) ? CONFLICTS[reasonOf(entry)] || reasonOf(entry) : null,
       uploadable: uploadable(entry),
       resolvable: resolvable(entry),
-      allowed: uploadAllowed(entry.title)
+      allowed: uploadAllowed(entry.title),
+      resolvedKind: resolvedKindOf(entry, resolved)
     }));
   return {
     restricted: restricted(),
@@ -216,6 +217,38 @@ function getStatus() {
     refreshing: refreshRunning > 0,
     refreshNote
   };
+}
+
+// The kind of form a conflict of `entry` was resolved in, recorded for its
+// current local revision (recordResolution); null for none, or for one
+// recorded for another revision
+function resolvedKindOf(entry, resolved) {
+  const record = resolved[entry.title];
+  return record && record.localRev === entry.localRev && RESOLVED_KINDS.includes(record.kind) ? record.kind : null;
+}
+
+// The kinds recordResolution keeps: forms in which saving puts the user's
+// text over the site's ('overwrite', 'replace'), TwoColConflict's screen
+// ('columns'), or one not known ('unknown'), which the question takes for
+// an overwrite. A merge is recorded as nothing.
+const RESOLVED_KINDS = ['overwrite', 'replace', 'columns', 'unknown'];
+
+// Record that the edit of `title` at the local revision `localRev` was saved
+// in resolving its conflict, from a form of the kind `kind` (RESOLVED_KINDS;
+// anything else forgets the record). It is kept with the edit, across
+// restarts, until the edit's local revision changes or the edit goes (scan),
+// so that a later upload from the screen asks what an upload right after the
+// save would have asked.
+function recordResolution(title, localRev, kind) {
+  return serial('resolution', async () => {
+    const outbox = syncState.readOutbox(dataPath());
+    if (RESOLVED_KINDS.includes(kind) && Number.isInteger(localRev)) {
+      outbox.resolved[title] = { localRev, kind };
+    } else {
+      delete outbox.resolved[title];
+    }
+    syncState.writeOutbox(dataPath(), outbox);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -630,6 +663,14 @@ async function runScan() {
   }
 
   forgetDismissed(outbox, pages, known, titleOf);
+  // A resolution's kind is forgotten with its edit, or once the edit is at
+  // another local revision (edited again: that text was not saved in the form)
+  for (const [title, record] of Object.entries(outbox.resolved)) {
+    const entry = outbox.entries[title];
+    if (!entry || entry.localRev !== record.localRev) {
+      delete outbox.resolved[title];
+    }
+  }
   if (JSON.stringify(outbox) !== before) {
     syncState.writeOutbox(folder, outbox);
   }
@@ -1579,6 +1620,6 @@ async function localText(title) {
 }
 
 module.exports = {
-  events, configure, scan, upload, prepareResolution, RESOLVABLE, refreshPages, retryRefreshes, describeRefresh, dismissRefresh, setRefresher, REFRESH_STATUS, discard, describeEdit, localText, getStatus, uploadAllowed, restricted, UPLOAD_ALLOWED_TITLES, EDIT_TAG, CONFLICTS,
+  events, configure, scan, upload, prepareResolution, RESOLVABLE, refreshPages, retryRefreshes, describeRefresh, dismissRefresh, setRefresher, REFRESH_STATUS, discard, describeEdit, localText, getStatus, recordResolution, RESOLVED_KINDS, uploadAllowed, restricted, UPLOAD_ALLOWED_TITLES, EDIT_TAG, CONFLICTS,
   _internal: { localWiki, scanStatement, chainStatement, findBase, reaches, uploadAllowed, bringSiteRevisionUp, settleHere, baseTextSha1, localTextSha1, SCAN_MARKER, CHAIN_MARKER, LOCAL_ADDRESSES, SYSTEM_USERS }
 };

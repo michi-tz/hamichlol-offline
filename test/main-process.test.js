@@ -44,7 +44,7 @@ class FakeWebContents extends EventEmitter {
     // the local API's edit token and siteinfo, with the flag of the hooks of
     // a resolution (tokenAnswer: a JSON body, or an Error)
     this.fetches = [];
-    this.tokenAnswer = { batchcomplete: true, query: { tokens: { csrftoken: '0123456789abcdef0123456789abcdef+\\' }, general: { sitename: 'המכלול', hamichlolresolve: 2 } } };
+    this.tokenAnswer = { batchcomplete: true, query: { tokens: { csrftoken: '0123456789abcdef0123456789abcdef+\\' }, general: { sitename: 'המכלול', hamichlolresolve: 3 } } };
     // What was cleared of the session's storage, in turn
     this.cleared = [];
     // The session's listener of the headers of every request (Electron keeps
@@ -1573,7 +1573,7 @@ describe('Electron main process', function() {
       expect(postedFields(contents)).to.include({ wpDiff: '1', hamichlolResolve: '1' }).and.not.to.have.any.keys('wpSave', 'hamichlolResolveFirst', 'wpEditToken');
       // The hooks there, no token: MediaWiki then shows the form back, saving
       // nothing (session_fail_preview)
-      for (const answer of [{ query: { general: { hamichlolresolve: 2 }, tokens: {} } }, { query: { general: { hamichlolresolve: 2 }, tokens: { csrftoken: 'abc' } } }]) {
+      for (const answer of [{ query: { general: { hamichlolresolve: 3 }, tokens: {} } }, { query: { general: { hamichlolresolve: 3 }, tokens: { csrftoken: 'abc' } } }]) {
         contents.tokenAnswer = answer;
         await invoke('wiki-navigate', 'home');
         findItem(fake.menu.current, 'outbox').click();
@@ -1590,7 +1590,7 @@ describe('Electron main process', function() {
       outbox.scan = async () => {};
       const contents = wikiContents();
       const { error } = console;
-      for (const general of [undefined, { sitename: 'המכלול' }, { hamichlolresolve: 1 }, { hamichlolresolve: '2' }]) {
+      for (const general of [undefined, { sitename: 'המכלול' }, { hamichlolresolve: 2 }, { hamichlolresolve: '3' }]) {
         contents.tokenAnswer = { query: { tokens: { csrftoken: '0123456789abcdef0123456789abcdef+\\' }, general } };
         await invoke('wiki-navigate', 'home');
         findItem(fake.menu.current, 'outbox').click();
@@ -1729,12 +1729,13 @@ describe('Electron main process', function() {
         contents.emit('will-redirect', { url, isMainFrame, preventDefault: () => { prevented = true; } });
         return prevented;
       };
-      // Saved from the form: redirected to the page, with the code (and the
-      // revision the save made, 302 by default) when asked to upload
-      // (and the kind of the form saved from, when not a merge)
-      const saveWith = async (code, rev = 302, kind = null) => {
+      // Saved from the form: redirected to the page, with the code, the
+      // revision the save made (302 by default) and the kind of the form saved
+      // from ('merge' by default; none, as hooks of version 2), in the
+      // parameter of "save and upload" (by default) or of "save"
+      const saveWith = async (code, rev = 302, kind = 'merge', param = 'hamichlolUploaded') => {
         saved = true;
-        const query = code === undefined ? '' : `&hamichlolUploaded=${code}${rev ? `.${rev}` : ''}${kind ? `-${kind}` : ''}`;
+        const query = code === undefined ? '' : `&${param}=${code}${rev ? `.${rev}` : ''}${kind ? `-${kind}` : ''}`;
         if (redirect(pageUrl(query))) {
           await settle();
         } else {
@@ -1842,10 +1843,119 @@ describe('Electron main process', function() {
       }
 
       it('should take no address after a save that names a kind the hooks never name', async function() {
-        await saveWith(nonce(), 302, 'merge');
+        await saveWith(nonce(), 302, 'other');
         expect(fake.dialog.shown).to.deep.equal([]);
         expect(uploads).to.deep.equal([]);
         expect(contents.url).to.equal(pageUrl());
+      });
+
+      it('should take a save whose address names no kind (hooks of an earlier version) for an overwrite', async function() {
+        await saveWith(nonce(), 302, null);
+        expect(fake.dialog.shown).to.deep.equal([{ ...UPLOAD_QUESTION, detail: OVERWRITES }]);
+        expect(uploads).to.deep.equal([[{ title: EXPERIMENTS, localRev: 302 }]]);
+      });
+
+      it('should take no address with both parameters', async function() {
+        const code = nonce();
+        saved = true;
+        expect(redirect(pageUrl(`&hamichlolUploaded=${code}.302-merge&hamichlolSaved=${code}.302-merge`))).to.be.true;
+        await settle();
+        expect(uploads).to.deep.equal([]);
+        expect(fake.dialog.shown).to.deep.equal([]);
+        expect(contents.loads.pop().url).to.equal(pageUrl());
+        // As a save with no address that counted: a kind not known
+        expect(outbox.getStatus().entries.find(item => item.title === EXPERIMENTS)).to.include({ localRev: 302, resolvedKind: 'unknown' });
+      });
+
+      // Saved with "save" (not "save and upload"): nothing goes up, and the
+      // kind is kept with the edit, so that the question of a later upload
+      // from the screen (also after a restart) says what that of an upload
+      // right after the save would have said
+      const COLUMNS = `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט יעלה כפי שנשמר: שורות מהטקסט שבאתר שלא נבחרו במסך ההתנגשות לא יישארו באתר.\n\n${EXPERIMENTS}`;
+      const fromScreen = () => invoke('outbox-upload', [{ title: EXPERIMENTS, localRev: 302 }]);
+      for (const [kind, detail] of [
+        ['replace', OVERWRITES],
+        ['overwrite', OVERWRITES],
+        ['columns', COLUMNS],
+        ['merge', UPLOAD_QUESTION.detail],
+        [null, OVERWRITES]
+      ]) {
+        it(`should ask from the screen what an upload right after the save asks, after "save" from a form of the kind "${kind}"`, async function() {
+          const loadsBefore = contents.loads.length;
+          await saveWith(nonce(), 302, kind, 'hamichlolSaved');
+          expect(contents.loads.slice(loadsBefore).map(item => item.url)).to.deep.equal([pageUrl()]);
+          expect(fake.dialog.shown).to.deep.equal([]);
+          expect(uploads).to.deep.equal([]);
+          expect(view()).to.not.be.undefined;
+          expect(await screenError()).to.equal(null);
+          // Kept in the outbox's file
+          const kept = syncState().readOutbox(serverManager.getPaths().dataPath).resolved[EXPERIMENTS];
+          expect(kept).to.deep.equal(kind === 'merge' ? undefined : { localRev: 302, kind: kind || 'unknown' });
+          expect(await fromScreen()).to.include({ success: true });
+          expect(fake.dialog.shown).to.deep.equal([{ ...UPLOAD_QUESTION, detail }]);
+          expect(uploads).to.deep.equal([[{ title: EXPERIMENTS, localRev: 302 }]]);
+        });
+      }
+
+      it('should take a save with no address that counted (no code) for an overwrite in the question from the screen', async function() {
+        await saveWith();
+        expect(fake.dialog.shown).to.deep.equal([]);
+        expect(await fromScreen()).to.include({ success: true });
+        expect(fake.dialog.shown).to.deep.equal([{ ...UPLOAD_QUESTION, detail: OVERWRITES }]);
+      });
+
+      it('should keep the kind across a restart, and forget it once the edit is at another revision', async function() {
+        const dataPath = serverManager.getPaths().dataPath;
+        await saveWith(nonce(), 302, 'columns', 'hamichlolSaved');
+        // Kept in the file alone (getStatus reads it each time, as after a restart)
+        expect(outbox.getStatus().entries.find(item => item.title === EXPERIMENTS)).to.include({ localRev: 302, resolvedKind: 'columns' });
+        // Edited again: that text was not saved in the form
+        const now = syncState().readOutbox(dataPath);
+        now.entries[EXPERIMENTS].localRev = 303;
+        syncState().writeOutbox(dataPath, now);
+        expect(outbox.getStatus().entries.find(item => item.title === EXPERIMENTS)).to.include({ localRev: 303, resolvedKind: null });
+        expect(await invoke('outbox-upload', [{ title: EXPERIMENTS, localRev: 303 }])).to.include({ success: true });
+        expect(fake.dialog.shown).to.deep.equal([UPLOAD_QUESTION]);
+      });
+
+      it('should name, in a question of several edits, which pages each sentence is about', async function() {
+        const dataPath = serverManager.getPaths().dataPath;
+        const siteUrl = process.env.HAMICHLOL_SITE_URL;
+        // A site on this computer: any title may go up
+        process.env.HAMICHLOL_SITE_URL = 'http://127.0.0.1:9';
+        try {
+          await saveWith(nonce(), 302, 'replace', 'hamichlolSaved');
+          const now = syncState().readOutbox(dataPath);
+          now.entries['חיפה'] = { ...now.entries[EXPERIMENTS], title: 'חיפה', pageId: 7, localRev: 401 };
+          now.entries['עכו'] = { ...now.entries[EXPERIMENTS], title: 'עכו', pageId: 8, localRev: 501 };
+          now.resolved['חיפה'] = { localRev: 401, kind: 'columns' };
+          syncState().writeOutbox(dataPath, now);
+          const chosen = [{ title: EXPERIMENTS, localRev: 302 }, { title: 'חיפה', localRev: 401 }, { title: 'עכו', localRev: 501 }];
+          expect(await invoke('outbox-upload', chosen)).to.include({ success: true });
+          expect(fake.dialog.shown).to.deep.equal([{
+            ...UPLOAD_QUESTION,
+            message: 'להעלות 3 עריכות לאתר המכלול?',
+            detail: `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד.\n\n${EXPERIMENTS}\nחיפה\nעכו\n\n` +
+              `בדפים האלה הטקסט שבאתר יוחלף בטקסט שנשמר בוויקי המקומי, ושינויים שנעשו באתר ואינם בו יימחקו:\n${EXPERIMENTS}\n\n` +
+              'בדפים האלה הטקסט יעלה כפי שנשמר, ושורות מהטקסט שבאתר שלא נבחרו במסך ההתנגשות לא יישארו באתר:\nחיפה'
+          }]);
+          expect(uploads).to.deep.equal([chosen]);
+
+          // All with the same: said once, as of one edit
+          fake.dialog.shown.length = 0;
+          now.resolved['חיפה'] = { localRev: 401, kind: 'overwrite' };
+          delete now.entries['עכו'];
+          syncState().writeOutbox(dataPath, now);
+          expect(await invoke('outbox-upload', chosen.slice(0, 2))).to.include({ success: true });
+          expect(fake.dialog.shown[0].detail).to.equal(
+            `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט שבאתר יוחלף בטקסט שנשמר בוויקי המקומי, ושינויים שנעשו באתר ואינם בו יימחקו.\n\n${EXPERIMENTS}\nחיפה`);
+        } finally {
+          if (siteUrl === undefined) {
+            delete process.env.HAMICHLOL_SITE_URL;
+          } else {
+            process.env.HAMICHLOL_SITE_URL = siteUrl;
+          }
+        }
       });
 
       it('should upload only the revision that save made, and say so when the page is at another one', async function() {

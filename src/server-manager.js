@@ -1151,6 +1151,13 @@ async function removeQuietly(target) {
 // (pax) and GNU tar. An archive that arrives already unpacked from gzip (a
 // server that sent it with Content-Encoding: gzip) is read as it is.
 const TAR_BLOCK = 512;
+// Limits that are generous for an extension (TwoColConflict's REL1_46
+// archive, December 2026: about 381 KB packed, 231 entries): an archive past
+// one of them is refused, so a small hostile download cannot fill the memory
+// or the disk (1.5 MB of gzip expands to 1.5 GB)
+const TAR_MAX_PACKED = 32 * 1024 * 1024;
+const TAR_MAX_UNPACKED = 128 * 1024 * 1024;
+const TAR_MAX_ENTRIES = 20000;
 
 function tarString(block, start, length) {
   const field = block.subarray(start, start + length);
@@ -1204,14 +1211,23 @@ function tarEntryPath(dir, name) {
   return target;
 }
 
-function extractTarGz(data, dir) {
+function extractTarGz(data, dir, { maxPacked = TAR_MAX_PACKED, maxUnpacked = TAR_MAX_UNPACKED, maxEntries = TAR_MAX_ENTRIES } = {}) {
+  const tooBig = () => new Error('the archive is larger than an extension can be');
   let tar = data;
   if (data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b) {
+    if (data.length > maxPacked) {
+      throw tooBig();
+    }
     try {
-      tar = zlib.gunzipSync(data);
+      tar = zlib.gunzipSync(data, { maxOutputLength: maxUnpacked });
     } catch (error) {
+      if (error.code === 'ERR_BUFFER_TOO_LARGE') {
+        throw tooBig();
+      }
       throw new Error(`the archive is not a valid .tar.gz file (${error.message})`);
     }
+  } else if (data.length > maxUnpacked) {
+    throw tooBig();
   }
   let offset = 0;
   let longName = null;
@@ -1220,7 +1236,17 @@ function extractTarGz(data, dir) {
   while (offset + TAR_BLOCK <= tar.length) {
     const header = tar.subarray(offset, offset + TAR_BLOCK);
     offset += TAR_BLOCK;
+    // The end: zero blocks. POSIX asks for two; GNU tar 1.35 and git archive
+    // 2.43 write at least two and pad with zeros to 10240 bytes (checked
+    // here, December 2026). Gerrit's archives come from JGit, whose writer
+    // was not checked: one zero block is taken as the end, but everything
+    // after it must be zeros too. A stream that stops without a zero block,
+    // even on a block boundary, is cut off (an archive unpacked from gzip on
+    // the way has no gzip check of its length left)
     if (header.every(byte => byte === 0)) {
+      if (!tar.subarray(offset).every(byte => byte === 0)) {
+        throw new Error('the archive is damaged (data after its end)');
+      }
       sawEnd = true;
       break;
     }
@@ -1263,10 +1289,14 @@ function extractTarGz(data, dir) {
     }
     const target = tarEntryPath(dir, name);
     entries += 1;
+    if (entries > maxEntries) {
+      throw tooBig();
+    }
     if (target === null) {
       continue;
     }
-    if (type === '5') {
+    // An old-style folder: a file entry whose name ends in "/"
+    if (type === '5' || ((type === '0' || type === '7') && name.endsWith('/') && size === 0)) {
       fs.mkdirSync(target, { recursive: true });
     } else if (type === '0' || type === '7') {
       fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -1277,7 +1307,7 @@ function extractTarGz(data, dir) {
       throw new Error(`the archive has an entry of a kind that is not unpacked (${name}, type ${type})`);
     }
   }
-  if (!sawEnd && offset !== tar.length) {
+  if (!sawEnd) {
     throw new Error('the archive is cut off');
   }
   if (entries === 0) {

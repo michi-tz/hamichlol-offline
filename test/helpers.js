@@ -146,7 +146,8 @@ require('../src/server-manager').setFetch((url, options) => {
 // ustar headers, a global pax header first, names as given (so at the root
 // when they have no folder). A name longer than 100 bytes gets a pax "path"
 // record. `types`: name -> tar type flag, for entries of other kinds (links).
-function tarGzOf(entries, { types = {}, gzip = true } = {}) {
+// `end`: the zero bytes after the last entry (two blocks).
+function tarGzOf(entries, { types = {}, gzip = true, end = 1024 } = {}) {
   const blocks = [];
   const header = (name, size, type) => {
     const block = Buffer.alloc(512);
@@ -188,7 +189,7 @@ function tarGzOf(entries, { types = {}, gzip = true } = {}) {
     const type = types[name] || (name.endsWith('/') ? '5' : '0');
     add(name, type === '0' ? Buffer.from(content) : Buffer.alloc(0), type);
   }
-  blocks.push(Buffer.alloc(1024));
+  blocks.push(Buffer.alloc(end));
   const tar = Buffer.concat(blocks);
   return gzip ? require('zlib').gzipSync(tar) : tar;
 }

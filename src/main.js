@@ -100,11 +100,12 @@ function askToLeaveWikiPage() {
 // A conflict being resolved in the wiki's own edit page (see
 // resolveFromScreen): { title, localRev (of the conflict), againstCurrent,
 // siteCopy, seenForm, nonce (the one-time code of its form, until used),
+// saved (the wiki's redirect after a save of its form came, with the code),
 // upload (saved with the button that also uploads), savedRev (the revision
-// that save made, as the wiki's redirect said; null for none), savedKind (the
-// kind of the form saved from, as the redirect said: wikiSettings.RESOLVE_REPLACE
-// in place of MediaWiki's conflict screen, RESOLVE_COLUMNS on TwoColConflict's,
-// RESOLVE_OVERWRITE; null for a merge) }, or null
+// that save made, as the redirect said; null for none), savedKind (the kind
+// of the form saved from, as the redirect said: wikiSettings.RESOLVE_MERGE,
+// RESOLVE_REPLACE in place of MediaWiki's conflict screen, RESOLVE_COLUMNS on
+// TwoColConflict's, RESOLVE_OVERWRITE; null when it named none) }, or null
 let resolving = null;
 
 // What the bar says while a conflict is resolved. The edit page itself says
@@ -162,9 +163,10 @@ function resolutionNavigated(url) {
   }
 }
 
-// A redirect of the wiki view. MediaWiki's redirect after a save made with
-// "save and upload" carries the resolution's one-time code and the revision
-// the save made (wikiSettings.RESOLVE_UPLOADED_PARAM). Such an address is
+// A redirect of the wiki view. MediaWiki's redirect after a save of the
+// resolution's form carries its one-time code, the revision the save made and
+// the kind of the form (wikiSettings.RESOLVE_UPLOADED_PARAM after "save and
+// upload", RESOLVE_SAVED_PARAM after "save", which uploads nothing). Such an address is
 // never followed: the page is loaded without it, so the code stays out of
 // the history and the address. The code counts once, only while that title
 // is resolved, only from its edit page, and only if it is the one sent with
@@ -186,21 +188,25 @@ function wikiRedirected(event) {
   } catch (error) {
     return;
   }
-  if (!target.searchParams.has(wikiSettings.RESOLVE_UPLOADED_PARAM)) {
+  const params = [wikiSettings.RESOLVE_UPLOADED_PARAM, wikiSettings.RESOLVE_SAVED_PARAM].filter(param => target.searchParams.has(param));
+  if (params.length === 0) {
     return;
   }
-  const found = wikiSettings.RESOLVE_UPLOADED_PATTERN.exec(target.searchParams.get(wikiSettings.RESOLVE_UPLOADED_PARAM) || '');
-  target.searchParams.delete(wikiSettings.RESOLVE_UPLOADED_PARAM);
+  // Both at once is no address the hooks make: neither counts
+  const param = params.length === 1 ? params[0] : null;
+  const found = param && wikiSettings.RESOLVE_UPLOADED_PATTERN.exec(target.searchParams.get(param) || '');
+  params.forEach(name => target.searchParams.delete(name));
   event.preventDefault();
   // The request MediaWiki redirected: a form posted to the edit page (not
   // what the view shows, which a page can change within itself)
   const from = wikiView.startedUrl || '';
   if (found && resolving && resolving.nonce && found[1] === resolving.nonce && isEditFormOf(from, resolving.title)) {
     resolving.nonce = null;
-    resolving.upload = true;
+    resolving.saved = true;
+    resolving.upload = param === wikiSettings.RESOLVE_UPLOADED_PARAM;
     resolving.savedRev = found[2] ? Number(found[2]) : null;
     resolving.savedKind = found[3] || null;
-  } else if (found && resolving && isEditFormOf(from, resolving.title)) {
+  } else if (param === wikiSettings.RESOLVE_UPLOADED_PARAM && found && resolving && isEditFormOf(from, resolving.title)) {
     showNotUploaded('הטופס שממנו נשמר אינו של פתרון ההתנגשות שמתבצע עכשיו (למשל טופס ישן שנפתח שוב בכפתור "הקודם")');
   }
   wikiView.load(target.href);
@@ -245,8 +251,17 @@ function endResolution() {
 async function afterResolution(ended) {
   let entry;
   try {
+    // Kept before the scan too, should the scan fail: the record goes with
+    // the scan that finds the edit at another revision
+    if (ended.saved && ended.savedRev) {
+      await rememberResolution(ended, ended.title, ended.savedRev);
+    }
     await outbox.scan();
     entry = outbox.getStatus().entries.find(item => item.title === ended.title);
+    if (entry && entry.uploadable && entry.localRev !== ended.localRev) {
+      await rememberResolution(ended, entry.title, entry.localRev);
+      entry = outbox.getStatus().entries.find(item => item.title === ended.title);
+    }
   } catch (error) {
     console.error('Looking for local edits failed:', error.message);
     if (ended.upload) {
@@ -279,21 +294,38 @@ async function afterResolution(ended) {
     showNotUploaded('הגרסה האחרונה של הדף אינה הגרסה שנשמרה בטופס: הדף נערך שוב מאז');
     return;
   }
-  // Taken before the screen opens: its opening imports nothing meanwhile
-  // What the question adds: the site's text replaced, after an overwrite
-  // (decided before the form was posted) or a save from the form shown in
-  // place of MediaWiki's conflict screen (the owner's decision, 14 December
-  // 2026); the rows not chosen, after TwoColConflict's screen. The kind comes
-  // from the wiki's hooks alone, and can only add to the question
-  const overwrite = ended.againstCurrent || [wikiSettings.RESOLVE_OVERWRITE, wikiSettings.RESOLVE_REPLACE].includes(ended.savedKind);
-  const columns = ended.savedKind === wikiSettings.RESOLVE_COLUMNS;
-  const started = uploadFromScreen([{ title: entry.title, localRev: ended.savedRev }], { overwrite, columns });
+  // Taken before the screen opens: its opening imports nothing meanwhile.
+  // The question names what the resolution's kind adds (rememberResolution)
+  const started = uploadFromScreen([{ title: entry.title, localRev: ended.savedRev }]);
   openOutbox();
   const outcome = await started;
   // Declined: the edit waits on the screen, chosen
   if (!outcome.success && !outcome.cancelled) {
     showNotUploaded(outcome.error);
   }
+}
+
+// Saved in resolving a conflict, the edit became one waiting to be uploaded
+// (of `title`, at the new local revision `localRev`): what kind of form it was saved from is
+// kept with it (outbox.recordResolution), for the question before its upload,
+// whenever that comes (right after "save and upload", or from the screen, also
+// after a restart). The site's text replaced, after an overwrite (decided
+// before the form was posted) or a save from the form shown in place of
+// MediaWiki's conflict screen (the owner's decision, 14 December 2026); the
+// rows not chosen, after TwoColConflict's screen; nothing, after a merge.
+// The kind is the wiki's hooks' word, in a redirect that counts only with the
+// resolution's one-time code, for the revision that save made; anything else
+// (an address of earlier hooks, which names no kind; no redirect that counted;
+// the edit at another revision than the save made) is a kind not known, which
+// the question takes for an overwrite. Review of d4bfadd, 14 December 2026.
+function rememberResolution(ended, title, localRev) {
+  let kind = 'unknown';
+  if (ended.againstCurrent) {
+    kind = wikiSettings.RESOLVE_OVERWRITE;
+  } else if (ended.saved && ended.savedRev === localRev && ended.savedKind) {
+    kind = ended.savedKind;
+  }
+  return outbox.recordResolution(title, localRev, kind);
 }
 
 // Hebrew user interface for what Chromium draws itself: the menu bar (right to
@@ -1001,8 +1033,10 @@ async function resolveFromScreen(value) {
     siteCopy: Boolean(prepared.siteCopy),
     seenForm: false,
     nonce: crypto.randomBytes(16).toString('hex'),
+    saved: false,
     upload: false,
-    savedRev: null
+    savedRev: null,
+    savedKind: null
   };
   resolving = current;
   sendToPage('wiki-changed', wikiInfo());
@@ -1044,11 +1078,10 @@ async function resolveFromScreen(value) {
 // Upload the edits the user chose, after asking: `chosen` is
 // [{ title, localRev }], the revisions the screen showed. Only edits that can
 // be uploaded, and may be, are taken (never a conflict), and only at the
-// revision chosen: the page may have been edited again since. `overwrite`:
-// the question says that the site's text is replaced (an edit saved over the
-// site's text: see afterResolution); `columns`: that the rows of the site's
-// text not chosen on TwoColConflict's screen are not kept.
-async function uploadFromScreen(chosen, { overwrite = false, columns = false } = {}) {
+// revision chosen: the page may have been edited again since. The question
+// names, of each, what the kind of form it was saved from in resolving its
+// conflict adds (entry.resolvedKind: see rememberResolution).
+async function uploadFromScreen(chosen) {
   if (!Array.isArray(chosen) || chosen.length === 0 || chosen.length > 500) {
     return { success: false, error: 'לא נבחרו עריכות להעלאה' };
   }
@@ -1064,17 +1097,17 @@ async function uploadFromScreen(chosen, { overwrite = false, columns = false } =
       return { success: false, error: `העריכה בדף ${entry.title} השתנתה מאז שנבחרה. יש לעיין בה שוב` };
     }
     if (!items.some(other => other.title === title)) {
-      items.push({ title, localRev });
+      items.push({ title, localRev, added: UPLOAD_ADDED[entry.resolvedKind] || null });
     }
   }
-  return startUpload(items, { overwrite, columns });
+  return startUpload(items);
 }
 
 // Upload `items` ([{ title, localRev }], checked as above), after asking.
 // Refused while another upload or an import runs, or while logged out. The
 // question is asked with the upload taken: a second request meanwhile is
 // refused, not asked again.
-function startUpload(items, { overwrite, columns }) {
+function startUpload(items) {
   if (outboxScreen.uploading) {
     return Promise.resolve({ success: false, error: 'העלאה אחרת עדיין מתבצעת' });
   }
@@ -1087,7 +1120,7 @@ function startUpload(items, { overwrite, columns }) {
   }
   outboxScreen.uploading = true;
   sendOutbox();
-  return confirmAndUpload(items, username, { overwrite, columns })
+  return confirmAndUpload(items, username)
     .finally(() => {
       outboxScreen.uploading = false;
       sendOutbox();
@@ -1098,15 +1131,42 @@ function startUpload(items, { overwrite, columns }) {
 const UPLOAD_OVERWRITES = 'הטקסט שבאתר יוחלף בטקסט שנשמר בוויקי המקומי, ושינויים שנעשו באתר ואינם בו יימחקו.';
 // After TwoColConflict's screen: the text goes up as saved there
 const UPLOAD_COLUMNS = 'הטקסט יעלה כפי שנשמר: שורות מהטקסט שבאתר שלא נבחרו במסך ההתנגשות לא יישארו באתר.';
+// The same, of some of the edits of one upload, before their titles
+const UPLOAD_OVERWRITES_SOME = 'בדפים האלה הטקסט שבאתר יוחלף בטקסט שנשמר בוויקי המקומי, ושינויים שנעשו באתר ואינם בו יימחקו:';
+const UPLOAD_COLUMNS_SOME = 'בדפים האלה הטקסט יעלה כפי שנשמר, ושורות מהטקסט שבאתר שלא נבחרו במסך ההתנגשות לא יישארו באתר:';
+// By the kind of form a resolution was saved from (outbox.RESOLVED_KINDS); a
+// kind not known as an overwrite
+const UPLOAD_ADDED = {
+  [wikiSettings.RESOLVE_OVERWRITE]: UPLOAD_OVERWRITES,
+  [wikiSettings.RESOLVE_REPLACE]: UPLOAD_OVERWRITES,
+  unknown: UPLOAD_OVERWRITES,
+  [wikiSettings.RESOLVE_COLUMNS]: UPLOAD_COLUMNS
+};
+const UPLOAD_SOME = { [UPLOAD_OVERWRITES]: UPLOAD_OVERWRITES_SOME, [UPLOAD_COLUMNS]: UPLOAD_COLUMNS_SOME };
 
-async function confirmAndUpload(items, username, { overwrite = false, columns = false } = {}) {
-  const added = overwrite ? UPLOAD_OVERWRITES : columns ? UPLOAD_COLUMNS : null;
+// The question's detail. When every edit adds the same (one edit, always), it
+// is said once, after the general sentence; otherwise each is said of the
+// titles it is about, after the list of all.
+function uploadDetail(items, username) {
+  const titles = items.map(item => item.title);
+  const general = `העריכות יעלו לאתר בשם המשתמש ${username}, ויופיעו בו מיד.`;
+  const added = [...new Set(items.map(item => item.added || null))];
+  if (added.length === 1) {
+    return `${general}${added[0] ? ` ${added[0]}` : ''}\n\n${titles.join('\n')}`;
+  }
+  const groups = [UPLOAD_OVERWRITES, UPLOAD_COLUMNS]
+    .filter(sentence => added.includes(sentence))
+    .map(sentence => `${UPLOAD_SOME[sentence]}\n${items.filter(item => item.added === sentence).map(item => item.title).join('\n')}`);
+  return `${general}\n\n${titles.join('\n')}\n\n${groups.join('\n\n')}`;
+}
+
+async function confirmAndUpload(items, username) {
   const titles = items.map(item => item.title);
   const { response } = await showMessage({
     type: 'question',
     title: 'העלאה לאתר המכלול',
     message: titles.length === 1 ? 'להעלות עריכה אחת לאתר המכלול?' : `להעלות ${titles.length} עריכות לאתר המכלול?`,
-    detail: `העריכות יעלו לאתר בשם המשתמש ${username}, ויופיעו בו מיד.${added ? ` ${added}` : ''}\n\n${titles.join('\n')}`,
+    detail: uploadDetail(items, username),
     buttons: ['העלה', 'ביטול'],
     defaultId: 1,
     cancelId: 1,
@@ -1115,7 +1175,7 @@ async function confirmAndUpload(items, username, { overwrite = false, columns = 
   if (response !== 0) {
     return { success: false, cancelled: true };
   }
-  return uploadNow(items);
+  return uploadNow(items.map(({ title, localRev }) => ({ title, localRev })));
 }
 
 async function uploadNow(items) {

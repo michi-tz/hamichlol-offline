@@ -181,7 +181,7 @@ function localApi(url, session) {
     // The session's edit token, and whether the hooks of a resolution are there
     return {
       batchcomplete: true,
-      query: { tokens: { csrftoken: tokenOf(session) }, ...(meta.includes('siteinfo') ? { general: { sitename: 'Test Wiki', ...(wiki.noResolveHooks ? {} : { hamichlolresolve: 2 }) } } : {}) }
+      query: { tokens: { csrftoken: tokenOf(session) }, ...(meta.includes('siteinfo') ? { general: { sitename: 'Test Wiki', ...(wiki.noResolveHooks ? {} : { hamichlolresolve: 3 }) } } : {}) }
     };
   }
   if (params.get('meta') === 'siteinfo') {
@@ -525,8 +525,8 @@ if (args[0] === '-r') {
     // edit token, not the first post of a resolution, which MediaWiki answers
     // with its conflict screen or the merge held back) puts the text on top of
     // the page as a revision made here, and redirects to the page; with
-    // "save and upload", with the one-time code, the revision and the kind of
-    // the form (HamichlolSettings.php). The first post on a revision that is
+    // the one-time code, the revision and the kind of the form, in the parameter
+    // of "save and upload" or of "save" (HamichlolSettings.php). The first post on a revision that is
     // not the page's current one is a conflict, which the fake never merges
     // (as a wiki without diff3): answered as the hooks answer in place of
     // MediaWiki's conflict screen (the kind "replace", editRevId the current
@@ -548,8 +548,9 @@ if (args[0] === '-r') {
         if (!form.has('wpDiff') && !form.has('wpPreview') && session && form.get('wpEditToken') === tokenOf(session) && !form.has('hamichlolResolveFirst')) {
           // Line ends as MediaWiki keeps them (a browser sends \r\n)
           const saved = saveInWiki(title, (form.get('wpTextbox1') || '').replace(/\r\n/g, '\n'), form.get('wpSummary') || '');
-          const kind = RESOLVE_KINDS.includes(form.get('hamichlolResolve')) ? `-${form.get('hamichlolResolve')}` : '';
-          const uploaded = form.has('hamichlolResolve') && form.has('hamichlolUpload') && nonce ? `&hamichlolUploaded=${nonce}${saved ? `.${saved}` : ''}${kind}` : '';
+          const kind = RESOLVE_KINDS.includes(form.get('hamichlolResolve')) ? form.get('hamichlolResolve') : 'merge';
+          const param = form.has('hamichlolUpload') ? 'hamichlolUploaded' : 'hamichlolSaved';
+          const uploaded = form.has('hamichlolResolve') && nonce ? `&${param}=${nonce}${saved ? `.${saved}` : ''}-${kind}` : '';
           // An absolute address, as MediaWiki's
           response.writeHead(302, { Location: `http://${request.headers.host}/index.php?${new URLSearchParams({ title })}${uploaded}` });
           response.end();

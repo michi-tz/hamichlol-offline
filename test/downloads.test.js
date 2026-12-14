@@ -441,6 +441,66 @@ describe('Downloads', function() {
           expect(fs.readdirSync(tempDir), label).to.deep.equal([]);
         }
       });
+
+      // The review of 11959b6: a stream that stops on a block boundary, with
+      // no zero block, is cut off, not complete
+      it('should refuse an archive with no end, or with data after its end', async function() {
+        const archives = {
+          'no end (stops on a block boundary)': tarGzOf({ 'one.txt': '1', 'two.txt': '2' }, { gzip: false, end: 0 }),
+          'no end, gzip': tarGzOf({ 'one.txt': '1', 'two.txt': '2' }, { end: 0 }),
+          'data after the end': Buffer.concat([tarGzOf({ 'one.txt': '1' }, { gzip: false, end: 512 }), tarGzOf({ 'two.txt': '2' }, { gzip: false })])
+        };
+        for (const [label, archive] of Object.entries(archives)) {
+          files['/a.tar.gz'] = archive;
+          const target = path.join(tempDir, 'out');
+
+          const error = await downloadAndExtract([`${baseUrl}/a.tar.gz`], target, { format: 'tar.gz' }).then(() => null, failure => failure);
+
+          expect(error, label).to.be.an('error');
+          expect(fs.readdirSync(tempDir), label).to.deep.equal([]);
+        }
+        // One zero block, then zeros to the end: taken (a writer not checked
+        // may write only one)
+        files['/a.tar.gz'] = tarGzOf({ 'one.txt': '1' }, { end: 512 });
+        const target = path.join(tempDir, 'out');
+        await downloadAndExtract([`${baseUrl}/a.tar.gz`], target, { format: 'tar.gz' });
+        expect(fs.readdirSync(target)).to.deep.equal(['one.txt']);
+      });
+
+      it('should take a file entry whose name ends in "/" for a folder (old tar)', async function() {
+        files['/a.tar.gz'] = tarGzOf({ 'old/': '', 'old/one.txt': '1' }, { types: { 'old/': '0' } });
+        const target = path.join(tempDir, 'out');
+
+        await downloadAndExtract([`${baseUrl}/a.tar.gz`], target, { format: 'tar.gz' });
+
+        expect(fs.statSync(path.join(target, 'old')).isDirectory()).to.be.true;
+        expect(fs.readFileSync(path.join(target, 'old', 'one.txt'), 'utf8')).to.equal('1');
+      });
+
+      it('should refuse an archive larger than an extension can be, before it fills the memory or the disk', async function() {
+        const { extractTarGz } = _internal;
+        const out = path.join(tempDir, 'caps');
+        fs.mkdirSync(out);
+        const refused = (archive, limits) => {
+          try {
+            extractTarGz(archive, out, limits);
+            return null;
+          } catch (error) {
+            return error.message;
+          }
+        };
+        // By default: 128 MiB unpacked (here a gzip of about 130 KB)
+        const bomb = require('zlib').gzipSync(Buffer.alloc(129 * 1024 * 1024));
+        expect(bomb.length).to.be.below(1024 * 1024);
+        expect(refused(bomb)).to.equal('the archive is larger than an extension can be');
+        // Each cap, small here
+        const archive = tarGzOf({ 'one.txt': '1', 'two.txt': '2', 'three.txt': '3' });
+        expect(refused(archive, { maxPacked: archive.length - 1 })).to.equal('the archive is larger than an extension can be');
+        expect(refused(archive, { maxUnpacked: 4096 })).to.equal('the archive is larger than an extension can be');
+        expect(refused(tarGzOf({ 'one.txt': '1' }, { gzip: false }), { maxUnpacked: 1024 })).to.equal('the archive is larger than an extension can be');
+        expect(refused(archive, { maxEntries: 2 })).to.equal('the archive is larger than an extension can be');
+        expect(refused(archive, { maxEntries: 3 })).to.equal(null);
+      });
     });
 
     it('should run the prepare step before the folder appears, and abort if it fails', async function() {

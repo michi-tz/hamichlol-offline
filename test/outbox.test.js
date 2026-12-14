@@ -706,6 +706,33 @@ describe('Sync: local edits waiting to be uploaded', function() {
       expect(status.entries.find(entry => entry.title === EXPERIMENTS)).to.include({ allowed: true });
       expect(outbox.uploadAllowed('ירושלים')).to.be.false;
     });
+
+    it('should keep the kind of a resolution with its edit, in the file, until the edit is at another revision or gone', async function() {
+      await outbox.scan();
+      const kindOf = title => outbox.getStatus().entries.find(entry => entry.title === title).resolvedKind;
+      expect(kindOf('ירושלים')).to.equal(null);
+      await outbox.recordResolution('ירושלים', 101, 'columns');
+      await outbox.recordResolution('טיוטה חדשה', entries()['טיוטה חדשה'].localRev, 'replace');
+      expect(syncState.readOutbox(tempDir).resolved['ירושלים']).to.deep.equal({ localRev: 101, kind: 'columns' });
+      expect(kindOf('ירושלים')).to.equal('columns');
+      // Not a kind it keeps (a merge): forgotten
+      await outbox.recordResolution('טיוטה חדשה', entries()['טיוטה חדשה'].localRev, 'merge');
+      expect(syncState.readOutbox(tempDir).resolved).to.not.have.property('טיוטה חדשה');
+      await outbox.recordResolution('טיוטה חדשה', entries()['טיוטה חדשה'].localRev, 'unknown');
+      expect(kindOf('טיוטה חדשה')).to.equal('unknown');
+      // A scan that leaves the edits as they are keeps it
+      await outbox.scan();
+      expect(kindOf('ירושלים')).to.equal('columns');
+
+      // Edited again: not the text saved in the form, and forgotten
+      addRevision(1, { id: 102, timestamp: '20261206100000', comment: 'עוד תיקון', text: 'עריכה מקומית שנייה' });
+      // Gone: its record goes too
+      wiki.pages = wiki.pages.filter(entry => entry.id !== 2);
+      writeWiki();
+      await outbox.scan();
+      expect(kindOf('ירושלים')).to.equal(null);
+      expect(syncState.readOutbox(tempDir).resolved).to.deep.equal({});
+    });
   });
 
   describe('around an import', function() {

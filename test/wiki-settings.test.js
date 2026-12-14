@@ -170,17 +170,18 @@ describe('App-managed wiki settings', function() {
       // The second button, right after "save", on forms of a resolution alone
       expect(hook('EditPageBeforeEditButtons')).to.include('$hamichlolResolving( $editPage->getContext()->getRequest() )').and.to.include("'name' => 'hamichlolUpload'")
         .and.to.include("'label' => 'שמירה והעלאה לאתר'").and.to.include("if ( $key === 'save' )");
-      // The code and the revision saved, after a save made with it alone;
-      // never what the request asks to add to the address
-      expect(hook('ArticleUpdateBeforeRedirect')).to.include("getCheck( 'hamichlolUpload' )").and.to.include("'hamichlolUploaded=' . $value")
+      // The code and the revision saved, in the parameter of the button saved
+      // with; never what the request asks to add to the address
+      expect(hook('ArticleUpdateBeforeRedirect')).to.include("getCheck( 'hamichlolUpload' )").and.to.include("? 'hamichlolUploaded' : 'hamichlolSaved'")
         .and.to.include("$GLOBALS['hamichlolSavedRevision']");
-      expect(hook('RevisionFromEditComplete')).to.include("$GLOBALS['hamichlolSavedRevision'] = $revisionRecord->getId();");
+      expect(hook('RevisionFromEditComplete')).to.include("$GLOBALS['hamichlolSavedRevision'] = $revisionRecord->getId();")
+        .and.to.not.include('hamichlolUpload');
       // Dropped from every save, not by what it holds: a filter on its text
       // missed the parameter percent-encoded (the review of 7e7bcb2)
       const attempt = hook('EditPage::attemptSave');
       expect(attempt).to.include("->unsetVal( 'wpExtraQueryRedirect' );");
       expect(attempt).to.not.match(/\bif\b|hamichlolResolving|str_contains/);
-      expect(hook('APIQuerySiteInfoGeneralInfo')).to.include("$results['hamichlolresolve'] = 2;");
+      expect(hook('APIQuerySiteInfoGeneralInfo')).to.include("$results['hamichlolresolve'] = 3;");
       // Plain Hebrew; each says what the two buttons do
       for (const [name, text] of Object.entries(wikiSettings.RESOLVE_TEXTS)) {
         expect(text, name).to.include('"שמירה והעלאה לאתר"').and.to.include('כפתור השמירה הרגיל');
@@ -215,20 +216,31 @@ describe('App-managed wiki settings', function() {
       // The kind goes on in the form, as the screen shown makes it
       expect(hook('EditPage::showEditForm:fields')).to.include("$mode = $GLOBALS['hamichlolResolveShown'] ?? $hamichlolResolveKind( $output->getRequest() );");
       expect(source).to.include("return in_array( $kind, [ 'overwrite', 'replace', 'columns' ], true ) ? $kind : '1';");
-      // ... and to the address after a save with "save and upload", unless a merge
-      expect(hook('ArticleUpdateBeforeRedirect')).to.include("$value .= '-' . $hamichlolResolveKind( $request );");
+      // ... and to the address after a save, a merge too, with either button:
+      // the kind of a save with "save" is kept for a later upload from the
+      // screen (the review of d4bfadd)
+      const redirect = hook('ArticleUpdateBeforeRedirect');
+      expect(redirect).to.include("$value .= '-' . ( $hamichlolResolveKind( $request ) === '1' ? 'merge' : $hamichlolResolveKind( $request ) );")
+        .and.to.include("$param = $request->getCheck( 'hamichlolUpload' ) ? 'hamichlolUploaded' : 'hamichlolSaved';")
+        .and.to.include("$param . '=' . $value");
+      expect(redirect.slice(0, redirect.indexOf('return;'))).to.not.include('hamichlolUpload');
       const pattern = wikiSettings.RESOLVE_UPLOADED_PATTERN;
       const code = 'f'.repeat(32);
       expect([...pattern.exec(`${code}.17-replace`)].slice(1)).to.deep.equal([code, '17', 'replace']);
       expect([...pattern.exec(`${code}-columns`)].slice(1)).to.deep.equal([code, undefined, 'columns']);
+      expect([...pattern.exec(`${code}.17-merge`)].slice(1)).to.deep.equal([code, '17', 'merge']);
+      // Hooks of version 2 named no kind: taken, as a kind not known
       expect([...pattern.exec(`${code}.17`)].slice(1)).to.deep.equal([code, '17', undefined]);
-      for (const wrong of [`${code}.17-merge`, `${code}.17-`, `${code}.17-replace-columns`, `${code}-replace.17`]) {
+      for (const wrong of [`${code}.17-1`, `${code}.17-unknown`, `${code}.17-`, `${code}.17-replace-columns`, `${code}-replace.17`]) {
         expect(pattern.test(wrong), wrong).to.be.false;
       }
       // What the screen says: the box, the differences, and that saving
       // replaces the site's text (the owner's decision, 14 December 2026)
-      expect(wikiSettings.RESOLVE_TEXTS.replace).to.include('בתיבה נמצא הטקסט שלכם').and.to.include('ההבדלים שמעליה')
+      expect(wikiSettings.RESOLVE_TEXTS.replace).to.include('בתיבה נמצא הטקסט שלכם')
+        // True on a preview too, which shows no differences
+        .and.to.include('מוצגים מעל התיבה כשהמסך הזה נפתח, ובכל לחיצה על "הצגת שינויים"')
         .and.to.include('יחליף את הטקסט שבאתר').and.to.include('אם להחליף גם את הטקסט שבאתר');
+      expect(wikiSettings.RESOLVE_TEXTS.replace).to.not.include('ההבדלים שמעליה');
     });
 
     it('should post a merge as a save attempt with the token, and an overwrite as "show changes"', function() {

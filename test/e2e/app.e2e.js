@@ -1192,7 +1192,7 @@ describe('Application window (dev mode)', function() {
         await page.waitForTimeout(100);
         shown = await wiki();
       }
-      expect(shown.url).to.not.include('hamichlolUploaded');
+      expect(shown.url).to.not.include('hamichlolUploaded').and.to.not.include('hamichlolSaved');
       await page.waitForTimeout(1000);
       // The screen may open all the same: the scan after the resolution
       // ended may already see the save (an edit saved opens it). It says
@@ -1205,23 +1205,32 @@ describe('Application window (dev mode)', function() {
       expect((await app.evaluate(() => global.messages)).filter(message => message.title === 'העלאה לאתר המכלול')).to.deep.equal([]);
     });
 
-    it('should go back to the screen after "save" in the edit page, the edit chosen, and upload nothing', async function() {
-      const { screen } = await resolveExperiments('wpSave');
-      await screen.waitForSelector(`.entry[data-title="${EXPERIMENTS}"] input:not(:disabled)`);
-      expect(await screen.$eval(`.entry[data-title="${EXPERIMENTS}"] input`, box => box.checked)).to.be.true;
-      expect(await screen.isDisabled('#uploadBtn')).to.be.false;
-      await page.waitForTimeout(500);
-      expect(site.edits).to.deep.equal([]);
-      const kept = JSON.parse(fs.readFileSync(path.join(dataDir, 'sync-outbox.json'), 'utf8')).entries[EXPERIMENTS];
-      expect(kept).to.deep.include({ status: 'pending', base: { rev: 7005, timestamp: '2026-12-06T09:00:00Z' } });
-    });
-
     // The app's question before an upload of the experiments page
     const uploadQuestions = async () => (await app.evaluate(() => global.messages)).filter(message => message.title === 'העלאה לאתר המכלול')
       .map(message => [message.message, message.detail, message.buttons]);
     // A save from the form in place of MediaWiki's conflict screen replaces
     // the site's text (the owner's decision, 14 December 2026): the question says so
     const ASKED = [['להעלות עריכה אחת לאתר המכלול?', `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט שבאתר יוחלף בטקסט שנשמר בוויקי המקומי, ושינויים שנעשו באתר ואינם בו יימחקו.\n\n${EXPERIMENTS}`, ['העלה', 'ביטול']]];
+
+    it('should go back to the screen after "save" in the edit page, the edit chosen, upload nothing, and ask as after "save and upload" when it is uploaded from there', async function() {
+      const { screen, wiki } = await resolveExperiments('wpSave');
+      await screen.waitForSelector(`.entry[data-title="${EXPERIMENTS}"] input:not(:disabled)`);
+      expect(await screen.$eval(`.entry[data-title="${EXPERIMENTS}"] input`, box => box.checked)).to.be.true;
+      expect(await screen.isDisabled('#uploadBtn')).to.be.false;
+      await page.waitForTimeout(500);
+      expect(site.edits).to.deep.equal([]);
+      expect(await uploadQuestions()).to.deep.equal([]);
+      expect((await wiki()).url).to.not.include('hamichlolSaved');
+      const kept = JSON.parse(fs.readFileSync(path.join(dataDir, 'sync-outbox.json'), 'utf8'));
+      expect(kept.entries[EXPERIMENTS]).to.deep.include({ status: 'pending', base: { rev: 7005, timestamp: '2026-12-06T09:00:00Z' } });
+      // The kind of the form saved from, kept with the edit (the review of d4bfadd)
+      expect(kept.resolved[EXPERIMENTS]).to.deep.equal({ localRev: kept.entries[EXPERIMENTS].localRev, kind: 'replace' });
+      // Uploaded from the screen: the question says that the site's text is replaced
+      await screen.click('#uploadBtn');
+      await screen.waitForFunction(() => /הועלתה/.test(document.getElementById('resultList').textContent));
+      expect(await uploadQuestions()).to.deep.equal(ASKED);
+      expect(site.edits.map(edit => [edit.title, edit.baserevid])).to.deep.equal([[EXPERIMENTS, '7005']]);
+    });
 
     it('should upload the edit saved with "save and upload" in the edit page, on the site\'s revision, after the app\'s question', async function() {
       const { code, wiki, screen } = await resolveExperiments('hamichlolUpload');

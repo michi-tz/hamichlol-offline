@@ -47,7 +47,11 @@
 //                        siteTimestamp, sha1 } } (a revision of the site's
 //                        text saved here on top of a local edit, for resolving
 //                        its conflict, and the revision of the site it stands
-//                        for: outbox.bringSiteRevisionUp) }
+//                        for: outbox.bringSiteRevisionUp),
+//                      resolved: { "<title>": { localRev, kind } } (the kind
+//                        of form an edit at that local revision was saved
+//                        from, resolving its conflict, which the question
+//                        before its upload names: outbox.recordResolution) }
 //
 // All are written aside and renamed, so a crash never leaves half a file.
 
@@ -157,14 +161,14 @@ function setPageRevision(dataPath, title, rev, timestamp) {
 }
 
 function emptyOutbox() {
-  return { entries: {}, anchors: {}, dismissed: {}, merged: {}, refreshes: {}, siteCopies: {} };
+  return { entries: {}, anchors: {}, dismissed: {}, merged: {}, refreshes: {}, siteCopies: {}, resolved: {} };
 }
 
 function readOutbox(dataPath) {
   const outbox = { ...emptyOutbox(), ...readJson(path.join(dataPath, OUTBOX_FILE), emptyOutbox) };
   outbox.dismissed = dismissedByPage(outbox.dismissed);
   outbox.merged = dismissedByPage(outbox.merged);
-  for (const key of ['refreshes', 'siteCopies']) {
+  for (const key of ['refreshes', 'siteCopies', 'resolved']) {
     if (!outbox[key] || typeof outbox[key] !== 'object' || Array.isArray(outbox[key])) {
       outbox[key] = {};
     }

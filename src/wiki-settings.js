@@ -40,9 +40,13 @@ const RESOLVE_FIELD = 'hamichlolResolve';
 const RESOLVE_OVERWRITE = 'overwrite';
 const RESOLVE_REPLACE = 'replace';
 const RESOLVE_COLUMNS = 'columns';
-// The kinds the address after a save names (RESOLVE_UPLOADED_PATTERN): each
-// only adds to what the app's question before the upload says
-const RESOLVE_SAVED_KINDS = [RESOLVE_OVERWRITE, RESOLVE_REPLACE, RESOLVE_COLUMNS];
+// The kinds of the field other than a merge ('1')
+const RESOLVE_FORM_KINDS = [RESOLVE_OVERWRITE, RESOLVE_REPLACE, RESOLVE_COLUMNS];
+// The kinds the address after a save names (RESOLVE_UPLOADED_PATTERN), a
+// merge as RESOLVE_MERGE: always one, so an address without one (hooks of an
+// earlier version) is a kind not known, which the app takes for an overwrite
+const RESOLVE_MERGE = 'merge';
+const RESOLVE_SAVED_KINDS = [RESOLVE_MERGE, ...RESOLVE_FORM_KINDS];
 // Sent with the first post of a merge alone (the save attempt), and not
 // carried on: a merge that succeeds there is held back, with a message,
 // instead of being saved before the user saw anything
@@ -50,18 +54,25 @@ const RESOLVE_FIRST_FIELD = 'hamichlolResolveFirst';
 // The app's one-time code of the resolution (32 hexadecimal digits), carried
 // through the form; the button that saves and uploads; and the parameter of
 // the address MediaWiki redirects to after a save made with that button
+// (RESOLVE_UPLOADED_PARAM), or with the ordinary one (RESOLVE_SAVED_PARAM:
+// nothing is uploaded, the app learns what kind of form was saved from)
 const RESOLVE_NONCE_FIELD = 'hamichlolNonce';
 const RESOLVE_UPLOAD_BUTTON = 'hamichlolUpload';
 const RESOLVE_UPLOADED_PARAM = 'hamichlolUploaded';
+const RESOLVE_SAVED_PARAM = 'hamichlolSaved';
 // Answered by the local API's siteinfo (general) when the hooks below are
 // loaded: without them (the user switched the settings file off) the first
-// post must not be a save attempt, which nothing would hold back
+// post must not be a save attempt, which nothing would hold back. 3 since the
+// form in place of MediaWiki's conflict screen and the kind in the address
+// (the app asks for exactly this version; hooks of an earlier one, which PHP's
+// code cache may still run for a moment after the file is rewritten, get the
+// form of a merge as "show changes", and their address names no kind)
 const RESOLVE_HOOKS_FLAG = 'hamichlolresolve';
-const RESOLVE_HOOKS_VERSION = 2;
-// The value of RESOLVE_UPLOADED_PARAM: the code, and the revision the save
-// made ("<code>.<revision>"), or the code alone when it made none (a null
-// edit); then the kind of the form saved from, when it is one of
-// RESOLVE_SAVED_KINDS ("<code>.<revision>-replace")
+const RESOLVE_HOOKS_VERSION = 3;
+// The value of RESOLVE_UPLOADED_PARAM and RESOLVE_SAVED_PARAM: the code, and
+// the revision the save made ("<code>.<revision>"), or the code alone when it
+// made none (a null edit); then the kind of the form saved from, one of
+// RESOLVE_SAVED_KINDS ("<code>.<revision>-replace"; none from hooks of version 2)
 const RESOLVE_UPLOADED_PATTERN = new RegExp(`^([0-9a-f]{32})(?:\\.([1-9][0-9]{0,14}))?(?:-(${RESOLVE_SAVED_KINDS.join('|')}))?$`);
 
 // What the edit page says while a conflict is resolved (Hebrew, plain text).
@@ -77,8 +88,10 @@ const RESOLVE_TEXTS = {
   twoColumns: `פתרון התנגשות: המיזוג האוטומטי לא הצליח. בכל שורה שבה הטקסט שבאתר שונה מהטקסט שלכם, בוחרים אחד מהם. מראש מסומן בכל שורה כזו הטקסט שלכם, ולכן שמירה בלי לבחור מוחקת את כל מה שהשתנה באתר בשורות האלה. ${RESOLVE_BUTTONS}`,
   // In place of MediaWiki's own conflict screen (RESOLVE_REPLACE): the box
   // holds the user's text, above it the differences from the current text
-  // (the site's), and saving replaces the site's text with the box
-  replace: `פתרון התנגשות: המיזוג האוטומטי לא הצליח. בתיבה נמצא הטקסט שלכם. ההבדלים שמעליה מראים מה ישתנה באתר. העתיקו לתיבה מהטקסט שבאתר את מה שאתם רוצים לשמור ממנו: בשמירה, הטקסט שבתיבה יחליף את הטקסט שבאתר. ${RESOLVE_BUTTONS_OVERWRITE}`,
+  // (the site's), and saving replaces the site's text with the box. Said so
+  // as to be true on every answer of the form: a preview shows no
+  // differences (the review of d4bfadd)
+  replace: `פתרון התנגשות: המיזוג האוטומטי לא הצליח. בתיבה נמצא הטקסט שלכם. ההבדלים בינו לבין הטקסט שבאתר מראים מה ישתנה באתר: הם מוצגים מעל התיבה כשהמסך הזה נפתח, ובכל לחיצה על "הצגת שינויים". העתיקו לתיבה מהטקסט שבאתר את מה שאתם רוצים לשמור ממנו: בשמירה, הטקסט שבתיבה יחליף את הטקסט שבאתר. ${RESOLVE_BUTTONS_OVERWRITE}`,
   // MediaWiki's own conflict screen, where it could not be replaced (another
   // extension took the screen over): the upper box is the current text, saved
   core: `פתרון התנגשות: המיזוג האוטומטי לא הצליח. התיבה העליונה מכילה את הטקסט שבאתר, והיא מה שיישמר. התיבה התחתונה מכילה את הטקסט שלכם, ובין שתיהן מוצגים ההבדלים. העתיקו לתיבה העליונה את מה שאתם רוצים לשמור מהטקסט שלכם, ואז שמרו. ${RESOLVE_BUTTONS}`,
@@ -308,7 +321,7 @@ function resolveHooks() {
     '# The kind of resolution the request came with (\'1\': a merge)',
     '$hamichlolResolveKind = static function ( $request ) {',
     `\t$kind = $request->getVal( ${field} );`,
-    `\treturn in_array( $kind, [ ${RESOLVE_SAVED_KINDS.map(phpString).join(', ')} ], true ) ? $kind : '1';`,
+    `\treturn in_array( $kind, [ ${RESOLVE_FORM_KINDS.map(phpString).join(', ')} ], true ) ? $kind : '1';`,
     '};',
     '# In place of MediaWiki\'s own conflict screen (two boxes, the current text in the upper one,',
     '# which is what gets saved, and the user\'s at the bottom): the user\'s text in the box, and',
@@ -448,29 +461,29 @@ function resolveHooks() {
     '\t}',
     '\t$buttons = $ordered;',
     '};',
-    '# The revision a save with that button made (none for a null edit)',
+    '# The revision a save of the app\'s form made (none for a null edit)',
     "$wgHooks['RevisionFromEditComplete'][] = static function ( $wikiPage, $revisionRecord ) use ( $hamichlolResolving ) {",
     `\t$request = ${request};`,
-    `\tif ( $hamichlolResolving( $request ) && $request->getCheck( ${upload} ) ) {`,
+    '\tif ( $hamichlolResolving( $request ) ) {',
     "\t\t$GLOBALS['hamichlolSavedRevision'] = $revisionRecord->getId();",
     '\t}',
     '};',
-    '# Saved with that button: the address MediaWiki goes to after the save carries the',
-    '# one-time code, the revision saved, and the kind of the form saved from, unless a merge',
-    '# (only after a successful save of an existing page, AS_SUCCESS_UPDATE)',
+    '# Saved from the app\'s form: the address MediaWiki goes to after the save carries the',
+    '# one-time code, the revision saved, and the kind of the form saved from; with that',
+    '# button in one parameter, with "save" in another, which uploads nothing (only after a',
+    '# successful save of an existing page, AS_SUCCESS_UPDATE)',
     "$wgHooks['ArticleUpdateBeforeRedirect'][] = static function ( $article, &$sectionanchor, &$extraq ) use ( $hamichlolResolving, $hamichlolResolveKind ) {",
     `\t$request = ${request};`,
-    `\tif ( !$hamichlolResolving( $request ) || !$request->getCheck( ${upload} ) ) {`,
+    '\tif ( !$hamichlolResolving( $request ) ) {',
     '\t\treturn;',
     '\t}',
     `\t$value = $request->getVal( ${nonce} );`,
     "\tif ( !empty( $GLOBALS['hamichlolSavedRevision'] ) ) {",
     "\t\t$value .= '.' . (int)$GLOBALS['hamichlolSavedRevision'];",
     '\t}',
-    '\tif ( $hamichlolResolveKind( $request ) !== \'1\' ) {',
-    "\t\t$value .= '-' . $hamichlolResolveKind( $request );",
-    '\t}',
-    `\t$extraq .= ( $extraq === '' ? '' : '&' ) . ${phpString(`${RESOLVE_UPLOADED_PARAM}=`)} . $value;`,
+    `\t$value .= '-' . ( $hamichlolResolveKind( $request ) === '1' ? ${phpString(RESOLVE_MERGE)} : $hamichlolResolveKind( $request ) );`,
+    `\t$param = $request->getCheck( ${upload} ) ? ${phpString(RESOLVE_UPLOADED_PARAM)} : ${phpString(RESOLVE_SAVED_PARAM)};`,
+    "\t$extraq .= ( $extraq === '' ? '' : '&' ) . $param . '=' . $value;",
     '};',
     'unset( $hamichlolResolving, $hamichlolResolveKind, $hamichlolReplaceScreen );',
     RESOLVE_BLOCK_END
@@ -872,7 +885,10 @@ module.exports = {
   RESOLVE_OVERWRITE,
   RESOLVE_REPLACE,
   RESOLVE_COLUMNS,
+  RESOLVE_FORM_KINDS,
+  RESOLVE_MERGE,
   RESOLVE_SAVED_KINDS,
+  RESOLVE_SAVED_PARAM,
   RESOLVE_FIRST_FIELD,
   RESOLVE_NONCE_FIELD,
   RESOLVE_UPLOAD_BUTTON,
