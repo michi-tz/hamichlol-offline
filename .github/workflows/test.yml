@@ -92,6 +92,13 @@ jobs:
             echo "HAMICHLOL_TEST_OLD_MEDIAWIKI_DIR=$RUNNER_TEMP/mediawiki/mediawiki-$OLD_VERSION"
             echo "HAMICHLOL_TEST_MEDIAWIKI_ZIP=$MEDIAWIKI_RELEASES/mediawiki-$VERSION.zip"
           } >> "$GITHUB_ENV"
+      # TwoColConflict, which the app downloads next to MediaWiki (it is not in
+      # the release): the system test of conflict resolution uses its screen
+      - name: Clone TwoColConflict
+        run: |
+          BRANCH="$(node -p "'REL' + require('./src/versions').MEDIAWIKI_BRANCH.replace('.', '_')")"
+          git clone --quiet --depth 1 --branch "$BRANCH" https://github.com/wikimedia/mediawiki-extensions-TwoColConflict.git "$RUNNER_TEMP/TwoColConflict"
+          echo "HAMICHLOL_TEST_TWOCOLCONFLICT_DIR=$RUNNER_TEMP/TwoColConflict" >> "$GITHUB_ENV"
       # The runner image ships MySQL; the tests use the distribution's MariaDB
       # and PHP, the combination documented in the README.
       - name: Install PHP and MariaDB
@@ -203,6 +210,12 @@ jobs:
             echo "HAMICHLOL_TEST_OLD_MEDIAWIKI_DIR=$(cygpath -w "$TARGET/mediawiki-$OLD_VERSION")"
             echo "HAMICHLOL_TEST_MEDIAWIKI_ZIP=$(cygpath -w "$MEDIAWIKI_RELEASES/mediawiki-$VERSION.zip")"
           } >> "$GITHUB_ENV"
+      - name: Clone TwoColConflict
+        run: |
+          BRANCH="$(node -p "'REL' + require('./src/versions').MEDIAWIKI_BRANCH.replace('.', '_')")"
+          TARGET="$(cygpath -u "$RUNNER_TEMP")/TwoColConflict"
+          git clone --quiet --depth 1 --branch "$BRANCH" https://github.com/wikimedia/mediawiki-extensions-TwoColConflict.git "$TARGET"
+          echo "HAMICHLOL_TEST_TWOCOLCONFLICT_DIR=$(cygpath -w "$TARGET")" >> "$GITHUB_ENV"
       - name: Cache the downloaded servers
         uses: actions/cache@v6
         with:

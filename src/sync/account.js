@@ -348,11 +348,13 @@ async function accessToken({ forceRenew = false } = {}) {
   return session.accessToken;
 }
 
-// Call the action API as the user; a token the site refuses is renewed once
-// (A token refused without a refresh token to renew it logs the user out.)
-async function apiGet(params) {
+// Call the action API as the user, with `call` (remote.apiGet or apiPost); a
+// token the site refuses is renewed once. (A token refused without a refresh
+// token to renew it logs the user out.) A refused token is refused before the
+// site does anything, so calling again is safe also for an edit.
+async function apiCall(call, params) {
   try {
-    return await remote.apiGet(params, { accessToken: await accessToken() });
+    return await call(params, { accessToken: await accessToken() });
   } catch (error) {
     if (!(error instanceof remote.AuthError) || !session) {
       throw error;
@@ -361,8 +363,18 @@ async function apiGet(params) {
       logout('ההתחברות לאתר פגה או בוטלה. יש להתחבר שוב');
       throw error;
     }
-    return remote.apiGet(params, { accessToken: await accessToken({ forceRenew: true }) });
+    return call(params, { accessToken: await accessToken({ forceRenew: true }) });
   }
 }
 
-module.exports = { events, configure, getStatus, login, cancelLogin, logout, accessToken, apiGet, CALLBACK_PATH, _internal: { pkce } };
+// GET the action API as the user
+function apiGet(params) {
+  return apiCall(remote.apiGet, params);
+}
+
+// POST to the action API as the user (an edit)
+function apiPost(params) {
+  return apiCall(remote.apiPost, params);
+}
+
+module.exports = { events, configure, getStatus, login, cancelLogin, logout, accessToken, apiGet, apiPost, CALLBACK_PATH, _internal: { pkce } };

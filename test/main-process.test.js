@@ -9,6 +9,7 @@ const { EventEmitter } = require('events');
 const fs = require('fs');
 const Module = require('module');
 const path = require('path');
+const { pathToFileURL } = require('url');
 
 const { VALID_CONFIG, makeTempDir, removeDir, delay, setEnv } = require('./helpers');
 const { findItem } = require('../src/menu');
@@ -17,10 +18,10 @@ const { WIKI_BAR_HEIGHT } = require('../src/wiki-view');
 const MAIN = require.resolve('../src/main');
 const SERVER_MANAGER = require.resolve('../src/server-manager');
 // Modules that take what they need from "electron" when they are loaded
-const ELECTRON_USERS = [MAIN, require.resolve('../src/wiki-view'), require.resolve('../src/menu')];
+const ELECTRON_USERS = [MAIN, require.resolve('../src/wiki-view'), require.resolve('../src/menu'), require.resolve('../src/overlay-view'), require.resolve('../src/notifications-panel')];
 // Loaded by main.js; reloaded with it, so their listeners and their copy of
 // the server manager are those of the main.js under test
-const SYNC_MODULES = ['packages', 'background', 'state', 'export-reader', 'account', 'notifications', 'remote-api', 'site']
+const SYNC_MODULES = ['packages', 'background', 'state', 'export-reader', 'account', 'notifications', 'outbox', 'local-wiki', 'remote-api', 'site']
   .map(name => require.resolve(`../src/sync/${name}`));
 
 // A stand-in for a page's webContents: records what is sent to it and the
@@ -39,11 +40,42 @@ class FakeWebContents extends EventEmitter {
     this.closed = false;
     this.focused = 0;
     this.permissionHandler = null;
+    // The requests made through the page's session, and what they answer:
+    // the local API's edit token and siteinfo, with the flag of the hooks of
+    // a resolution (tokenAnswer: a JSON body, or an Error)
+    this.fetches = [];
+    this.tokenAnswer = { batchcomplete: true, query: { tokens: { csrftoken: '0123456789abcdef0123456789abcdef+\\' }, general: { sitename: 'המכלול', hamichlolresolve: 3 } } };
+    // What was cleared of the session's storage, in turn
+    this.cleared = [];
+    // The session's listener of the headers of every request (Electron keeps
+    // one per session), and how many times one was set
+    this.beforeSendHeaders = null;
+    this.beforeSendHeadersSet = 0;
     this.session = {
+      clearStorageData: async options => {
+        this.cleared.push({ ...options, loadsBefore: (this.loads || []).length });
+      },
+      webRequest: {
+        onBeforeSendHeaders: listener => {
+          this.beforeSendHeaders = listener;
+          this.beforeSendHeadersSet += 1;
+          this.beforeSendHeadersLoadsBefore = (this.loads || []).length;
+        }
+      },
       setPermissionRequestHandler: handler => {
         this.permissionHandler = handler;
+      },
+      fetch: async (url, options) => {
+        this.fetches.push({ url, options });
+        if (this.tokenAnswer instanceof Error) {
+          throw this.tokenAnswer;
+        }
+        return new Response(JSON.stringify(this.tokenAnswer), { headers: { 'Content-Type': 'application/json' } });
       }
     };
+    // Where a posted form ends up (answerPost(url, options) gives the address
+    // shown after it: the form itself, or the page MediaWiki redirected to)
+    this.answerPost = null;
   }
 
   send(channel, message) {
@@ -57,7 +89,18 @@ class FakeWebContents extends EventEmitter {
     this.windowOpenHandler = handler;
   }
 
-  loadURL(url) {
+  // As Electron does: a file URL, with forward slashes also on Windows
+  // (file:///C:/...), so the page's name ends the address there too
+  loadFile(file) {
+    this.url = pathToFileURL(file).href;
+    return Promise.resolve();
+  }
+
+  loadURL(url, options) {
+    this.loads = [...(this.loads || []), { url, options }];
+    if (options && options.postData && this.answerPost) {
+      url = this.answerPost(url, options);
+    }
     this.history = this.history.slice(0, this.historyIndex + 1).concat(url);
     this.historyIndex = this.history.length - 1;
     this.url = url;
@@ -74,7 +117,20 @@ class FakeWebContents extends EventEmitter {
       canGoBack: () => this.historyIndex > 0,
       canGoForward: () => this.historyIndex < this.history.length - 1,
       goBack: () => { this.historyIndex -= 1; this.url = this.history[this.historyIndex]; },
-      goForward: () => { this.historyIndex += 1; this.url = this.history[this.historyIndex]; }
+      goForward: () => { this.historyIndex += 1; this.url = this.history[this.historyIndex]; },
+      getActiveIndex: () => this.historyIndex,
+      getEntryAtIndex: index => (index >= 0 && index < this.history.length ? { url: this.history[index] } : null),
+      removeEntryAtIndex: index => {
+        if (index === this.historyIndex || index < 0 || index >= this.history.length) {
+          return false;
+        }
+        this.removedEntries = [...(this.removedEntries || []), index];
+        this.history.splice(index, 1);
+        if (index < this.historyIndex) {
+          this.historyIndex -= 1;
+        }
+        return true;
+      }
     };
   }
   reload() { this.reloaded = (this.reloaded || 0) + 1; }
@@ -271,6 +327,14 @@ function createFakeElectron(tempDir, { gotLock = true } = {}) {
       dialog.shown.push(args[args.length - 1]);
       return Promise.resolve({ response: 0 });
     },
+    // The questions asked synchronously, and what they answer, in turn (the
+    // second button when none is left)
+    syncShown: [],
+    syncAnswers: [],
+    showMessageBoxSync: (...args) => {
+      dialog.syncShown.push(args[args.length - 1]);
+      return dialog.syncAnswers.length ? dialog.syncAnswers.shift() : 1;
+    },
     showOpenDialog: (...args) => {
       dialog.opened.push(args[args.length - 1]);
       const file = dialog.openAnswers.shift();
@@ -278,8 +342,16 @@ function createFakeElectron(tempDir, { gotLock = true } = {}) {
     }
   };
 
+  const clipboard = {
+    written: [],
+    writeText: text => {
+      clipboard.written.push(text);
+    }
+  };
+
   return {
-    electron: { app, BrowserWindow, WebContentsView, Menu, ipcMain, net, shell, dialog },
+    electron: { app, BrowserWindow, WebContentsView, Menu, ipcMain, net, shell, dialog, clipboard },
+    clipboard,
     app,
     windows,
     views,
@@ -320,7 +392,17 @@ describe('Electron main process', function() {
     return fake;
   }
 
-  const invoke = (channel, ...args) => fake.handlers[channel]({}, ...args);
+  // A request from the page that uses `channel`: the screen of the local edits
+  // for its channels, the window's page for the others
+  const senderOf = channel => {
+    if (/^(hide-outbox|outbox-)/.test(channel)) {
+      const view = fake.views.find(item => item.webContents.getURL().endsWith('/outbox.html') && !item.webContents.isDestroyed());
+      return view ? view.webContents : undefined;
+    }
+    const window = fake.windows.find(item => !item.destroyed);
+    return window ? window.webContents : undefined;
+  };
+  const invoke = (channel, ...args) => fake.handlers[channel]({ sender: senderOf(channel) }, ...args);
   const stateUpdates = window => window.sent.filter(([channel]) => channel === 'state-changed').map(([, state]) => state);
 
   before(function() {
@@ -440,6 +522,18 @@ describe('Electron main process', function() {
       expect(used).to.not.be.empty;
       for (const channel of new Set(used)) {
         expect(fake.handlers, channel).to.have.property(channel);
+      }
+    });
+
+    it('should register every channel the overlays use', async function() {
+      await loadMain();
+      for (const file of ['renderer/panel.html', 'outbox-preload.js']) {
+        const source = fs.readFileSync(path.join(__dirname, '..', 'src', file), 'utf8');
+        const used = [...source.matchAll(/ipcRenderer\.invoke\('([^']+)'/g)].map(match => match[1]);
+        expect(used, file).to.not.be.empty;
+        for (const channel of new Set(used)) {
+          expect(fake.handlers, `${file}: ${channel}`).to.have.property(channel);
+        }
       }
     });
 
@@ -741,6 +835,22 @@ describe('Electron main process', function() {
       expect(granted).to.be.false;
     });
 
+    it('should refuse service workers in the wiki\'s session, and remove stored ones, before the first page', function() {
+      const contents = view().webContents;
+      // Set once (Electron keeps one listener per session: nothing else of
+      // the app sets one there), before any load
+      expect(contents.beforeSendHeaders).to.be.a('function');
+      expect(contents.beforeSendHeadersSet).to.equal(1);
+      expect(contents.beforeSendHeadersLoadsBefore).to.equal(0);
+      expect(contents.loads.length).to.be.above(0);
+      expect(contents.cleared).to.deep.equal([{ storages: ['serviceworkers', 'cachestorage'], loadsBefore: 0 }]);
+      let answer = null;
+      contents.beforeSendHeaders({ requestHeaders: { 'Service-Worker': 'script' } }, value => { answer = value; });
+      expect(answer).to.deep.equal({ cancel: true });
+      // The permission handler of the session is still there
+      expect(contents.permissionHandler).to.be.a('function');
+    });
+
     it('should show a Hebrew error page when the wiki cannot be loaded', function() {
       const contents = view().webContents;
       contents.emit('did-fail-load', {}, -102, 'ERR_CONNECTION_REFUSED', contents.getURL(), true);
@@ -847,6 +957,8 @@ describe('Electron main process', function() {
       second.webContents.emit('did-finish-load');
       expect(second.shownView()).to.exist;
       expect(second.shownView()).to.not.equal(first);
+      // Loaded once its session is guarded (service workers)
+      await delay(0);
       expect(second.shownView().webContents.getURL()).to.equal(`http://127.0.0.1:${phpPort}/`);
     });
   });
@@ -1018,6 +1130,1198 @@ describe('Electron main process', function() {
       const result = await invoke('check-admin-credentials', undefined);
       expect(result.usernameError).to.be.a('string');
       expect(result.passwordError).to.be.a('string');
+    });
+  });
+
+  describe('The screen of the local edits waiting to be uploaded', function() {
+    const EXPERIMENTS = 'משתמש:מוטי בוט/ניסויים';
+    const entry = (title, fields = {}) => ({
+      title, ns: 0, pageId: 1, localRev: 101, localTimestamp: '2026-12-05T10:00:00Z', summary: '', base: { rev: 5000, timestamp: '2026-11-01T10:00:00Z' },
+      baseUnknown: false, baseLocalRev: 100, status: 'pending', conflict: null, pageState: null, lastError: null, firstSeen: '2026-12-05T10:00:00Z', ...fields
+    });
+    const view = () => fake.views.find(item => item.webContents.getURL().endsWith('/outbox.html') && !item.webContents.isDestroyed());
+    const panelView = () => fake.views.find(item => item.webContents.getURL().endsWith('/panel.html') && !item.webContents.isDestroyed());
+    const wikiContents = () => fake.views.find(item => item.webContents.getURL().startsWith('http://127.0.0.1:') && !item.webContents.isDestroyed()).webContents;
+    const answerDialogs = response => {
+      fake.dialog.showMessageBox = (...args) => {
+        fake.dialog.shown.push(args[args.length - 1]);
+        return Promise.resolve({ response });
+      };
+    };
+    // Logged in to the site, as far as main.js can tell; and outbox.upload
+    // replaced by `upload` (main.js loaded these copies)
+    let uploads;
+    function loggedInWith(upload = async () => []) {
+      const account = require('../src/sync/account');
+      const outbox = require('../src/sync/outbox');
+      const status = account.getStatus;
+      account.getStatus = () => ({ ...status(), loggedIn: true, username: 'מוטי בוט' });
+      uploads = [];
+      outbox.upload = async (items, options) => {
+        uploads.push(items);
+        return upload(items, options);
+      };
+    }
+
+    beforeEach(async function() {
+      await loadMain();
+      await invoke('download-servers');
+      await invoke('install-mediawiki', VALID_CONFIG);
+      await invoke('start-servers');
+      const syncState = require('../src/sync/state');
+      syncState.writeOutbox(serverManager.getPaths().dataPath, {
+        entries: {
+          'ירושלים': entry('ירושלים'),
+          [EXPERIMENTS]: entry(EXPERIMENTS, { pageId: 3, localRev: 301 }),
+          'בהתנגשות': entry('בהתנגשות', { pageId: 5, status: 'conflict', conflict: 'changedOnSite' })
+        },
+        anchors: {}
+      });
+      findItem(fake.menu.current, 'outbox').click();
+    });
+
+    it('should lay the screen over the whole window below the bar, and close the notifications panel', async function() {
+      expect(view()).to.not.be.undefined;
+      const [width, height] = fake.windows[0].getContentSize();
+      expect(view().getBounds()).to.deep.equal({ x: 0, y: WIKI_BAR_HEIGHT, width, height: height - WIKI_BAR_HEIGHT });
+      const children = fake.windows[0].contentView.children;
+      expect(children[children.length - 1]).to.equal(view());
+
+      // The other way round, and back
+      await invoke('show-notifications', 'alert');
+      expect(view()).to.be.undefined;
+      expect(panelView()).to.not.be.undefined;
+      findItem(fake.menu.current, 'outbox').click();
+      expect(view()).to.not.be.undefined;
+      expect(panelView()).to.be.undefined;
+      // Its own button, or the menu item again
+      await invoke('hide-outbox');
+      expect(view()).to.be.undefined;
+      findItem(fake.menu.current, 'outbox').click();
+      findItem(fake.menu.current, 'outbox').click();
+      expect(view()).to.be.undefined;
+      expect(fake.handlers).to.not.have.property('show-outbox');
+    });
+
+    it('should say the list may be old until the scan that runs as the screen opens ends', async function() {
+      const outbox = require('../src/sync/outbox');
+      await invoke('hide-outbox');
+      const scans = [];
+      outbox.scan = () => new Promise((resolve, reject) => scans.push({ resolve, reject }));
+      findItem(fake.menu.current, 'outbox').click();
+      expect(scans).to.have.lengthOf(1);
+      expect(await invoke('outbox-state')).to.include({ opening: true });
+      scans[0].resolve();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(await invoke('outbox-state')).to.include({ opening: false });
+      const sent = view().webContents.sent.filter(([channel]) => channel === 'outbox-state');
+      expect(sent.pop()[1]).to.include({ opening: false });
+
+      // A scan that fails ends it too; and one of an earlier opening does not
+      // end the opening after it
+      await invoke('hide-outbox');
+      findItem(fake.menu.current, 'outbox').click();
+      await invoke('hide-outbox');
+      findItem(fake.menu.current, 'outbox').click();
+      expect(scans).to.have.lengthOf(3);
+      scans[1].resolve();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(await invoke('outbox-state')).to.include({ opening: true });
+      const logged = console.error;
+      console.error = () => {};
+      try {
+        scans[2].reject(new Error('broken'));
+        await new Promise(resolve => setImmediate(resolve));
+      } finally {
+        console.error = logged;
+      }
+      expect(await invoke('outbox-state')).to.include({ opening: false });
+    });
+
+    it('should give the screen no Node.js, only the channels of its preload', function() {
+      const preferences = view().options.webPreferences;
+      expect(preferences).to.include({ nodeIntegration: false, contextIsolation: true, sandbox: true });
+      expect(preferences.preload).to.equal(path.join(__dirname, '..', 'src', 'outbox-preload.js'));
+      expect(fs.existsSync(preferences.preload)).to.be.true;
+      // The notifications panel keeps what it had
+      expect(panelView()).to.be.undefined;
+    });
+
+    it('should keep its page: nothing opens from it, and it does not navigate away', function() {
+      const contents = view().webContents;
+      expect(contents.windowOpenHandler({ url: 'https://evil.example/' })).to.deep.equal({ action: 'deny' });
+      let prevented = false;
+      contents.emit('will-navigate', { url: 'https://evil.example/', preventDefault: () => { prevented = true; } });
+      expect(prevented).to.be.true;
+      expect(contents.getURL()).to.match(/outbox\.html$/);
+    });
+
+    it('should take requests on its channels from its own page alone', async function() {
+      const strangers = [fake.windows[0].webContents, wikiContents(), new FakeWebContents({}), undefined];
+      for (const channel of ['hide-outbox', 'outbox-state', 'outbox-scan', 'outbox-describe', 'outbox-upload', 'outbox-discard', 'outbox-refresh', 'outbox-refresh-diff', 'outbox-refresh-dismiss', 'outbox-resolve', 'outbox-copy', 'outbox-open-site', 'outbox-login']) {
+        for (const sender of strangers) {
+          const error = await Promise.resolve().then(() => fake.handlers[channel]({ sender }, 'בהתנגשות')).then(() => null, e => e);
+          expect(error, channel).to.be.an('error');
+        }
+      }
+      // And the notifications' channels from the app's pages (the page, the panel) alone
+      for (const channel of ['show-notifications', 'hide-notifications', 'panel-state', 'notifications-check', 'notifications-mark-all-read', 'notifications-open', 'notifications-state']) {
+        for (const sender of [view().webContents, wikiContents()]) {
+          const error = await Promise.resolve().then(() => fake.handlers[channel]({ sender }, 'alert')).then(() => null, e => e);
+          expect(error, channel).to.be.an('error');
+        }
+      }
+      expect(view()).to.not.be.undefined;
+      expect(fake.dialog.shown).to.deep.equal([]);
+      expect(fake.shell.opened).to.deep.equal([]);
+      // Its own page is answered
+      expect((await invoke('outbox-state')).status.entries).to.have.lengthOf(3);
+    });
+
+    it('should give the screen the edits, and say why nothing can be uploaded now', async function() {
+      const state = await invoke('outbox-state');
+      expect(state.status.entries.map(item => item.title)).to.have.members(['ירושלים', EXPERIMENTS, 'בהתנגשות']);
+      expect(state.status.restricted).to.be.true;
+      expect(state.status.entries.find(item => item.title === 'ירושלים')).to.include({ uploadable: true, allowed: false });
+      expect(state.status.entries.find(item => item.title === EXPERIMENTS)).to.include({ uploadable: true, allowed: true });
+      expect(state.status.entries.find(item => item.title === 'בהתנגשות')).to.include({ uploadable: false });
+      expect(state.blocked.message).to.include('במצב פיתוח');
+      expect(state).to.include({ uploading: false, username: null });
+      expect(JSON.parse(JSON.stringify(state))).to.deep.equal(state);
+      // Sent to the screen with every update while it is open
+      const sent = view().webContents.sent.filter(([channel]) => channel === 'outbox-state');
+      expect(sent.length).to.be.at.least(1);
+    });
+
+    it('should refuse titles that are not of edits in the list, without asking or opening anything', async function() {
+      for (const value of [undefined, null, 7, ['ירושלים'], { title: 'ירושלים' }, 'לא קיים', 'x'.repeat(2000)]) {
+        for (const channel of ['outbox-describe', 'outbox-copy', 'outbox-open-site', 'outbox-discard']) {
+          const answer = await invoke(channel, value);
+          expect(answer, `${channel} ${JSON.stringify(value)}`).to.include({ success: false });
+        }
+      }
+      loggedInWith();
+      const chosen = (title, localRev) => ({ title, localRev });
+      for (const value of [undefined, 'ירושלים', [], [7], [EXPERIMENTS], [[EXPERIMENTS, 301]], [chosen('לא קיים', 1)], [chosen('בהתנגשות', 101)],
+        [chosen('ירושלים', 101)], [chosen(EXPERIMENTS, '301')], [chosen(EXPERIMENTS, 301), chosen('בהתנגשות', 101)], Array(501).fill(chosen(EXPERIMENTS, 301))]) {
+        expect(await invoke('outbox-upload', value), JSON.stringify(value)).to.include({ success: false });
+      }
+      // Not the revision chosen: edited again since
+      const changed = await invoke('outbox-upload', [chosen(EXPERIMENTS, 300)]);
+      expect(changed).to.include({ success: false });
+      expect(changed.error).to.include('השתנתה מאז שנבחרה');
+      expect(uploads).to.deep.equal([]);
+      expect(fake.dialog.shown).to.deep.equal([]);
+      expect(fake.shell.opened).to.deep.equal([]);
+      expect(fake.clipboard.written).to.deep.equal([]);
+    });
+
+    it('should take no arguments on the channels that have none', async function() {
+      expect(await invoke('outbox-scan', { evil: true }, 'x')).to.deep.equal({ success: true });
+      const account = require('../src/sync/account');
+      let asked = 0;
+      account.login = async (...args) => {
+        asked += 1;
+        expect(args).to.deep.equal([]);
+        throw Object.assign(new Error('בוטל'), { cancelled: true });
+      };
+      expect(await invoke('outbox-login', 'https://evil.example/')).to.include({ success: false, cancelled: true });
+      expect(asked).to.equal(1);
+      expect(fake.shell.opened).to.deep.equal([]);
+    });
+
+    it('should not upload while logged out, nor without the user\'s answer', async function() {
+      // Logged out: refused before anything is asked
+      expect(await invoke('outbox-upload', [{ title: EXPERIMENTS, localRev: 301 }])).to.include({ success: false });
+      expect(fake.dialog.shown).to.deep.equal([]);
+
+      loggedInWith();
+      answerDialogs(1);
+      expect(await invoke('outbox-upload', [{ title: EXPERIMENTS, localRev: 301 }])).to.deep.equal({ success: false, cancelled: true });
+      expect(uploads).to.deep.equal([]);
+      expect((await invoke('outbox-state')).uploading).to.be.false;
+      expect(fake.dialog.shown[0]).to.include({ title: 'העלאה לאתר המכלול', message: 'להעלות עריכה אחת לאתר המכלול?' });
+      expect(fake.dialog.shown[0].detail).to.include('מוטי בוט').and.to.include(EXPERIMENTS);
+    });
+
+    it('should upload exactly the revisions confirmed, one request at a time, and keep their results', async function() {
+      let finish;
+      loggedInWith((items, { onProgress }) => new Promise(resolve => {
+        onProgress({ title: EXPERIMENTS, result: 'sending' });
+        finish = () => {
+          const result = { title: EXPERIMENTS, result: 'uploaded', siteRev: 7001 };
+          onProgress(result);
+          resolve([result]);
+        };
+      }));
+      let answer;
+      const asked = new Promise(resolve => {
+        fake.dialog.showMessageBox = (...args) => {
+          fake.dialog.shown.push(args[args.length - 1]);
+          resolve();
+          return new Promise(done => { answer = done; });
+        };
+      });
+      const first = invoke('outbox-upload', [{ title: EXPERIMENTS, localRev: 301 }, { title: EXPERIMENTS, localRev: 301 }]);
+      await asked;
+      // While the first is asked about, a second one is refused, not asked
+      expect((await invoke('outbox-state')).uploading).to.be.true;
+      expect(await invoke('outbox-upload', [{ title: EXPERIMENTS, localRev: 301 }])).to.include({ success: false, error: 'העלאה אחרת עדיין מתבצעת' });
+      expect(fake.dialog.shown).to.have.lengthOf(1);
+      answer({ response: 0 });
+      for (let i = 0; i < 50 && !finish; i++) {
+        await delay(10);
+      }
+      expect(uploads).to.deep.equal([[{ title: EXPERIMENTS, localRev: 301 }]]);
+      expect((await invoke('outbox-state')).results).to.deep.equal({ [EXPERIMENTS]: { title: EXPERIMENTS, result: 'sending' } });
+      finish();
+      expect(await first).to.deep.equal({ success: true, results: [{ title: EXPERIMENTS, result: 'uploaded', siteRev: 7001 }] });
+      const state = await invoke('outbox-state');
+      expect(state).to.include({ uploading: false, error: null });
+      expect(state.results[EXPERIMENTS]).to.include({ result: 'uploaded' });
+    });
+
+    it('should say why an upload did not start, and let another one start', async function() {
+      loggedInWith(async () => {
+        throw new Error('השרתים אינם פועלים');
+      });
+      answerDialogs(0);
+      expect(await invoke('outbox-upload', [{ title: EXPERIMENTS, localRev: 301 }])).to.deep.equal({ success: false, error: 'השרתים אינם פועלים' });
+      expect(await invoke('outbox-state')).to.include({ uploading: false, error: 'השרתים אינם פועלים' });
+      expect(await invoke('outbox-upload', [{ title: EXPERIMENTS, localRev: 301 }])).to.include({ success: false, error: 'השרתים אינם פועלים' });
+      expect(uploads).to.have.lengthOf(2);
+    });
+
+    it('should list the merged uploads kept from before, import one again as asked, and show or drop one done', async function() {
+      const syncState = require('../src/sync/state');
+      const dataPath = serverManager.getPaths().dataPath;
+      const record = (title, extra) => ({ title, pageId: 3, localRev: 301, siteRev: 7002, otherChange: true, warning: null, status: 'pending', error: 'אין חיבור', importedLocalRev: null, at: '2026-12-07T10:00:00Z', ...extra });
+      const kept = syncState.readOutbox(dataPath);
+      kept.refreshes = { [EXPERIMENTS]: record(EXPERIMENTS), 'ירושלים': record('ירושלים', { status: 'done', error: null, importedLocalRev: 900 }) };
+      syncState.writeOutbox(dataPath, kept);
+      const outbox = require('../src/sync/outbox');
+      // Kept from the app's last run: on the screen's state
+      let state = await invoke('outbox-state');
+      expect(state.status.refreshes.map(item => [item.title, item.status])).to.have.deep.members([[EXPERIMENTS, 'pending'], ['ירושלים', 'done']]);
+
+      // Tried again by itself as the screen opens, once logged in (once)
+      const retried = [];
+      outbox.retryRefreshes = async () => {
+        retried.push('retry');
+        return [];
+      };
+      await invoke('hide-outbox');
+      findItem(fake.menu.current, 'outbox').click();
+      expect(retried).to.deep.equal([]);
+      await invoke('hide-outbox');
+      loggedInWith();
+      findItem(fake.menu.current, 'outbox').click();
+      expect(retried).to.deep.equal(['retry']);
+
+      const asked = [];
+      let outcome = { status: 'pending', error: 'עדיין אין חיבור' };
+      outbox.refreshPages = async titles => {
+        asked.push(titles);
+        return [{ title: titles[0], ...outcome }];
+      };
+      // Not a page waiting to be imported
+      for (const value of [undefined, null, 7, ['x'], 'ירושלים', 'לא קיים', '__proto__', 'constructor']) {
+        expect(await invoke('outbox-refresh', value), JSON.stringify(value)).to.include({ success: false });
+      }
+      expect(asked).to.deep.equal([]);
+      expect(await invoke('outbox-refresh', EXPERIMENTS)).to.deep.equal({ success: false, status: 'pending', error: 'עדיין אין חיבור' });
+      outcome = { status: 'done', error: null };
+      expect(await invoke('outbox-refresh', EXPERIMENTS)).to.deep.equal({ success: true });
+      expect(asked).to.deep.equal([[EXPERIMENTS], [EXPERIMENTS]]);
+
+      // What the site has: only for a page imported again
+      outbox.describeRefresh = async title => ({ kind: 'diff', html: `<table>${title}</table>` });
+      expect(await invoke('outbox-refresh-diff', EXPERIMENTS)).to.include({ success: false });
+      expect(await invoke('outbox-refresh-diff', 'ירושלים')).to.deep.equal({ success: true, kind: 'diff', html: '<table>ירושלים</table>' });
+      // Taken off the list: not one still waiting
+      expect(await invoke('outbox-refresh-dismiss', EXPERIMENTS)).to.include({ success: false });
+      expect(await invoke('outbox-refresh-dismiss', '__proto__')).to.include({ success: false });
+      expect(await invoke('outbox-refresh-dismiss', 'ירושלים')).to.deep.equal({ success: true });
+      state = await invoke('outbox-state');
+      expect(state.status.refreshes.map(item => item.title)).to.deep.equal([EXPERIMENTS]);
+    });
+
+    // The guidance in the bar (main.js)
+    const MERGE_NOTICE = 'פתרון התנגשות בוויקי המקומי. מה לעשות, ומה עושה כל אחד משני כפתורי השמירה, כתוב בראש הדף';
+    const OVERWRITE_NOTICE = 'לא ידוע על איזו גרסה נעשתה העריכה, ולכן שמירה תחליף את הטקסט שבאתר בטקסט שבטופס. פרטים בראש הדף';
+    // The fields of the last form posted to the wiki
+    const postedFields = contents => {
+      const load = contents.loads.filter(item => item.options && item.options.postData).pop();
+      return Object.fromEntries(new URLSearchParams(Buffer.from(load.options.postData[0].bytes).toString('utf8')));
+    };
+    const settle = async () => {
+      for (let i = 0; i < 5; i++) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    };
+
+    it('should resolve a conflict in the wiki\'s own edit page: a save attempt with the user\'s token, the screen closed, the guidance in the bar', async function() {
+      const outbox = require('../src/sync/outbox');
+      const prepared = [];
+      outbox.prepareResolution = async title => {
+        prepared.push(title);
+        expect((await invoke('outbox-state')).resolving).to.equal(title);
+        return { title, text: 'הטקסט שלי & עוד=דבר', summary: 'תקציר', editRevId: 100, againstCurrent: false };
+      };
+      const scans = [];
+      outbox.scan = async () => {
+        scans.push('scan');
+      };
+      // Only a conflict that can be resolved so, of the list
+      for (const value of [undefined, null, 7, ['בהתנגשות'], 'לא קיים', '__proto__', 'ירושלים']) {
+        expect(await invoke('outbox-resolve', value), JSON.stringify(value)).to.include({ success: false });
+      }
+      expect(prepared).to.deep.equal([]);
+
+      const window = fake.windows[0];
+      const sentBefore = window.sent.length;
+      const logged = [];
+      const { error, log } = console;
+      console.error = (...args) => logged.push(args.join(' '));
+      console.log = (...args) => logged.push(args.join(' '));
+      try {
+        expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
+      } finally {
+        Object.assign(console, { error, log });
+      }
+      expect(prepared).to.deep.equal(['בהתנגשות']);
+      // The screen is closed, the wiki shows the edit page, sent as a form
+      expect(view()).to.be.undefined;
+      const contents = wikiContents();
+      const load = contents.loads[contents.loads.length - 1];
+      const port = new URL(load.url).port;
+      expect(load.url).to.equal(`http://127.0.0.1:${port}/index.php?title=${encodeURIComponent('בהתנגשות').replace(/%20/g, '+')}&action=submit`);
+      expect(load.url).to.not.include(encodeURIComponent('הטקסט שלי'));
+      expect(load.options.extraHeaders).to.equal('Content-Type: application/x-www-form-urlencoded');
+      // The edit token, from the local API, through the view's own session
+      // (its cookies), never in an address the page shows, never logged
+      const token = '0123456789abcdef0123456789abcdef+\\';
+      expect(contents.fetches).to.have.lengthOf(1);
+      const asked = new URL(contents.fetches[0].url);
+      expect(`${asked.origin}${asked.pathname}`).to.equal(`http://127.0.0.1:${port}/api.php`);
+      expect(Object.fromEntries(asked.searchParams)).to.deep.equal({ action: 'query', meta: 'tokens|siteinfo', siprop: 'general', type: 'csrf', format: 'json', formatversion: '2' });
+      expect(contents.fetches[0].options).to.include({ credentials: 'include' });
+      // Service workers stored before were removed once, before the wiki's
+      // first page (none can be registered since: see wiki-view.test.js)
+      expect(contents.cleared).to.deep.equal([{ storages: ['serviceworkers', 'cachestorage'], loadsBefore: 0 }]);
+      // No page of the wiki alive when the form is posted: an empty page
+      // first, left out of the history once the form is there
+      expect(contents.loads.slice(-2).map(item => item.url)).to.deep.equal(['about:blank', load.url]);
+      expect(contents.removedEntries).to.have.lengthOf(1);
+      expect(contents.history).to.not.include('about:blank');
+      expect(logged.join('\n')).to.not.include('0123456789abcdef');
+      const fields = postedFields(contents);
+      expect(fields.hamichlolNonce).to.match(/^[0-9a-f]{32}$/);
+      // A save attempt: no "show changes"; the field that holds back a merge
+      expect(fields).to.deep.equal({
+        wpTextbox1: 'הטקסט שלי & עוד=דבר',
+        wpSummary: 'תקציר',
+        editRevId: '100',
+        wpSave: '1',
+        // VisualEditor kept off this form (HamichlolSettings.php)
+        hamichlolResolve: '1',
+        hamichlolResolveFirst: '1',
+        wpEditToken: token,
+        hamichlolNonce: fields.hamichlolNonce,
+        wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ',
+        wpUltimateParam: '1'
+      });
+      expect(Object.keys(fields).pop()).to.equal('wpUltimateParam');
+      // The guidance, in the bar
+      const notices = () => window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
+      expect(notices().pop()).to.equal(MERGE_NOTICE);
+      // The title of the page apart, after the guidance in the bar
+      expect(window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').pop()[1].noticePage).to.equal('בהתנגשות');
+      expect(await invoke('wiki-navigate', 'none')).to.include({ noticePage: 'בהתנגשות' }).and.to.have.property('notice');
+
+      // The conflict screen comes back to the same page: still resolving
+      contents.loadURL(`http://127.0.0.1:${port}/index.php?title=${encodeURIComponent('בהתנגשות')}&action=submit`);
+      expect(notices().pop()).to.be.a('string');
+      expect(scans).to.deep.equal([]);
+      // Left (or saved: MediaWiki shows the page). The guidance goes, and a
+      // scan looks at what became of the edit
+      contents.loadURL(`http://127.0.0.1:${port}/index.php/${encodeURIComponent('בהתנגשות')}`);
+      expect(notices().pop()).to.be.undefined;
+      expect(scans).to.deep.equal(['scan']);
+      // Still a conflict: left without saving, so the screen stays closed
+      await settle();
+      expect(view()).to.be.undefined;
+    });
+
+    it('should post the form unsaved when no edit token could be had, and show the changes when the wiki could not be asked', async function() {
+      const outbox = require('../src/sync/outbox');
+      outbox.prepareResolution = async title => ({ title, text: 'טקסט', summary: '', editRevId: 100, againstCurrent: false });
+      outbox.scan = async () => {};
+      const contents = wikiContents();
+      contents.tokenAnswer = new Error('connection refused');
+      const { error } = console;
+      const logged = [];
+      console.error = (...args) => logged.push(args.join(' '));
+      try {
+        expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
+      } finally {
+        console.error = error;
+      }
+      expect(logged.join('\n')).to.include('Could not ask the local wiki for an edit token');
+      // Not known whether the hooks that hold a merge back are there: the
+      // changes first, as without them
+      expect(postedFields(contents)).to.include({ wpDiff: '1', hamichlolResolve: '1' }).and.not.to.have.any.keys('wpSave', 'hamichlolResolveFirst', 'wpEditToken');
+      // The hooks there, no token: MediaWiki then shows the form back, saving
+      // nothing (session_fail_preview)
+      for (const answer of [{ query: { general: { hamichlolresolve: 3 }, tokens: {} } }, { query: { general: { hamichlolresolve: 3 }, tokens: { csrftoken: 'abc' } } }]) {
+        contents.tokenAnswer = answer;
+        await invoke('wiki-navigate', 'home');
+        findItem(fake.menu.current, 'outbox').click();
+        expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
+        const fields = postedFields(contents);
+        expect(fields, JSON.stringify(answer)).to.include({ wpSave: '1', hamichlolResolveFirst: '1' });
+        expect(fields, JSON.stringify(answer)).to.not.have.property('wpEditToken');
+      }
+    });
+
+    it('should show the changes first when the hooks that hold a merge back are not loaded (the app\'s settings switched off)', async function() {
+      const outbox = require('../src/sync/outbox');
+      outbox.prepareResolution = async title => ({ title, text: 'טקסט', summary: '', editRevId: 100, againstCurrent: false });
+      outbox.scan = async () => {};
+      const contents = wikiContents();
+      const { error } = console;
+      for (const general of [undefined, { sitename: 'המכלול' }, { hamichlolresolve: 2 }, { hamichlolresolve: '3' }]) {
+        contents.tokenAnswer = { query: { tokens: { csrftoken: '0123456789abcdef0123456789abcdef+\\' }, general } };
+        await invoke('wiki-navigate', 'home');
+        findItem(fake.menu.current, 'outbox').click();
+        console.error = () => {};
+        try {
+          expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
+        } finally {
+          console.error = error;
+        }
+        const fields = postedFields(contents);
+        expect(fields, JSON.stringify(general)).to.include({ wpDiff: '1', hamichlolResolve: '1' });
+        expect(fields, JSON.stringify(general)).to.not.have.any.keys('wpSave', 'hamichlolResolveFirst', 'wpEditToken');
+      }
+    });
+
+    it('should show the changes, with no token, when saving overwrites the site\'s text', async function() {
+      const outbox = require('../src/sync/outbox');
+      outbox.prepareResolution = async title => ({ title, text: 'טקסט', summary: '', editRevId: 300, againstCurrent: true });
+      outbox.scan = async () => {};
+      const window = fake.windows[0];
+      const sentBefore = window.sent.length;
+      expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
+      const contents = wikiContents();
+      expect(contents.fetches).to.deep.equal([]);
+      const fields = postedFields(contents);
+      expect(fields).to.deep.equal({
+        wpTextbox1: 'טקסט', wpSummary: '', editRevId: '300', wpDiff: '1', hamichlolResolve: 'overwrite', hamichlolNonce: fields.hamichlolNonce,
+        wpUnicodeCheck: 'ℳ𝒲♥𝓊𝓃𝒾𝒸ℴ𝒹ℯ', wpUltimateParam: '1'
+      });
+      const notices = window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
+      expect(notices.pop()).to.equal(OVERWRITE_NOTICE);
+    });
+
+    it('should end the resolution when the first post was saved and redirected to the page', async function() {
+      const outbox = require('../src/sync/outbox');
+      outbox.prepareResolution = async title => ({ title, text: 'טקסט', summary: '', editRevId: 100, againstCurrent: false });
+      const scans = [];
+      outbox.scan = async () => {
+        scans.push('scan');
+      };
+      const contents = wikiContents();
+      // As MediaWiki without the hook that holds a merge back: saved at once
+      contents.answerPost = url => `${new URL(url).origin}/index.php/${encodeURIComponent('בהתנגשות')}`;
+      const window = fake.windows[0];
+      const sentBefore = window.sent.length;
+      expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
+      const notices = window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
+      expect(notices.pop()).to.be.undefined;
+      expect(scans).to.deep.equal(['scan']);
+    });
+
+    it('should end the resolution when the page leaves the form within the page (history.pushState)', async function() {
+      const outbox = require('../src/sync/outbox');
+      outbox.prepareResolution = async title => ({ title, text: 'טקסט', summary: '', editRevId: 100, againstCurrent: false });
+      const scans = [];
+      outbox.scan = async () => {
+        scans.push('scan');
+      };
+      const window = fake.windows[0];
+      const sentBefore = window.sent.length;
+      expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
+      const notices = () => window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
+      expect(notices().pop()).to.be.a('string');
+      const contents = wikiContents();
+      const port = new URL(contents.url).port;
+      // As VisualEditor goes to the page without a load
+      contents.url = `http://127.0.0.1:${port}/index.php?title=${encodeURIComponent('בהתנגשות')}&veaction=edit`;
+      contents.emit('did-navigate-in-page', {}, contents.url, true);
+      expect(notices().pop()).to.be.undefined;
+      expect(scans).to.deep.equal(['scan']);
+    });
+
+    it('should say in the bar that the page shows the site\'s text when it was put on top for the resolution', async function() {
+      const outbox = require('../src/sync/outbox');
+      outbox.prepareResolution = async title => ({ title, text: 'טקסט', summary: '', editRevId: 100, againstCurrent: false, siteCopy: true });
+      outbox.scan = async () => {};
+      const window = fake.windows[0];
+      const sentBefore = window.sent.length;
+      expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true });
+      const notices = window.sent.slice(sentBefore).filter(([channel]) => channel === 'wiki-changed').map(([, info]) => info.notice);
+      expect(notices.pop()).to.equal(`${MERGE_NOTICE}. הדף מציג כרגע את הגרסה שבאתר; העריכה שלך שמורה`);
+    });
+
+    describe('after the resolution: back to the screen, or "save and upload"', function() {
+      const syncState = () => require('../src/sync/state');
+      // The edit in the experiments page is a conflict; resolved, the scan
+      // finds it waiting at a new revision (saved) or not (left)
+      let saved;
+      let outbox;
+      let contents;
+      let port;
+      beforeEach(async function() {
+        outbox = require('../src/sync/outbox');
+        const dataPath = serverManager.getPaths().dataPath;
+        const kept = syncState().readOutbox(dataPath);
+        Object.assign(kept.entries[EXPERIMENTS], { status: 'conflict', conflict: 'changedOnSite' });
+        syncState().writeOutbox(dataPath, kept);
+        saved = false;
+        outbox.prepareResolution = async title => ({ title, text: 'טקסט', summary: '', editRevId: 300, againstCurrent: false });
+        outbox.scan = async () => {
+          if (saved) {
+            const now = syncState().readOutbox(dataPath);
+            Object.assign(now.entries[EXPERIMENTS], { status: 'pending', conflict: null, localRev: 302, base: { rev: 7005, timestamp: '2026-12-06T09:00:00Z' } });
+            syncState().writeOutbox(dataPath, now);
+          }
+        };
+        contents = wikiContents();
+        port = new URL(contents.url).port;
+        loggedInWith(async (items, { onProgress }) => items.map(item => {
+          const result = { title: item.title, result: 'uploaded', siteRev: 7006 };
+          onProgress(result);
+          return result;
+        }));
+        expect(await invoke('outbox-resolve', EXPERIMENTS)).to.deep.equal({ success: true });
+        expect(view()).to.be.undefined;
+      });
+
+      const nonce = () => postedFields(contents).hamichlolNonce;
+      const pageUrl = (query = '') => `http://127.0.0.1:${port}/index.php?${new URLSearchParams({ title: EXPERIMENTS })}${query}`;
+      // The screen again, as from the menu
+      const reopen = async () => {
+        if (view()) {
+          await invoke('hide-outbox');
+        }
+        findItem(fake.menu.current, 'outbox').click();
+      };
+      // MediaWiki's redirect after a save (with the code when asked to
+      // upload), of the request to `from` (by default the form posted to the
+      // edit page)
+      const formUrl = () => `http://127.0.0.1:${port}/index.php?${new URLSearchParams({ title: EXPERIMENTS, action: 'submit' })}`;
+      const redirect = (url, isMainFrame = true, from = formUrl()) => {
+        let prevented = false;
+        if (isMainFrame) {
+          contents.emit('did-start-navigation', { url: from, isMainFrame: true, isSameDocument: false });
+        }
+        contents.emit('will-redirect', { url, isMainFrame, preventDefault: () => { prevented = true; } });
+        return prevented;
+      };
+      // Saved from the form: redirected to the page, with the code, the
+      // revision the save made (302 by default) and the kind of the form saved
+      // from ('merge' by default; none, as hooks of version 2), in the
+      // parameter of "save and upload" (by default) or of "save"
+      const saveWith = async (code, rev = 302, kind = 'merge', param = 'hamichlolUploaded') => {
+        saved = true;
+        const query = code === undefined ? '' : `&${param}=${code}${rev ? `.${rev}` : ''}${kind ? `-${kind}` : ''}`;
+        if (redirect(pageUrl(query))) {
+          await settle();
+        } else {
+          contents.loadURL(pageUrl(query));
+        }
+        await settle();
+      };
+      const NOT_UPLOADED = 'נשמר בוויקי המקומי, לא הועלה: ';
+      const screenError = async () => (await invoke('outbox-state')).error;
+
+      it('should open the screen again when the user saved, the edit chosen, and upload nothing', async function() {
+        await saveWith();
+        expect(view()).to.not.be.undefined;
+        expect(uploads).to.deep.equal([]);
+        expect(fake.dialog.shown).to.deep.equal([]);
+        const state = await invoke('outbox-state');
+        expect(state.status.entries.find(item => item.title === EXPERIMENTS)).to.include({ uploadable: true, localRev: 302 });
+        expect(state.error).to.equal(null);
+      });
+
+      it('should not open the screen when the user left without saving', async function() {
+        contents.loadURL(`http://127.0.0.1:${port}/index.php?title=${encodeURIComponent('עמוד ראשי')}`);
+        await settle();
+        expect(view()).to.be.undefined;
+        expect(uploads).to.deep.equal([]);
+      });
+
+      // The app's question before an upload, as from the screen
+      const UPLOAD_QUESTION = {
+        type: 'question',
+        title: 'העלאה לאתר המכלול',
+        message: 'להעלות עריכה אחת לאתר המכלול?',
+        detail: `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד.\n\n${EXPERIMENTS}`,
+        buttons: ['העלה', 'ביטול'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true
+      };
+
+      it('should upload the edit saved with "save and upload" after the app\'s question, and show how it went', async function() {
+        const code = nonce();
+        const loadsBefore = contents.loads.length;
+        await saveWith(code);
+        // The address with the code was not followed: the page, without it
+        expect(contents.loads.slice(loadsBefore).map(item => item.url)).to.deep.equal([pageUrl()]);
+        expect(contents.history.join('\n')).to.not.include(code);
+        // Asked first, as an upload from the screen (the planner's decision
+        // after the review of 7e7bcb2)
+        expect(fake.dialog.shown).to.deep.equal([UPLOAD_QUESTION]);
+        expect(uploads).to.deep.equal([[{ title: EXPERIMENTS, localRev: 302 }]]);
+        expect(view()).to.not.be.undefined;
+        await settle();
+        const state = await invoke('outbox-state');
+        expect(state.results).to.deep.equal({ [EXPERIMENTS]: { title: EXPERIMENTS, result: 'uploaded', siteRev: 7006 } });
+        expect(state).to.include({ uploading: false, error: null });
+      });
+
+      it('should upload nothing when the question is declined, and leave the edit waiting on the screen', async function() {
+        answerDialogs(1);
+        await saveWith(nonce());
+        expect(fake.dialog.shown).to.deep.equal([UPLOAD_QUESTION]);
+        expect(uploads).to.deep.equal([]);
+        expect(view()).to.not.be.undefined;
+        await settle();
+        const state = await invoke('outbox-state');
+        expect(state).to.include({ uploading: false, error: null, results: null });
+        expect(state.status.entries.find(item => item.title === EXPERIMENTS)).to.include({ uploadable: true, localRev: 302 });
+      });
+
+      it('should say in the question that the site\'s text is replaced, after an overwrite', async function() {
+        // Resolved again, its base not known
+        contents.loadURL(pageUrl());
+        await settle();
+        await reopen();
+        outbox.prepareResolution = async title => ({ title, text: 'טקסט', summary: '', editRevId: 300, againstCurrent: true });
+        expect(await invoke('outbox-resolve', EXPERIMENTS)).to.deep.equal({ success: true });
+        fake.dialog.shown.length = 0;
+        await saveWith(nonce());
+        expect(fake.dialog.shown).to.deep.equal([{
+          ...UPLOAD_QUESTION,
+          detail: `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט שבאתר יוחלף בטקסט שנשמר בוויקי המקומי, ושינויים שנעשו באתר ואינם בו יימחקו.\n\n${EXPERIMENTS}`
+        }]);
+        expect(uploads).to.deep.equal([[{ title: EXPERIMENTS, localRev: 302 }]]);
+      });
+
+      // The kind of the form saved from, as the wiki's hooks name it in the
+      // address after the save: only adds to the question. After the form in
+      // place of MediaWiki's conflict screen (and an overwrite), the site's
+      // text is replaced; after TwoColConflict's screen, the rows not chosen
+      // are not kept
+      const OVERWRITES = `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט שבאתר יוחלף בטקסט שנשמר בוויקי המקומי, ושינויים שנעשו באתר ואינם בו יימחקו.\n\n${EXPERIMENTS}`;
+      for (const [kind, detail] of [
+        ['replace', OVERWRITES],
+        ['overwrite', OVERWRITES],
+        ['columns', `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט יעלה כפי שנשמר: שורות מהטקסט שבאתר שלא נבחרו במסך ההתנגשות לא יישארו באתר.\n\n${EXPERIMENTS}`]
+      ]) {
+        it(`should say what the upload does to the site's text after a save from a form of the kind "${kind}"`, async function() {
+          const loadsBefore = contents.loads.length;
+          await saveWith(nonce(), 302, kind);
+          // Not followed, nor kept: the page, without the parameter
+          expect(contents.loads.slice(loadsBefore).map(item => item.url)).to.deep.equal([pageUrl()]);
+          expect(fake.dialog.shown).to.deep.equal([{ ...UPLOAD_QUESTION, detail }]);
+          expect(uploads).to.deep.equal([[{ title: EXPERIMENTS, localRev: 302 }]]);
+        });
+      }
+
+      it('should take no address after a save that names a kind the hooks never name', async function() {
+        await saveWith(nonce(), 302, 'other');
+        expect(fake.dialog.shown).to.deep.equal([]);
+        expect(uploads).to.deep.equal([]);
+        expect(contents.url).to.equal(pageUrl());
+      });
+
+      it('should take a save whose address names no kind (hooks of an earlier version) for an overwrite', async function() {
+        await saveWith(nonce(), 302, null);
+        expect(fake.dialog.shown).to.deep.equal([{ ...UPLOAD_QUESTION, detail: OVERWRITES }]);
+        expect(uploads).to.deep.equal([[{ title: EXPERIMENTS, localRev: 302 }]]);
+      });
+
+      it('should take no address with both parameters', async function() {
+        const code = nonce();
+        saved = true;
+        expect(redirect(pageUrl(`&hamichlolUploaded=${code}.302-merge&hamichlolSaved=${code}.302-merge`))).to.be.true;
+        await settle();
+        expect(uploads).to.deep.equal([]);
+        expect(fake.dialog.shown).to.deep.equal([]);
+        expect(contents.loads.pop().url).to.equal(pageUrl());
+        // As a save with no address that counted: a kind not known
+        expect(outbox.getStatus().entries.find(item => item.title === EXPERIMENTS)).to.include({ localRev: 302, resolvedKind: 'unknown' });
+      });
+
+      // Saved with "save" (not "save and upload"): nothing goes up, and the
+      // kind is kept with the edit, so that the question of a later upload
+      // from the screen (also after a restart) says what that of an upload
+      // right after the save would have said
+      const COLUMNS = `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט יעלה כפי שנשמר: שורות מהטקסט שבאתר שלא נבחרו במסך ההתנגשות לא יישארו באתר.\n\n${EXPERIMENTS}`;
+      const fromScreen = () => invoke('outbox-upload', [{ title: EXPERIMENTS, localRev: 302 }]);
+      for (const [kind, detail] of [
+        ['replace', OVERWRITES],
+        ['overwrite', OVERWRITES],
+        ['columns', COLUMNS],
+        ['merge', UPLOAD_QUESTION.detail],
+        [null, OVERWRITES]
+      ]) {
+        it(`should ask from the screen what an upload right after the save asks, after "save" from a form of the kind "${kind}"`, async function() {
+          const loadsBefore = contents.loads.length;
+          await saveWith(nonce(), 302, kind, 'hamichlolSaved');
+          expect(contents.loads.slice(loadsBefore).map(item => item.url)).to.deep.equal([pageUrl()]);
+          expect(fake.dialog.shown).to.deep.equal([]);
+          expect(uploads).to.deep.equal([]);
+          expect(view()).to.not.be.undefined;
+          expect(await screenError()).to.equal(null);
+          // Kept in the outbox's file, by the page
+          const kept = syncState().readOutbox(serverManager.getPaths().dataPath).resolved['3'];
+          expect(kept).to.deep.equal(kind === 'merge' ? undefined : { kind: kind || 'unknown' });
+          expect(await fromScreen()).to.include({ success: true });
+          expect(fake.dialog.shown).to.deep.equal([{ ...UPLOAD_QUESTION, detail }]);
+          expect(uploads).to.deep.equal([[{ title: EXPERIMENTS, localRev: 302 }]]);
+        });
+      }
+
+      it('should take a save with no address that counted (no code) for an overwrite in the question from the screen', async function() {
+        await saveWith();
+        expect(fake.dialog.shown).to.deep.equal([]);
+        expect(await fromScreen()).to.include({ success: true });
+        expect(fake.dialog.shown).to.deep.equal([{ ...UPLOAD_QUESTION, detail: OVERWRITES }]);
+      });
+
+      // The kind stays with the edit until it is uploaded (the review of
+      // 8e1103a): what is saved over it carries the text of that form on
+      it('should keep the kind across a restart and a later edit of the page, which goes up over the site\'s text all the same', async function() {
+        const dataPath = serverManager.getPaths().dataPath;
+        await saveWith(nonce(), 302, 'replace', 'hamichlolSaved');
+        // Kept in the file alone (getStatus reads it each time, as after a restart)
+        expect(outbox.getStatus().entries.find(item => item.title === EXPERIMENTS)).to.include({ localRev: 302, resolvedKind: 'replace' });
+        // A typo fixed in the page since: the same edit, on the same base
+        const now = syncState().readOutbox(dataPath);
+        now.entries[EXPERIMENTS].localRev = 303;
+        syncState().writeOutbox(dataPath, now);
+        expect(outbox.getStatus().entries.find(item => item.title === EXPERIMENTS)).to.include({ localRev: 303, resolvedKind: 'replace' });
+        expect(await invoke('outbox-upload', [{ title: EXPERIMENTS, localRev: 303 }])).to.include({ success: true });
+        expect(fake.dialog.shown).to.deep.equal([{ ...UPLOAD_QUESTION, detail: OVERWRITES }]);
+      });
+
+      it('should keep the kind when the page is moved', async function() {
+        const dataPath = serverManager.getPaths().dataPath;
+        const siteUrl = process.env.HAMICHLOL_SITE_URL;
+        process.env.HAMICHLOL_SITE_URL = 'http://127.0.0.1:9';
+        try {
+          await saveWith(nonce(), 302, 'columns', 'hamichlolSaved');
+          // Moved here: the edit under the new title, of the same page
+          const now = syncState().readOutbox(dataPath);
+          now.entries['ניסויים אחרים'] = { ...now.entries[EXPERIMENTS], title: 'ניסויים אחרים', localRev: 304 };
+          delete now.entries[EXPERIMENTS];
+          syncState().writeOutbox(dataPath, now);
+          expect(await invoke('outbox-upload', [{ title: 'ניסויים אחרים', localRev: 304 }])).to.include({ success: true });
+          expect(fake.dialog.shown[0].detail).to.equal(
+            'העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט יעלה כפי שנשמר: שורות מהטקסט שבאתר שלא נבחרו במסך ההתנגשות לא יישארו באתר.\n\nניסויים אחרים');
+        } finally {
+          if (siteUrl === undefined) {
+            delete process.env.HAMICHLOL_SITE_URL;
+          } else {
+            process.env.HAMICHLOL_SITE_URL = siteUrl;
+          }
+        }
+      });
+
+      it('should keep the strongest kind of the edit\'s resolutions: a later one that merges takes nothing away', async function() {
+        const dataPath = serverManager.getPaths().dataPath;
+        await saveWith(nonce(), 302, 'replace', 'hamichlolSaved');
+        // A conflict again (the site changed again), resolved by a merge
+        saved = false;
+        const now = syncState().readOutbox(dataPath);
+        Object.assign(now.entries[EXPERIMENTS], { status: 'conflict', conflict: 'changedOnSite' });
+        syncState().writeOutbox(dataPath, now);
+        contents.loadURL(pageUrl());
+        await settle();
+        await reopen();
+        expect(await invoke('outbox-resolve', EXPERIMENTS)).to.deep.equal({ success: true });
+        await saveWith(nonce(), 302, 'merge', 'hamichlolSaved');
+        expect(outbox.getStatus().entries.find(item => item.title === EXPERIMENTS)).to.include({ resolvedKind: 'replace' });
+        expect(syncState().readOutbox(dataPath).resolved).to.deep.equal({ 3: { kind: 'replace' } });
+        // ... and one of TwoColConflict's screen keeps the stronger one too
+        await outbox.recordResolution(EXPERIMENTS, 'columns');
+        expect(syncState().readOutbox(dataPath).resolved).to.deep.equal({ 3: { kind: 'replace' } });
+        await reopen();
+        expect(await fromScreen()).to.include({ success: true });
+        expect(fake.dialog.shown).to.deep.equal([{ ...UPLOAD_QUESTION, detail: OVERWRITES }]);
+      });
+
+      it('should name, in a question of several edits, which pages each sentence is about', async function() {
+        const dataPath = serverManager.getPaths().dataPath;
+        const siteUrl = process.env.HAMICHLOL_SITE_URL;
+        // A site on this computer: any title may go up
+        process.env.HAMICHLOL_SITE_URL = 'http://127.0.0.1:9';
+        try {
+          await saveWith(nonce(), 302, 'replace', 'hamichlolSaved');
+          const now = syncState().readOutbox(dataPath);
+          now.entries['חיפה'] = { ...now.entries[EXPERIMENTS], title: 'חיפה', pageId: 7, localRev: 401 };
+          now.entries['עכו'] = { ...now.entries[EXPERIMENTS], title: 'עכו', pageId: 8, localRev: 501 };
+          now.resolved['7'] = { kind: 'columns' };
+          syncState().writeOutbox(dataPath, now);
+          const chosen = [{ title: EXPERIMENTS, localRev: 302 }, { title: 'חיפה', localRev: 401 }, { title: 'עכו', localRev: 501 }];
+          expect(await invoke('outbox-upload', chosen)).to.include({ success: true });
+          expect(fake.dialog.shown).to.deep.equal([{
+            ...UPLOAD_QUESTION,
+            message: 'להעלות 3 עריכות לאתר המכלול?',
+            detail: `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד.\n\n${EXPERIMENTS}\nחיפה\nעכו\n\n` +
+              `בדפים האלה הטקסט שבאתר יוחלף בטקסט שנשמר בוויקי המקומי, ושינויים שנעשו באתר ואינם בו יימחקו:\n${EXPERIMENTS}\n\n` +
+              'בדפים האלה הטקסט יעלה כפי שנשמר, ושורות מהטקסט שבאתר שלא נבחרו במסך ההתנגשות לא יישארו באתר:\nחיפה'
+          }]);
+          expect(uploads).to.deep.equal([chosen]);
+
+          // All with the same: said once, as of one edit
+          fake.dialog.shown.length = 0;
+          now.resolved['7'] = { kind: 'overwrite' };
+          delete now.entries['עכו'];
+          syncState().writeOutbox(dataPath, now);
+          expect(await invoke('outbox-upload', chosen.slice(0, 2))).to.include({ success: true });
+          expect(fake.dialog.shown[0].detail).to.equal(
+            `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט שבאתר יוחלף בטקסט שנשמר בוויקי המקומי, ושינויים שנעשו באתר ואינם בו יימחקו.\n\n${EXPERIMENTS}\nחיפה`);
+        } finally {
+          if (siteUrl === undefined) {
+            delete process.env.HAMICHLOL_SITE_URL;
+          } else {
+            process.env.HAMICHLOL_SITE_URL = siteUrl;
+          }
+        }
+      });
+
+      it('should upload only the revision that save made, and say so when the page is at another one', async function() {
+        // The page edited again after the save (303 on top): nothing goes up
+        await saveWith(nonce(), 301);
+        expect(uploads).to.deep.equal([]);
+        expect(view()).to.not.be.undefined;
+        expect(await screenError()).to.equal(`${NOT_UPLOADED}הגרסה האחרונה של הדף אינה הגרסה שנשמרה בטופס: הדף נערך שוב מאז`);
+      });
+
+      it('should say so when the save made no revision (the code alone)', async function() {
+        await saveWith(nonce(), null);
+        expect(uploads).to.deep.equal([]);
+        expect(await screenError()).to.equal(`${NOT_UPLOADED}השמירה לא יצרה גרסה חדשה של הדף`);
+      });
+
+      it('should say so when the edit is still a conflict after the save, or the scan fails', async function() {
+        const dataPath = serverManager.getPaths().dataPath;
+        outbox.scan = async () => {
+          const now = syncState().readOutbox(dataPath);
+          Object.assign(now.entries[EXPERIMENTS], { status: 'conflict', conflict: 'changedOnSite', localRev: 302 });
+          syncState().writeOutbox(dataPath, now);
+        };
+        await saveWith(nonce());
+        expect(uploads).to.deep.equal([]);
+        expect(await screenError()).to.equal(`${NOT_UPLOADED}העריכה עדיין בהתנגשות`);
+
+        await reopen();
+        expect(await invoke('outbox-resolve', EXPERIMENTS)).to.deep.equal({ success: true });
+        outbox.scan = async () => {
+          throw new Error('sql.php נכשל');
+        };
+        const { error } = console;
+        console.error = () => {};
+        try {
+          await saveWith(nonce());
+        } finally {
+          console.error = error;
+        }
+        expect(uploads).to.deep.equal([]);
+        expect(view()).to.not.be.undefined;
+        expect(await screenError()).to.equal(`${NOT_UPLOADED}החיפוש של העריכות המקומיות נכשל (sql.php נכשל)`);
+      });
+
+      it('should take no code but the one of this resolution\'s form, and say that nothing went up', async function() {
+        // Another code, from the form
+        await saveWith('0'.repeat(32));
+        expect(uploads).to.deep.equal([]);
+        expect(view()).to.not.be.undefined;
+        expect(await screenError()).to.equal(`${NOT_UPLOADED}הטופס שממנו נשמר אינו של פתרון ההתנגשות שמתבצע עכשיו (למשל טופס ישן שנפתח שוב בכפתור "הקודם")`);
+      });
+
+      it('should take the code once only', async function() {
+        const code = nonce();
+        // The page after the first redirect has not loaded yet
+        const load = contents.loadURL;
+        contents.loadURL = url => {
+          contents.loads.push({ url });
+          return new Promise(() => {});
+        };
+        saved = true;
+        expect(redirect(pageUrl(`&hamichlolUploaded=${code}.302`))).to.be.true;
+        expect(redirect(pageUrl(`&hamichlolUploaded=${code}.302`))).to.be.true;
+        await settle();
+        contents.loadURL = load;
+        // The second time it did not count, and the screen says so
+        expect(await screenError()).to.match(/^נשמר בוויקי המקומי, לא הועלה: הטופס שממנו נשמר אינו/);
+      });
+
+      it('should leave a frame\'s redirect alone', async function() {
+        const code = nonce();
+        saved = true;
+        expect(redirect(pageUrl(`&hamichlolUploaded=${code}.302`), false)).to.be.false;
+        await settle();
+        expect(uploads).to.deep.equal([]);
+        // The code still counts for the page itself
+        await saveWith(code);
+        expect(uploads).to.deep.equal([[{ title: EXPERIMENTS, localRev: 302 }]]);
+      });
+
+      it('should not take the code of an earlier resolution', async function() {
+        const first = nonce();
+        // Left without saving; resolved again
+        contents.loadURL(pageUrl());
+        await settle();
+        await reopen();
+        expect(await invoke('outbox-resolve', EXPERIMENTS)).to.deep.equal({ success: true });
+        expect(nonce()).to.not.equal(first);
+        await saveWith(first);
+        expect(uploads).to.deep.equal([]);
+        expect(view()).to.not.be.undefined;
+      });
+
+      it('should not take the code from a request other than the form, while the resolution goes on', async function() {
+        const code = nonce();
+        // A request of another page, redirected while the form is still
+        // shown (and resolved)
+        saved = true;
+        expect(redirect(pageUrl(`&hamichlolUploaded=${code}.302`), true, `http://127.0.0.1:${port}/index.php?title=${encodeURIComponent('עמוד ראשי')}`)).to.be.true;
+        await settle();
+        expect(uploads).to.deep.equal([]);
+        // Not from an edit page: nothing to say
+        expect(await screenError()).to.equal(null);
+      });
+
+      it('should not take a code with no resolution in progress, nor from a link, nor from a page other than the form', async function() {
+        const code = nonce();
+        // From another page than the edit form
+        contents.loadURL(`http://127.0.0.1:${port}/index.php?title=${encodeURIComponent('עמוד ראשי')}`);
+        await settle();
+        expect(redirect(pageUrl(`&hamichlolUploaded=${code}.302`))).to.be.true;
+        await settle();
+        expect(uploads).to.deep.equal([]);
+
+        // A link to the page with the code (no redirect): ends the
+        // resolution, as leaving does, and uploads nothing
+        await reopen();
+        expect(await invoke('outbox-resolve', EXPERIMENTS)).to.deep.equal({ success: true });
+        saved = true;
+        contents.loadURL(pageUrl(`&hamichlolUploaded=${nonce()}.302`));
+        await settle();
+        expect(uploads).to.deep.equal([]);
+        expect(view()).to.not.be.undefined;
+
+        // No resolution in progress, a request that is not a form: stripped
+        // all the same, and nothing to say
+        if (view()) {
+          await invoke('hide-outbox');
+        }
+        const loadsBefore = contents.loads.length;
+        expect(redirect(pageUrl(`&hamichlolUploaded=${code}.302`), true, pageUrl())).to.be.true;
+        await settle();
+        expect(contents.loads.slice(loadsBefore).map(item => item.url)).to.deep.equal([pageUrl()]);
+        expect(uploads).to.deep.equal([]);
+        expect(view()).to.be.undefined;
+        // From a form, with no resolution in progress: stripped, and nothing
+        // to say either (a page's script could otherwise open the screen at
+        // will: the review of 7e7bcb2)
+        expect(redirect(pageUrl(`&hamichlolUploaded=${code}.302`))).to.be.true;
+        await settle();
+        expect(uploads).to.deep.equal([]);
+        expect(view()).to.be.undefined;
+      });
+
+      it('should strip the parameter percent-encoded too, and say nothing with no resolution in progress', async function() {
+        // Left: the resolution is over
+        contents.loadURL(pageUrl());
+        await settle();
+        if (view()) {
+          await invoke('hide-outbox');
+        }
+        const loadsBefore = contents.loads.length;
+        // As MediaWiki appended it from a request (wpExtraQueryRedirect,
+        // which the wiki's settings now drop from every save)
+        expect(redirect(pageUrl(`&x=1&hamichlolUploade%64=${'0'.repeat(32)}.999`))).to.be.true;
+        await settle();
+        expect(contents.loads.slice(loadsBefore).map(item => item.url)).to.deep.equal([pageUrl('&x=1')]);
+        expect(view()).to.be.undefined;
+        expect(uploads).to.deep.equal([]);
+        expect(fake.dialog.shown).to.deep.equal([]);
+      });
+
+      it('should say why nothing went up when the scan finds no edit after the save', async function() {
+        const dataPath = serverManager.getPaths().dataPath;
+        outbox.scan = async () => {
+          const now = syncState().readOutbox(dataPath);
+          delete now.entries[EXPERIMENTS];
+          syncState().writeOutbox(dataPath, now);
+        };
+        const code = nonce();
+        redirect(pageUrl(`&hamichlolUploaded=${code}.302`));
+        await settle();
+        expect(uploads).to.deep.equal([]);
+        expect(view()).to.not.be.undefined;
+        expect(await screenError()).to.equal(`${NOT_UPLOADED}אין בדף הזה עריכה מקומית שממתינה להעלאה`);
+      });
+
+      it('should open the screen with the reason when the upload cannot start', async function() {
+        const account = require('../src/sync/account');
+        const status = account.getStatus;
+        account.getStatus = () => ({ ...status(), loggedIn: false, username: null });
+        await saveWith(nonce());
+        expect(uploads).to.deep.equal([]);
+        expect(view()).to.not.be.undefined;
+        expect(await screenError()).to.equal(`${NOT_UPLOADED}יש להתחבר לאתר לפני העלאת עריכות`);
+      });
+
+      it('should go on with the resolution shown when another one\'s form does not open', async function() {
+        const code = nonce();
+        await reopen();
+        // The page was not left (the user stayed on it)
+        const load = contents.loadURL;
+        contents.loadURL = () => Promise.reject(Object.assign(new Error('ERR_ABORTED (-3) loading'), { code: 'ERR_ABORTED', errno: -3 }));
+        try {
+          expect(await invoke('outbox-resolve', EXPERIMENTS)).to.deep.equal({ success: false, error: 'טופס העריכה לא נפתח: הדף שמוצג בוויקי נשאר פתוח' });
+        } finally {
+          contents.loadURL = load;
+        }
+        expect(await invoke('wiki-navigate', 'none')).to.include({ noticePage: EXPERIMENTS });
+        // Its code still counts
+        await saveWith(code);
+        expect(uploads).to.deep.equal([[{ title: EXPERIMENTS, localRev: 302 }]]);
+      });
+    });
+
+    it('should ask before leaving a page that asks so (an edit page with changes), but not for the page a submitted form leaves', async function() {
+      const contents = wikiContents();
+      const port = new URL(contents.url).port;
+      const unload = () => {
+        let prevented = false;
+        contents.emit('will-prevent-unload', { preventDefault: () => { prevented = true; } });
+        return prevented;
+      };
+      // Stay (the default)
+      expect(unload()).to.be.false;
+      expect(fake.dialog.syncShown.map(options => options.message)).to.deep.equal(['לצאת מהדף בלי לשמור?']);
+      expect(fake.dialog.syncShown[0].buttons).to.deep.equal(['לצאת בלי לשמור', 'להישאר בדף']);
+      // Leave
+      fake.dialog.syncAnswers.push(0);
+      expect(unload()).to.be.true;
+      // Loaded by the app after a save (the code taken out): no question
+      contents.loadURL = function(url) {
+        this.loads = [...(this.loads || []), { url }];
+        return new Promise(() => {});
+      };
+      contents.emit('will-redirect', { url: `http://127.0.0.1:${port}/index.php?title=x&hamichlolUploaded=${'1'.repeat(32)}.5`, isMainFrame: true, preventDefault: () => {} });
+      expect(unload()).to.be.true;
+      expect(fake.dialog.syncShown).to.have.lengthOf(2);
+    });
+
+    it('should open no form when the site\'s revision showed nothing to resolve, and say so on the screen', async function() {
+      const outbox = require('../src/sync/outbox');
+      const message = 'העריכה נעשתה על הטקסט של הגרסה הנוכחית שבאתר, ולכן אין התנגשות. היא ממתינה להעלאה';
+      outbox.prepareResolution = async title => ({ title, settled: 'pending', message });
+      outbox.scan = async () => {};
+      const loadsBefore = wikiContents().loads.length;
+      expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: true, settled: 'pending', message });
+      // The screen stays, and the wiki shows no edit page
+      expect(view()).to.not.be.undefined;
+      expect((await invoke('outbox-state')).resolving).to.be.null;
+      expect(wikiContents().loads.slice(loadsBefore).filter(load => load.options)).to.deep.equal([]);
+      const window = fake.windows[0];
+      expect(window.sent.filter(([channel, info]) => channel === 'wiki-changed' && info.notice)).to.satisfy(sent => sent.every(([, info]) => !info.notice.includes(message)));
+    });
+
+    it('should say why a conflict cannot be resolved now, and leave the screen open', async function() {
+      const outbox = require('../src/sync/outbox');
+      outbox.prepareResolution = async () => {
+        throw new Error('לא הצלחתי לייבא את הדף מהאתר: אין חיבור');
+      };
+      expect(await invoke('outbox-resolve', 'בהתנגשות')).to.deep.equal({ success: false, error: 'לא הצלחתי לייבא את הדף מהאתר: אין חיבור' });
+      expect(view()).to.not.be.undefined;
+      expect((await invoke('outbox-state')).resolving).to.be.null;
+      expect(wikiContents().loads.filter(load => load.options)).to.deep.equal([]);
+    });
+
+    it('should open the page on the site in the system browser', async function() {
+      expect(await invoke('outbox-open-site', 'ירושלים')).to.deep.equal({ success: true });
+      expect(fake.shell.opened).to.deep.equal([`https://www.hamichlol.org.il/w/index.php?title=${encodeURIComponent('ירושלים')}`]);
+    });
+
+    it('should give up on an edit only after asking', async function() {
+      answerDialogs(1);
+      expect(await invoke('outbox-discard', 'בהתנגשות')).to.include({ success: false, cancelled: true });
+      expect((await invoke('outbox-state')).status.entries.map(item => item.title)).to.include('בהתנגשות');
+      answerDialogs(0);
+      expect(await invoke('outbox-discard', 'בהתנגשות')).to.deep.equal({ success: true });
+      expect(fake.dialog.shown[1].message).to.include('בהתנגשות');
+      expect(fake.dialog.shown[1].detail).to.include('לא תועלה לאתר');
+      expect((await invoke('outbox-state')).status.entries.map(item => item.title)).to.not.include('בהתנגשות');
+    });
+
+    it('should say why the text cannot be copied when the local wiki cannot give it', async function() {
+      const answer = await invoke('outbox-copy', 'בהתנגשות');
+      expect(answer.success).to.be.false;
+      expect(answer.error).to.be.a('string');
+      expect(fake.clipboard.written).to.deep.equal([]);
+    });
+
+    it('should close before the wiki\'s commands, which never act on the wiki hidden under it', async function() {
+      const wiki = wikiContents();
+      const contents = view().webContents;
+      // The view commands act on the screen while it is open
+      findItem(fake.menu.current, 'zoomIn').click();
+      expect(contents.zoomLevel).to.be.above(0);
+      expect(wiki.zoomLevel).to.equal(0);
+      findItem(fake.menu.current, 'devTools').click();
+      expect(contents.devToolsToggled).to.equal(1);
+      expect(wiki.devToolsToggled).to.equal(0);
+
+      // The bar's buttons, and the wiki's menu items
+      const focused = wiki.focused;
+      await invoke('wiki-navigate', 'reload');
+      expect(view()).to.be.undefined;
+      expect(wiki.reloaded).to.equal(1);
+      expect(wiki.focused).to.be.above(focused);
+      for (const id of ['wikiHome', 'wikiBack', 'wikiForward', 'wikiReload']) {
+        findItem(fake.menu.current, 'outbox').click();
+        expect(view(), id).to.not.be.undefined;
+        findItem(fake.menu.current, id).click();
+        expect(view(), id).to.be.undefined;
+      }
+      // An unknown command leaves the screen, and the keyboard, where they are
+      findItem(fake.menu.current, 'outbox').click();
+      const before = wiki.focused;
+      await invoke('wiki-navigate', 'nowhere');
+      expect(view()).to.not.be.undefined;
+      expect(wiki.focused).to.equal(before);
+    });
+
+    it('should close when the wiki stops, instead of covering the page that starts it again', async function() {
+      expect(view()).to.not.be.undefined;
+      await invoke('stop-servers');
+      expect(view()).to.be.undefined;
+      expect(fake.windows[0].contentView.children).to.deep.equal([]);
+      // And does not open without it
+      findItem(fake.menu.current, 'outbox').click();
+      expect(view()).to.be.undefined;
     });
   });
 

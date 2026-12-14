@@ -229,6 +229,20 @@ describe('Sync: the state kept between runs', function() {
       'ג': { rev: 30, timestamp: '2026-11-01T00:00:00Z' }
     });
   });
+
+  it('should keep the SHA-1 of the revision recorded, and add it to a record of the same revision without one', function() {
+    syncState.recordPages(tempDir, [{ title: 'א', revId: 10, timestamp: '2026-11-01T00:00:00Z' }]);
+    expect(syncState.recordPages(tempDir, [
+      { title: 'א', revId: 10, timestamp: '2026-11-01T00:00:00Z', sha1: 'abc' },
+      { title: 'ב', revId: 20, timestamp: '2026-11-02T00:00:00Z', sha1: 'def' }
+    ])).to.deep.equal({ added: 1, updated: 0 });
+    // Another revision of the same time does not change it
+    syncState.recordPages(tempDir, [{ title: 'א', revId: 9, timestamp: '2026-11-01T00:00:00Z', sha1: 'xyz' }]);
+    expect(syncState.readPages(tempDir)).to.deep.equal({
+      'א': { rev: 10, timestamp: '2026-11-01T00:00:00Z', sha1: 'abc' },
+      'ב': { rev: 20, timestamp: '2026-11-02T00:00:00Z', sha1: 'def' }
+    });
+  });
 });
 
 describe('Sync: background work', function() {
@@ -347,14 +361,16 @@ describe('Sync: importing an export into the wiki', function() {
     expect(result).to.deep.equal({ pages: 4, added: 4, updated: 0, version: '1.46.4' });
     expect(progress[0]).to.equal('קורא את הקובץ...');
 
-    const [importRun, ...rest] = maintenanceLog();
+    // After a look for local edits waiting to be uploaded (see outbox.test.js)
+    const importRun = maintenanceLog().find(entry => entry.script === 'importDump');
+    expect(maintenanceLog()[0].script).to.equal('sql');
     expect(importRun.args).to.deep.equal(['--no-updates', '--no-local-users']);
     // Read from its standard input, not by the file's name
     expect(importRun.input).to.equal(fs.readFileSync(exportFile, 'utf8'));
     expect(importRun.dbPort).to.equal(String(serverManager.getStatus().mysqlPort));
     // Everything else is left to the background, recorded before the import
     // (see below), so that none of it is lost when the app closes
-    expect(syncState.readPages(tempDir)['תבנית:מידע & עוד']).to.deep.equal({ rev: 200, timestamp: '2026-11-02T10:00:00Z' });
+    expect(syncState.readPages(tempDir)['תבנית:מידע & עוד']).to.deep.equal({ rev: 200, timestamp: '2026-11-02T10:00:00Z', sha1: 'abc' });
     expect(state().imports).to.have.lengthOf(1);
     expect(state().imports[0]).to.include({ file: 'ייצוא.xml', generator: 'MediaWiki 1.46.4', pages: 4 });
     // Cached pages are thrown away
@@ -383,8 +399,8 @@ describe('Sync: importing an export into the wiki', function() {
     expect(firstOf('rebuildtextindex')).to.be.above(firstOf('initSiteStats'));
     expect(maintenanceLog().find(entry => entry.script === 'initSiteStats').args).to.deep.equal(['--update']);
     expect(state().pending).to.be.null;
-    // The temporary query file is gone
-    expect(fs.existsSync(path.join(tempDir, 'sync-max-page-id.sql'))).to.be.false;
+    // The temporary query files are gone
+    expect(fs.readdirSync(tempDir).filter(name => name.endsWith('.sql'))).to.deep.equal([]);
   });
 
   it('should import a file compressed with gzip, unpacked', async function() {
@@ -392,7 +408,7 @@ describe('Sync: importing an export into the wiki', function() {
     const gz = path.join(tempDir, 'export.xml.gz');
     fs.writeFileSync(gz, zlib.gzipSync(fs.readFileSync(exportFile)));
     await importExportFile(gz);
-    expect(maintenanceLog()[0].input).to.equal(fs.readFileSync(exportFile, 'utf8'));
+    expect(maintenanceLog().find(entry => entry.script === 'importDump').input).to.equal(fs.readFileSync(exportFile, 'utf8'));
   });
 
   it('should refuse an export of another site before importing anything', async function() {

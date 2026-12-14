@@ -4,11 +4,12 @@ const os = require('os');
 const { EventEmitter } = require('events');
 const net = require('net');
 const path = require('path');
+const zlib = require('zlib');
 const { execFile, spawn } = require('child_process');
 const AdmZip = require('adm-zip');
 const portfinder = require('portfinder');
 const mysql = require('mysql2/promise');
-const { DOWNLOADS, MEDIAWIKI_BRANCH, PHP_BRANCH, phpZipName } = require('./versions');
+const { DOWNLOADS, EXTENSION_DOWNLOADS, MEDIAWIKI_BRANCH, PHP_BRANCH, phpZipName, extensionBranch } = require('./versions');
 const systemTools = require('./system-tools');
 const adminValidation = require('./admin-validation');
 const wikiSettings = require('./wiki-settings');
@@ -119,10 +120,11 @@ function setFetch(implementation) {
   fetchImpl = implementation;
 }
 
-// Sent with downloads from Wikimedia's servers (MediaWiki's releases), which
-// refused a request that looked automated (HTTP 429) when it carried the
-// browser's User-Agent: their User-Agent policy asks a program to name itself
-// (a name and a version, and a way to reach its authors). Other servers get
+// Sent with downloads from Wikimedia's servers (MediaWiki's releases, and
+// TwoColConflict from gerrit.wikimedia.org), which refused a request that
+// looked automated (HTTP 429) when it carried the browser's User-Agent: their
+// User-Agent policy asks a program to name itself (a name and a version, and
+// a way to reach its authors). Other servers get
 // the browser's, which they accepted.
 let downloadUserAgent = null;
 const NAMED_DOWNLOAD_HOSTS = /(^|\.)wikimedia\.org$/;
@@ -382,7 +384,15 @@ function dbServerArgs(database, port) {
     `--port=${port}`,
     `--bind-address=${LOOPBACK_HOST}`,
     // Valid for both MariaDB and MySQL
-    `--innodb-buffer-pool-size=${bufferPoolSizeMb(os.totalmem())}M`
+    `--innodb-buffer-pool-size=${bufferPoolSizeMb(os.totalmem())}M`,
+    // MariaDB 11.6 and later turn snapshot isolation on by default: a
+    // transaction that writes a row another one changed since it read it then
+    // fails (error 1020, "Record has changed since last read"). MediaWiki was
+    // written for InnoDB's classic REPEATABLE READ and does not expect it: a
+    // save while the background work after an import touches the same page
+    // answered HTTP 500 (CI on Windows, 8 December 2026; see the sketch).
+    // "loose": a server without the setting (MySQL, older MariaDB) ignores it.
+    '--loose-innodb-snapshot-isolation=OFF'
   ];
   if (process.platform === 'win32') {
     args.push('--console');
@@ -1049,7 +1059,11 @@ function getStatus() {
 // Download `url` into memory. The archive is never written to disk: on
 // Windows, a scanner can keep a freshly written archive with thousands of
 // entries (MediaWiki) locked for minutes, without reporting anything.
-async function downloadFile(url) {
+// With `maxBytes` (an extension's archive), more than that is refused before
+// it is all read: by its Content-Length when the server sends one, and by
+// counting as it arrives (what the transport unpacked, when the server sent
+// it compressed). The large downloads (MediaWiki, PHP, MariaDB) have no cap.
+async function downloadFile(url, { maxBytes = null } = {}) {
   const response = await fetchImpl(url, downloadOptions(url, { redirect: 'follow' }));
   if (response.status === 429) {
     throw new RateLimitedError(url, response.headers && response.headers.get('retry-after'));
@@ -1057,10 +1071,29 @@ async function downloadFile(url) {
   if (!response.ok || !response.body) {
     throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
   }
-  return Buffer.from(await response.arrayBuffer());
+  if (!maxBytes) {
+    return Buffer.from(await response.arrayBuffer());
+  }
+  const tooBig = () => new Error('the download is larger than an extension can be');
+  const declared = Number(response.headers && response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body.cancel().catch(() => {});
+    throw tooBig();
+  }
+  const chunks = [];
+  let length = 0;
+  // Leaving the loop early cancels the stream
+  for await (const chunk of response.body) {
+    length += chunk.length;
+    if (length > maxBytes) {
+      throw tooBig();
+    }
+    chunks.push(Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks, length);
 }
 
-async function downloadFirstAvailable(urls) {
+async function downloadFirstAvailable(urls, options = {}) {
   let lastError = null;
   const limited = new Set();
   for (const url of urls) {
@@ -1076,7 +1109,7 @@ async function downloadFirstAvailable(urls) {
     }
     try {
       console.log(`Downloading ${url}`);
-      return await downloadFile(url);
+      return await downloadFile(url, options);
     } catch (error) {
       console.error(`Download failed from ${url}: ${error.message}`);
       if (error instanceof RateLimitedError) {
@@ -1088,9 +1121,9 @@ async function downloadFirstAvailable(urls) {
   throw lastError;
 }
 
-// Download a zip and extract it into `targetDir`. Work happens in temporary
-// paths and the result is renamed into place only when complete, so an
-// interrupted download is never mistaken for a finished one.
+// Download an archive (zip, or tar.gz) and extract it into `targetDir`. Work
+// happens in temporary paths and the result is renamed into place only when
+// complete, so an interrupted download is never mistaken for a finished one.
 // On Windows a scanner (antivirus, internet filter) that checks files which
 // were just written keeps them locked for a while; moving or deleting them, or
 // a folder holding them, then fails with EPERM, EBUSY or EACCES. Such
@@ -1133,8 +1166,185 @@ async function removeQuietly(target) {
   }
 }
 
+// Unpack a .tar.gz archive (`data`, in memory) into the existing folder `dir`.
+// Written for the branch archives of Wikimedia's Gerrit (gitiles' +archive),
+// which hold only folders and files; links of either kind are not created, and
+// an entry whose name would land outside `dir` (absolute, "..", a drive or a
+// backslash) rejects the whole archive. Understands the long names of POSIX
+// (pax) and GNU tar. An archive that arrives already unpacked from gzip (a
+// server that sent it with Content-Encoding: gzip) is read as it is.
+const TAR_BLOCK = 512;
+// Limits that are generous for an extension (TwoColConflict's REL1_46
+// archive, December 2026: about 381 KB packed, 231 entries): an archive past
+// one of them is refused, so a small hostile download cannot fill the memory
+// or the disk (1.5 MB of gzip expands to 1.5 GB)
+const TAR_MAX_PACKED = 32 * 1024 * 1024;
+const TAR_MAX_UNPACKED = 128 * 1024 * 1024;
+const TAR_MAX_ENTRIES = 20000;
+
+function tarString(block, start, length) {
+  const field = block.subarray(start, start + length);
+  const end = field.indexOf(0);
+  return field.subarray(0, end === -1 ? field.length : end).toString('utf8');
+}
+
+function tarNumber(block, start, length) {
+  const text = tarString(block, start, length).trim();
+  if (!/^[0-7]*$/.test(text)) {
+    throw new Error('the archive is damaged (a number in a tar header is not octal)');
+  }
+  return text ? parseInt(text, 8) : 0;
+}
+
+// The "path" record of a pax extended header, or null
+function paxPath(data) {
+  let found = null;
+  let at = 0;
+  // Records are "<length> <key>=<value>\n", the length in bytes and counting itself
+  while (at < data.length && data[at] !== 0) {
+    const space = data.indexOf(0x20, at);
+    const length = space === -1 ? NaN : Number(data.subarray(at, space).toString('ascii'));
+    if (!Number.isInteger(length) || length <= space - at + 1 || at + length > data.length) {
+      throw new Error('the archive is damaged (a pax header cannot be read)');
+    }
+    const record = data.subarray(space + 1, at + length).toString('utf8').replace(/\n$/, '');
+    if (record.startsWith('path=')) {
+      found = record.slice('path='.length);
+    }
+    at += length;
+  }
+  return found;
+}
+
+// The path of entry `name` under `dir`, or null for the folder itself; throws
+// for a name that would leave it
+function tarEntryPath(dir, name) {
+  const parts = name.split('/').filter(part => part !== '' && part !== '.');
+  if (name.startsWith('/') || parts.some(part => part === '..' || part.includes('\\') || part.includes(':'))) {
+    throw new Error(`the archive has an entry outside its folder (${name})`);
+  }
+  if (parts.length === 0) {
+    return null;
+  }
+  const root = path.resolve(dir);
+  const target = path.resolve(root, ...parts);
+  if (!target.startsWith(root + path.sep)) {
+    throw new Error(`the archive has an entry outside its folder (${name})`);
+  }
+  return target;
+}
+
+function extractTarGz(data, dir, { maxPacked = TAR_MAX_PACKED, maxUnpacked = TAR_MAX_UNPACKED, maxEntries = TAR_MAX_ENTRIES } = {}) {
+  const tooBig = () => new Error('the archive is larger than an extension can be');
+  let tar = data;
+  if (data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b) {
+    if (data.length > maxPacked) {
+      throw tooBig();
+    }
+    try {
+      tar = zlib.gunzipSync(data, { maxOutputLength: maxUnpacked });
+    } catch (error) {
+      if (error.code === 'ERR_BUFFER_TOO_LARGE') {
+        throw tooBig();
+      }
+      throw new Error(`the archive is not a valid .tar.gz file (${error.message})`);
+    }
+  } else if (data.length > maxUnpacked) {
+    throw tooBig();
+  }
+  let offset = 0;
+  let longName = null;
+  let sawEnd = false;
+  let entries = 0;
+  // Every header counts towards the cap, the records that only describe the
+  // next entry too (pax, global, long names)
+  let headers = 0;
+  while (offset + TAR_BLOCK <= tar.length) {
+    const header = tar.subarray(offset, offset + TAR_BLOCK);
+    offset += TAR_BLOCK;
+    // The end: zero blocks. POSIX asks for two; GNU tar 1.35 and git archive
+    // 2.43 write at least two and pad with zeros to 10240 bytes (checked
+    // here, December 2026). Gerrit's archives come from JGit, whose writer
+    // was not checked: one zero block is taken as the end, but everything
+    // after it must be zeros too. A stream that stops without a zero block,
+    // even on a block boundary, is cut off (an archive unpacked from gzip on
+    // the way has no gzip check of its length left)
+    if (header.every(byte => byte === 0)) {
+      if (!tar.subarray(offset).every(byte => byte === 0)) {
+        throw new Error('the archive is damaged (data after its end)');
+      }
+      sawEnd = true;
+      break;
+    }
+    // The checksum counts its own field as spaces
+    let sum = 0;
+    for (let i = 0; i < TAR_BLOCK; i++) {
+      sum += i >= 148 && i < 156 ? 0x20 : header[i];
+    }
+    if (sum !== tarNumber(header, 148, 8)) {
+      throw new Error('the archive is not a valid tar file (a header checksum does not match)');
+    }
+    const size = tarNumber(header, 124, 12);
+    const type = String.fromCharCode(header[156] || 0x30);
+    const content = tar.subarray(offset, offset + size);
+    if (content.length < size) {
+      throw new Error('the archive is cut off');
+    }
+    offset += Math.ceil(size / TAR_BLOCK) * TAR_BLOCK;
+    headers += 1;
+    if (headers > maxEntries) {
+      throw tooBig();
+    }
+
+    if (type === 'x') {
+      longName = paxPath(content) || longName;
+      continue;
+    }
+    if (type === 'L') {
+      longName = tarString(content, 0, content.length);
+      continue;
+    }
+    if (type === 'g') {
+      // Global header (git archive writes the commit there)
+      continue;
+    }
+    let name = longName;
+    longName = null;
+    if (name === null) {
+      name = tarString(header, 0, 100);
+      const prefix = tarString(header, 257, 6) === 'ustar' ? tarString(header, 345, 155) : '';
+      if (prefix) {
+        name = `${prefix}/${name}`;
+      }
+    }
+    const target = tarEntryPath(dir, name);
+    entries += 1;
+    if (target === null) {
+      continue;
+    }
+    // An old-style folder: a file entry whose name ends in "/"
+    if (type === '5' || ((type === '0' || type === '7') && name.endsWith('/') && size === 0)) {
+      fs.mkdirSync(target, { recursive: true });
+    } else if (type === '0' || type === '7') {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content);
+    } else if (type === '1' || type === '2') {
+      console.warn(`Not unpacking the link ${name}`);
+    } else {
+      throw new Error(`the archive has an entry of a kind that is not unpacked (${name}, type ${type})`);
+    }
+  }
+  if (!sawEnd) {
+    throw new Error('the archive is cut off');
+  }
+  if (entries === 0) {
+    throw new Error('the archive is empty');
+  }
+}
+
 // With `sha256`, an archive whose checksum differs is rejected before anything is unpacked.
-async function downloadAndExtract(urls, targetDir, { stripRootFolder = false, prepare, sha256 } = {}) {
+// `format`: 'zip' (the default) or 'tar.gz'.
+async function downloadAndExtract(urls, targetDir, { stripRootFolder = false, prepare, sha256, format = 'zip', maxBytes = null } = {}) {
   const partialDir = `${targetDir}.partial`;
   // Left behind by earlier versions, which saved the archive before extracting it
   await removeQuietly(`${targetDir}.zip`);
@@ -1142,11 +1352,15 @@ async function downloadAndExtract(urls, targetDir, { stripRootFolder = false, pr
   fs.mkdirSync(partialDir, { recursive: true });
 
   try {
-    const zipData = await downloadFirstAvailable(urls);
+    const zipData = await downloadFirstAvailable(urls, { maxBytes });
     if (sha256 && crypto.createHash('sha256').update(zipData).digest('hex') !== sha256) {
       throw new Error('הקובץ שהורד אינו תואם לסכום הביקורת (SHA-256) שפורסם');
     }
-    new AdmZip(zipData).extractAllTo(partialDir, true);
+    if (format === 'tar.gz') {
+      extractTarGz(zipData, partialDir);
+    } else {
+      new AdmZip(zipData).extractAllTo(partialDir, true);
+    }
 
     let root = partialDir;
     if (stripRootFolder) {
@@ -1321,6 +1535,202 @@ async function mediaWikiDownload() {
     return { version: DOWNLOADS.mediawiki.version, urls: DOWNLOADS.mediawiki.urls };
   }
   return { version: latest.version, urls: [latest.url, ...DOWNLOADS.mediawiki.urls] };
+}
+
+// ---------------------------------------------------------------------------
+// Extensions downloaded next to MediaWiki (EXTENSION_DOWNLOADS in versions.js)
+//
+// Never in the way: a download that fails, or an archive that does not pass
+// the checks, is logged and leaves the wiki as it was, without the extension
+// (wiki-settings enables an extension only when its folder is there). The
+// folder appears whole or not at all (downloadAndExtract), and a file in it
+// records the branch it was downloaded for, so an upgrade to a new branch of
+// MediaWiki fetches the matching one. A folder without that file is not the
+// app's (e.g. put there by the user) and is left alone.
+// ---------------------------------------------------------------------------
+
+const EXTENSION_STAMP_FILE = 'hamichlol-download.json';
+// When an automatic download last failed, per extension and branch: tried
+// again a day later, not at every start of a computer without internet
+const EXTENSION_DOWNLOADS_FILE = 'extension-downloads.json';
+const EXTENSION_RETRY_MS = 24 * 60 * 60 * 1000;
+
+// The branch the app downloaded the extension in `dir` for, or null
+function downloadedExtensionBranch(dir) {
+  try {
+    const stamp = JSON.parse(fs.readFileSync(path.join(dir, EXTENSION_STAMP_FILE), 'utf8'));
+    return stamp && typeof stamp.branch === 'string' ? stamp.branch : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+// Whether `version` ("1.46.2") meets a `requires` constraint of
+// extension.json, such as ">= 1.46" or ">= 1.46.0 < 1.47". A constraint that
+// cannot be read is not met.
+function meetsRequirement(version, constraint) {
+  const current = numericVersion(version);
+  const term = /^\s*(>=|<=|>|<|==|=)?\s*(\d+(?:\.\d+){0,2})\s*,?/;
+  let rest = typeof constraint === 'string' ? constraint : '';
+  if (!current || !rest.trim()) {
+    return false;
+  }
+  while (rest.trim()) {
+    const match = term.exec(rest);
+    if (!match) {
+      return false;
+    }
+    rest = rest.slice(match[0].length);
+    const wanted = match[2].split('.').concat(['0', '0']).slice(0, 3).join('.');
+    const difference = systemTools.compareVersions(current, wanted);
+    const met = {
+      '>=': difference >= 0,
+      '>': difference > 0,
+      '<=': difference <= 0,
+      '<': difference < 0
+    }[match[1]];
+    if (!(met === undefined ? difference === 0 : met)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Throws unless `dir` holds extension `name` that runs on MediaWiki `version`
+function checkDownloadedExtension(dir, name, version) {
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(path.join(dir, 'extension.json'), 'utf8'));
+  } catch (error) {
+    throw new Error(`the archive has no readable extension.json (${error.message})`);
+  }
+  if (!manifest || manifest.name !== name) {
+    throw new Error(`the archive's extension.json is not ${name}'s`);
+  }
+  const required = manifest.requires && manifest.requires.MediaWiki;
+  if (!meetsRequirement(version, required)) {
+    throw new Error(`${name} requires MediaWiki ${required || '(unknown)'}, and the wiki is ${version}`);
+  }
+}
+
+function readExtensionFailures() {
+  try {
+    const record = JSON.parse(fs.readFileSync(path.join(dataPath, EXTENSION_DOWNLOADS_FILE), 'utf8'));
+    return record && typeof record === 'object' ? record : {};
+  } catch (error) {
+    return {};
+  }
+}
+
+function recordExtensionFailure(name, branch, failedAt) {
+  try {
+    const record = readExtensionFailures();
+    if (failedAt === null) {
+      delete record[name];
+    } else {
+      record[name] = { branch, failedAt };
+    }
+    fs.mkdirSync(dataPath, { recursive: true });
+    fs.writeFileSync(path.join(dataPath, EXTENSION_DOWNLOADS_FILE), JSON.stringify(record, null, 2));
+  } catch (error) {
+    console.error(`Could not record the download of ${name}: ${error.message}`);
+  }
+}
+
+// Make sure the MediaWiki tree in `mediaWikiDir` has the downloaded extensions
+// of its branch. Never throws. `throttled`: skip an extension whose download
+// for this branch failed less than a day ago. `from`: an older tree whose
+// downloaded extensions are reused when they are of the same branch.
+// Returns { name: 'present' | 'downloaded' | 'not-ours' | 'skipped' | 'failed' }.
+async function ensureDownloadedExtensions(mediaWikiDir, { throttled = false, from = null, now = Date.now() } = {}) {
+  const results = {};
+  const version = readMediaWikiVersion(mediaWikiDir);
+  const branch = extensionBranch(numericVersion(version));
+  for (const [name, download] of Object.entries(EXTENSION_DOWNLOADS)) {
+    const target = path.join(mediaWikiDir, 'extensions', name);
+    try {
+      // HAMICHLOL_TEST_NO_EXTENSION_DOWNLOADS: the window's tests (e2e) run
+      // the app on a fake wiki, and must not reach Gerrit. A switch for tests
+      // alone, not a setting: nothing else is skipped with it
+      if (isDevMode() || !branch || process.env.HAMICHLOL_TEST_NO_EXTENSION_DOWNLOADS === '1') {
+        results[name] = 'skipped';
+        continue;
+      }
+      if (fs.existsSync(path.join(target, 'extension.json'))) {
+        const downloaded = downloadedExtensionBranch(target);
+        if (!downloaded) {
+          results[name] = 'not-ours';
+          continue;
+        }
+        if (downloaded === branch) {
+          results[name] = 'present';
+          continue;
+        }
+      }
+      const old = from ? path.join(from, 'extensions', name) : null;
+      if (old && downloadedExtensionBranch(old) === branch) {
+        checkDownloadedExtension(old, name, version);
+        await removePath(target);
+        linkOrCopyTree(old, target);
+        results[name] = 'present';
+        continue;
+      }
+      const urls = download.urls(branch);
+      // No address: downloads switched off (the unit tests' default)
+      if (urls.length === 0) {
+        results[name] = 'skipped';
+        continue;
+      }
+      const failure = readExtensionFailures()[name];
+      if (throttled && failure && failure.branch === branch && Number.isFinite(failure.failedAt) &&
+          failure.failedAt <= now && now - failure.failedAt < EXTENSION_RETRY_MS) {
+        results[name] = 'skipped';
+        continue;
+      }
+      console.log(`Downloading the ${name} extension (${branch})...`);
+      try {
+        await downloadAndExtract(urls, target, {
+          format: download.format,
+          // Stopped once past what extractTarGz would take anyway
+          maxBytes: TAR_MAX_PACKED,
+          // Gerrit's archive has the files at its root; one with a single top
+          // folder (as GitHub's had) is read too
+          stripRootFolder: true,
+          prepare: root => {
+            checkDownloadedExtension(root, name, version);
+            fs.writeFileSync(path.join(root, EXTENSION_STAMP_FILE), JSON.stringify({ branch, downloadedAt: new Date(now).toISOString() }));
+          }
+        });
+      } catch (error) {
+        recordExtensionFailure(name, branch, now);
+        throw error;
+      }
+      recordExtensionFailure(name, branch, null);
+      console.log(`The ${name} extension (${branch}) is ready`);
+      results[name] = 'downloaded';
+    } catch (error) {
+      // The wiki works without it (MediaWiki's own screen instead)
+      console.error(`Could not get the ${name} extension (${branch}): ${error.message}`);
+      results[name] = 'failed';
+    }
+  }
+  return results;
+}
+
+// For a wiki that is installed: download what is missing in the background,
+// once at a time. It is used from the next start of the servers, whose
+// settings update (update.php, with a copy of the database) takes it in.
+let extensionDownload = null;
+
+function updateDownloadedExtensions() {
+  const { mediaWikiPath, localSettings } = getPaths();
+  if (!extensionDownload) {
+    extensionDownload = (fs.existsSync(localSettings) ? ensureDownloadedExtensions(mediaWikiPath, { throttled: true }) : Promise.resolve({}))
+      .finally(() => {
+        extensionDownload = null;
+      });
+  }
+  return extensionDownload;
 }
 
 function preparePhp(root, finalDir) {
@@ -1745,6 +2155,10 @@ async function downloadServers() {
       console.log(`Downloading MediaWiki ${download.version}...`);
       await downloadAndExtract(download.urls, mediaWikiPath, { stripRootFolder: true });
     }
+  }
+  // Before the installation, whose settings then enable them; failures are only logged
+  if (!fs.existsSync(getPaths().localSettings)) {
+    await ensureDownloadedExtensions(mediaWikiPath);
   }
 
   console.log('All servers downloaded successfully');
@@ -2173,7 +2587,8 @@ function outputTail(output, lines = 6) {
 // 'importDump') with `args` on the wiki. The database server must run.
 // Returns { child, done }: `done` resolves with the script's output, or
 // rejects with a message that names `label` (Hebrew) and ends with the end of
-// its output. `onOutput` receives each piece of output as it comes; `input`, a
+// its output. `onOutput(text, stream)` receives each piece of output as it
+// comes ('stdout' or 'stderr'); `input`, a
 // readable stream, is piped to the script's standard input.
 function startMaintenance(script, args, { label = script, onOutput, input } = {}) {
   if (!mysqlProcess && !isDevMode()) {
@@ -2206,15 +2621,17 @@ function startMaintenance(script, args, { label = script, onOutput, input } = {}
     writeRunState();
   });
   let output = '';
-  const collect = chunk => {
-    const text = chunk.toString();
+  const collect = stream => text => {
     output = (output + text).slice(-MAINTENANCE_OUTPUT_TAIL);
     if (onOutput) {
-      onOutput(text);
+      onOutput(text, stream);
     }
   };
-  child.stdout.on('data', collect);
-  child.stderr.on('data', collect);
+  // Decoded as a stream: a character split between two pieces stays whole
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', collect('stdout'));
+  child.stderr.on('data', collect('stderr'));
   const done = new Promise((resolve, reject) => {
     child.once('error', error => {
       reject(new Error(`${label} נכשל.\n${error.code === 'ENOENT' ? 'PHP לא נמצא' : error.message}`));
@@ -2842,6 +3259,10 @@ async function upgradeMediaWiki() {
   if (running) {
     throw new Error('יש לעצור את השרתים לפני שדרוג MediaWiki');
   }
+  // Not while a download writes into the tree that is about to move
+  if (extensionDownload) {
+    await extensionDownload;
+  }
   await recoverInterruptedUpgrade();
   // The tree that is carried over must hold the settings the database matches
   await recoverInterruptedSettingsUpdate();
@@ -2892,6 +3313,8 @@ async function upgradeMediaWiki() {
       // The pinned release, when the newest one could not be downloaded
       to = readMediaWikiVersion(paths.mediaWikiNew);
       await carryOverWikiFiles(paths.mediaWikiPath, paths.mediaWikiNew);
+      // Of the new branch; without them the wiki is upgraded all the same
+      await ensureDownloadedExtensions(paths.mediaWikiNew, { from: paths.mediaWikiPath });
       // The app's settings as they are for the new release; update.php then
       // also creates what the extensions enabled there need
       const settings = wikiSettings.writeSettings(paths.mediaWikiNew);
@@ -2961,6 +3384,7 @@ module.exports = {
   startServers,
   stopServers,
   updatePhp,
+  updateDownloadedExtensions,
   startMaintenance,
   runMaintenance,
   beforeStop,
@@ -2984,11 +3408,17 @@ module.exports = {
     setPhpCheck,
     removeOlderPhp,
     downloadAndExtract,
+    extractTarGz,
+    downloadFile,
+    TAR_MAX_PACKED,
     copyMediaWiki,
     lockRetry,
     identifyProcess,
     mysqlAdminShutdown,
     createDatabase,
-    loadedExtensions
+    loadedExtensions,
+    ensureDownloadedExtensions,
+    meetsRequirement,
+    EXTENSION_STAMP_FILE
   }
 };

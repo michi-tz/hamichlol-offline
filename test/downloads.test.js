@@ -14,10 +14,12 @@ const {
   installFakeProgram,
   makeTempDir,
   removeDir,
-  setEnv
+  setEnv,
+  tarGzOf
 } = require('./helpers');
-const { DOWNLOADS } = require('../src/versions');
-const { setDataPath, getPaths, getStatus, downloadServers, stopServers, _internal } = require('../src/server-manager');
+const { DOWNLOADS, EXTENSION_DOWNLOADS } = require('../src/versions');
+const wikiSettings = require('../src/wiki-settings');
+const { setDataPath, getPaths, getStatus, downloadServers, stopServers, updateDownloadedExtensions, _internal } = require('../src/server-manager');
 
 // Read with Unix line endings whatever the checkout converted them to
 const PHP_INI_DEVELOPMENT = Buffer.from(
@@ -43,6 +45,8 @@ describe('Downloads', function() {
   let truncated;   // URL paths whose download is cut off half-way
   let limited;     // URL paths answered with 429 Too Many Requests
   let userAgents;  // the User-Agent of each request, in order
+  let endless;     // URL path -> { declared (a Content-Length, or none), sent (bytes), closed }:
+                   // answered with zeros that never end
   let restoreEnv;
   let savedUrls;
   let savedPhpReleases;
@@ -60,6 +64,21 @@ describe('Downloads', function() {
       if (redirects[request.url]) {
         response.writeHead(302, { Location: redirects[request.url] });
         response.end();
+        return;
+      }
+      const stream = endless[request.url];
+      if (stream) {
+        response.writeHead(200, { 'Content-Type': 'application/gzip', ...(stream.declared ? { 'Content-Length': stream.declared } : {}) });
+        const chunk = Buffer.alloc(1024 * 1024);
+        response.on('close', () => { stream.closed = true; });
+        const more = () => {
+          if (stream.closed || response.destroyed) {
+            return;
+          }
+          stream.sent += chunk.length;
+          response.write(chunk, () => setImmediate(more));
+        };
+        more();
         return;
       }
       const body = files[request.url];
@@ -96,6 +115,7 @@ describe('Downloads', function() {
     truncated = new Set();
     limited = new Set();
     userAgents = [];
+    endless = {};
     savedUrls = {};
     for (const [name, entry] of Object.entries(DOWNLOADS)) {
       savedUrls[name] = entry.urls;
@@ -364,6 +384,145 @@ describe('Downloads', function() {
       expect(fs.readdirSync(target)).to.deep.equal(['one.txt']);
     });
 
+    describe('A .tar.gz archive (Gerrit\'s branch archives)', function() {
+      const longName = `${'deep/'.repeat(25)}file.txt`;
+
+      it('should extract one whose files are at its root, long names included', async function() {
+        files['/a.tar.gz'] = tarGzOf({ 'extension.json': '{}', 'i18n/': '', 'i18n/he.json': 'he', [longName]: 'long' });
+        const target = path.join(tempDir, 'out');
+
+        await downloadAndExtract([`${baseUrl}/a.tar.gz`], target, { format: 'tar.gz', stripRootFolder: true });
+
+        expect(fs.readdirSync(target).sort()).to.deep.equal(['deep', 'extension.json', 'i18n']);
+        expect(fs.readFileSync(path.join(target, 'i18n', 'he.json'), 'utf8')).to.equal('he');
+        expect(fs.readFileSync(path.join(target, ...longName.split('/')), 'utf8')).to.equal('long');
+        expect(fs.readdirSync(tempDir)).to.deep.equal(['out']);
+      });
+
+      it('should still strip a single top-level folder when asked to', async function() {
+        files['/a.tar.gz'] = tarGzOf({ 'top/': '', 'top/extension.json': '{}' });
+        const target = path.join(tempDir, 'out');
+
+        await downloadAndExtract([`${baseUrl}/a.tar.gz`], target, { format: 'tar.gz', stripRootFolder: true });
+
+        expect(fs.readdirSync(target)).to.deep.equal(['extension.json']);
+      });
+
+      it('should read an archive that arrives already unpacked from gzip', async function() {
+        files['/a.tar.gz'] = tarGzOf({ 'one.txt': '1' }, { gzip: false });
+        const target = path.join(tempDir, 'out');
+
+        await downloadAndExtract([`${baseUrl}/a.tar.gz`], target, { format: 'tar.gz' });
+
+        expect(fs.readFileSync(path.join(target, 'one.txt'), 'utf8')).to.equal('1');
+      });
+
+      it('should refuse the whole archive when an entry would land outside the folder, writing nothing', async function() {
+        for (const name of ['../escaped.txt', 'sub/../../escaped.txt', '/escaped.txt', 'sub\\..\\..\\escaped.txt', 'C:/escaped.txt']) {
+          files['/a.tar.gz'] = tarGzOf({ 'one.txt': '1', [name]: 'x' });
+          const target = path.join(tempDir, 'out');
+
+          const error = await downloadAndExtract([`${baseUrl}/a.tar.gz`], target, { format: 'tar.gz' }).then(() => null, failure => failure);
+
+          expect(error, name).to.be.an('error');
+          expect(error.message).to.include('outside its folder');
+          expect(fs.readdirSync(tempDir), name).to.deep.equal([]);
+        }
+      });
+
+      it('should not create links', async function() {
+        files['/a.tar.gz'] = tarGzOf({ 'one.txt': '1', 'link': '', 'hard': '' }, { types: { link: '2', hard: '1' } });
+        const target = path.join(tempDir, 'out');
+
+        await downloadAndExtract([`${baseUrl}/a.tar.gz`], target, { format: 'tar.gz' });
+
+        expect(fs.readdirSync(target)).to.deep.equal(['one.txt']);
+      });
+
+      it('should fail on a damaged or cut-off archive, leaving nothing behind', async function() {
+        const good = tarGzOf({ 'one.txt': '1'.repeat(2000) }, { gzip: false });
+        const badChecksum = Buffer.from(good);
+        badChecksum[1024 + 5] ^= 1;
+        const archives = {
+          'not gzip or tar': Buffer.from('<html>not an archive</html>'),
+          'bad gzip': Buffer.concat([Buffer.from([0x1f, 0x8b]), Buffer.from('junk')]),
+          'cut off': good.subarray(0, 1024 + 512 + 100),
+          'bad checksum': badChecksum
+        };
+        for (const [label, archive] of Object.entries(archives)) {
+          files['/a.tar.gz'] = archive;
+          const target = path.join(tempDir, 'out');
+
+          const error = await downloadAndExtract([`${baseUrl}/a.tar.gz`], target, { format: 'tar.gz' }).then(() => null, failure => failure);
+
+          expect(error, label).to.be.an('error');
+          expect(fs.readdirSync(tempDir), label).to.deep.equal([]);
+        }
+      });
+
+      // The review of 11959b6: a stream that stops on a block boundary, with
+      // no zero block, is cut off, not complete
+      it('should refuse an archive with no end, or with data after its end', async function() {
+        const archives = {
+          'no end (stops on a block boundary)': tarGzOf({ 'one.txt': '1', 'two.txt': '2' }, { gzip: false, end: 0 }),
+          'no end, gzip': tarGzOf({ 'one.txt': '1', 'two.txt': '2' }, { end: 0 }),
+          'data after the end': Buffer.concat([tarGzOf({ 'one.txt': '1' }, { gzip: false, end: 512 }), tarGzOf({ 'two.txt': '2' }, { gzip: false })])
+        };
+        for (const [label, archive] of Object.entries(archives)) {
+          files['/a.tar.gz'] = archive;
+          const target = path.join(tempDir, 'out');
+
+          const error = await downloadAndExtract([`${baseUrl}/a.tar.gz`], target, { format: 'tar.gz' }).then(() => null, failure => failure);
+
+          expect(error, label).to.be.an('error');
+          expect(fs.readdirSync(tempDir), label).to.deep.equal([]);
+        }
+        // One zero block, then zeros to the end: taken (a writer not checked
+        // may write only one)
+        files['/a.tar.gz'] = tarGzOf({ 'one.txt': '1' }, { end: 512 });
+        const target = path.join(tempDir, 'out');
+        await downloadAndExtract([`${baseUrl}/a.tar.gz`], target, { format: 'tar.gz' });
+        expect(fs.readdirSync(target)).to.deep.equal(['one.txt']);
+      });
+
+      it('should take a file entry whose name ends in "/" for a folder (old tar)', async function() {
+        files['/a.tar.gz'] = tarGzOf({ 'old/': '', 'old/one.txt': '1' }, { types: { 'old/': '0' } });
+        const target = path.join(tempDir, 'out');
+
+        await downloadAndExtract([`${baseUrl}/a.tar.gz`], target, { format: 'tar.gz' });
+
+        expect(fs.statSync(path.join(target, 'old')).isDirectory()).to.be.true;
+        expect(fs.readFileSync(path.join(target, 'old', 'one.txt'), 'utf8')).to.equal('1');
+      });
+
+      it('should refuse an archive larger than an extension can be, before it fills the memory or the disk', async function() {
+        const { extractTarGz } = _internal;
+        const out = path.join(tempDir, 'caps');
+        fs.mkdirSync(out);
+        const refused = (archive, limits) => {
+          try {
+            extractTarGz(archive, out, limits);
+            return null;
+          } catch (error) {
+            return error.message;
+          }
+        };
+        // By default: 128 MiB unpacked (here a gzip of about 130 KB)
+        const bomb = require('zlib').gzipSync(Buffer.alloc(129 * 1024 * 1024));
+        expect(bomb.length).to.be.below(1024 * 1024);
+        expect(refused(bomb)).to.equal('the archive is larger than an extension can be');
+        // Each cap, small here
+        const archive = tarGzOf({ 'one.txt': '1', 'two.txt': '2', 'three.txt': '3' });
+        expect(refused(archive, { maxPacked: archive.length - 1 })).to.equal('the archive is larger than an extension can be');
+        expect(refused(archive, { maxUnpacked: 4096 })).to.equal('the archive is larger than an extension can be');
+        expect(refused(tarGzOf({ 'one.txt': '1' }, { gzip: false }), { maxUnpacked: 1024 })).to.equal('the archive is larger than an extension can be');
+        // Every header counts, the records that only describe the next entry
+        // too (here the global one: four headers for three files)
+        expect(refused(archive, { maxEntries: 3 })).to.equal('the archive is larger than an extension can be');
+        expect(refused(archive, { maxEntries: 4 })).to.equal(null);
+      });
+    });
+
     it('should run the prepare step before the folder appears, and abort if it fails', async function() {
       files['/a.zip'] = zipOf({ 'one.txt': '1' });
       const target = path.join(tempDir, 'out');
@@ -560,11 +719,17 @@ describe('Downloads', function() {
       });
       try {
         await _internal.downloadAndExtract(['https://releases.wikimedia.org/mediawiki/1.46/x.zip', 'https://windows.php.net/x.zip'], path.join(tempDir, 'x')).catch(() => {});
+        // Where TwoColConflict comes from
+        await _internal.downloadAndExtract(['https://gerrit.wikimedia.org/r/plugins/gitiles/mediawiki/extensions/TwoColConflict/+archive/refs/heads/REL9_9.tar.gz'], path.join(tempDir, 'x'), { format: 'tar.gz' }).catch(() => {});
       } finally {
         _internal.setUserAgent(null);
         require('../src/server-manager').setFetch((url, options) => realFetch(url, options));
       }
-      expect(seen).to.deep.equal([['releases.wikimedia.org', 'HamichlolOffline/9.9 (desktop app)'], ['windows.php.net', null]]);
+      expect(seen).to.deep.equal([
+        ['releases.wikimedia.org', 'HamichlolOffline/9.9 (desktop app)'],
+        ['windows.php.net', null],
+        ['gerrit.wikimedia.org', 'HamichlolOffline/9.9 (desktop app)']
+      ]);
     });
 
     it('should not ask for the release after its server refused the list of releases', async function() {
@@ -739,6 +904,182 @@ describe('Downloads', function() {
     });
 
     // The newest release of the MediaWiki branch, from the listing of releases.wikimedia.org
+    describe('The TwoColConflict extension, downloaded next to MediaWiki', function() {
+      let savedExtensionUrls;
+      const extensionDir = () => path.join(getPaths().mediaWikiPath, 'extensions', 'TwoColConflict');
+      const stamp = () => JSON.parse(fs.readFileSync(path.join(extensionDir(), _internal.EXTENSION_STAMP_FILE), 'utf8'));
+      // As Gerrit's branch archive (gitiles): a .tar.gz with the files at its root
+      const extensionArchive = ({ name = 'TwoColConflict', requires = '>= 9.9', extra = {} } = {}) => tarGzOf({
+        'extension.json': JSON.stringify({ name, requires: { MediaWiki: requires } }),
+        'i18n/': '',
+        'i18n/he.json': '{}',
+        ...extra
+      });
+      const settings = () => wikiSettings.buildSettings(getPaths().mediaWikiPath);
+
+      beforeEach(function() {
+        savedExtensionUrls = EXTENSION_DOWNLOADS.TwoColConflict.urls;
+        EXTENSION_DOWNLOADS.TwoColConflict.urls = branch => [`${baseUrl}/TwoColConflict/${branch}.tar.gz`];
+      });
+
+      afterEach(function() {
+        EXTENSION_DOWNLOADS.TwoColConflict.urls = savedExtensionUrls;
+      });
+
+      it('should download the branch of the MediaWiki release, and the settings should enable it for everyone', async function() {
+        files['/TwoColConflict/REL9_9.tar.gz'] = extensionArchive();
+
+        await downloadAsWindows();
+
+        expect(requests).to.include('/TwoColConflict/REL9_9.tar.gz');
+        expect(fs.existsSync(path.join(extensionDir(), 'i18n', 'he.json'))).to.be.true;
+        expect(stamp().branch).to.equal('REL9_9');
+        expect(settings()).to.include("wfLoadExtension( 'TwoColConflict' );").and.to.include('$wgTwoColConflictBetaFeature = false;');
+        expect(fs.readdirSync(path.join(getPaths().mediaWikiPath, 'extensions'))).to.deep.equal(['TwoColConflict']);
+      });
+
+      it('should leave a working download without it when it cannot be downloaded', async function() {
+        await downloadAsWindows();
+
+        expect(requests).to.include('/TwoColConflict/REL9_9.tar.gz');
+        expect(getStatus()).to.include({ downloaded: true });
+        expect(fs.existsSync(path.join(getPaths().mediaWikiPath, 'index.php'))).to.be.true;
+        expect(fs.readdirSync(path.join(getPaths().mediaWikiPath, 'extensions'))).to.deep.equal([]);
+        expect(settings()).not.to.include("wfLoadExtension( 'TwoColConflict' )").and.not.to.include('$wgTwoColConflict');
+      });
+
+      it('should refuse an archive for another branch of MediaWiki, or of another extension', async function() {
+        await downloadAsWindows();
+        for (const archive of [extensionArchive({ requires: '>= 10.0' }), extensionArchive({ name: 'Other' }), tarGzOf({ 'README': '', 'x/extension.json': '{}' })]) {
+          files['/TwoColConflict/REL9_9.tar.gz'] = archive;
+          expect(await _internal.ensureDownloadedExtensions(getPaths().mediaWikiPath)).to.deep.equal({ TwoColConflict: 'failed' });
+          expect(fs.readdirSync(path.join(getPaths().mediaWikiPath, 'extensions'))).to.deep.equal([]);
+        }
+      });
+
+      it('should refuse an archive with an entry outside the extension\'s folder, and write nothing there', async function() {
+        await downloadAsWindows();
+        files['/TwoColConflict/REL9_9.tar.gz'] = extensionArchive({ extra: { '../escaped.txt': 'x' } });
+
+        expect(await _internal.ensureDownloadedExtensions(getPaths().mediaWikiPath)).to.deep.equal({ TwoColConflict: 'failed' });
+        expect(fs.readdirSync(path.join(getPaths().mediaWikiPath, 'extensions'))).to.deep.equal([]);
+        expect(fs.existsSync(path.join(getPaths().mediaWikiPath, 'extensions', 'escaped.txt'))).to.be.false;
+      });
+
+      it('should keep a folder it downloaded from GitHub before (a stamp of the same branch), without downloading it again', async function() {
+        await downloadAsWindows();
+        fs.mkdirSync(extensionDir(), { recursive: true });
+        fs.writeFileSync(path.join(extensionDir(), 'extension.json'), JSON.stringify({ name: 'TwoColConflict', requires: { MediaWiki: '>= 9.9' } }));
+        // What the stamp held then, and holds now: the branch and the time, not the source
+        fs.writeFileSync(path.join(extensionDir(), _internal.EXTENSION_STAMP_FILE), JSON.stringify({ branch: 'REL9_9', downloadedAt: '2026-12-08T00:00:00.000Z' }));
+        files['/TwoColConflict/REL9_9.tar.gz'] = extensionArchive();
+        requests = [];
+
+        expect(await _internal.ensureDownloadedExtensions(getPaths().mediaWikiPath)).to.deep.equal({ TwoColConflict: 'present' });
+        expect(requests).to.deep.equal([]);
+        expect(stamp().downloadedAt).to.equal('2026-12-08T00:00:00.000Z');
+      });
+
+      it('should get it for a wiki that is already installed, in the background, and try again a day after a failure', async function() {
+        await downloadAsWindows();
+        fs.writeFileSync(getPaths().localSettings, '<?php\n');
+        requests = [];
+
+        // It failed with the download of MediaWiki: not asked again at every start
+        expect(await updateDownloadedExtensions()).to.deep.equal({ TwoColConflict: 'skipped' });
+        expect(requests).to.deep.equal([]);
+
+        files['/TwoColConflict/REL9_9.tar.gz'] = extensionArchive();
+        const tomorrow = Date.now() + 25 * 60 * 60 * 1000;
+        expect(await _internal.ensureDownloadedExtensions(getPaths().mediaWikiPath, { throttled: true, now: tomorrow }))
+          .to.deep.equal({ TwoColConflict: 'downloaded' });
+        expect(stamp().branch).to.equal('REL9_9');
+        // There: nothing more to download
+        expect(await updateDownloadedExtensions()).to.deep.equal({ TwoColConflict: 'present' });
+        expect(requests).to.deep.equal(['/TwoColConflict/REL9_9.tar.gz']);
+      });
+
+      it('should take it from the old tree when that one is of the same branch', async function() {
+        files['/TwoColConflict/REL9_9.tar.gz'] = extensionArchive();
+        await downloadAsWindows();
+        const newTree = path.join(tempDir, 'new-tree');
+        fs.mkdirSync(path.join(newTree, 'includes'), { recursive: true });
+        fs.copyFileSync(path.join(getPaths().mediaWikiPath, 'includes', 'Defines.php'), path.join(newTree, 'includes', 'Defines.php'));
+        requests = [];
+
+        expect(await _internal.ensureDownloadedExtensions(newTree, { from: getPaths().mediaWikiPath })).to.deep.equal({ TwoColConflict: 'present' });
+        expect(requests).to.deep.equal([]);
+        expect(fs.existsSync(path.join(newTree, 'extensions', 'TwoColConflict', 'i18n', 'he.json'))).to.be.true;
+      });
+
+      it('should leave alone a TwoColConflict the app did not download', async function() {
+        await downloadAsWindows();
+        fs.mkdirSync(extensionDir(), { recursive: true });
+        fs.writeFileSync(path.join(extensionDir(), 'extension.json'), '{"name":"TwoColConflict","mine":true}');
+        requests = [];
+
+        expect(await _internal.ensureDownloadedExtensions(getPaths().mediaWikiPath)).to.deep.equal({ TwoColConflict: 'not-ours' });
+        expect(requests).to.deep.equal([]);
+        expect(fs.readFileSync(path.join(extensionDir(), 'extension.json'), 'utf8')).to.include('"mine":true');
+      });
+
+      // The review of 8e1103a: not read whole before the cap is checked
+      it('should stop reading a download of the extension once it is larger than the cap', async function() {
+        const cap = _internal.TAR_MAX_PACKED;
+        await downloadAsWindows();
+        // Its length declared: refused before the body is read
+        endless['/declared'] = { declared: cap + 1, sent: 0, closed: false };
+        expect((await _internal.downloadFile(`${baseUrl}/declared`, { maxBytes: cap }).catch(e => e)).message).to.include('larger than an extension can be');
+        // Not declared: counted as it arrives, and the connection dropped
+        endless['/TwoColConflict/REL9_9.tar.gz'] = { declared: null, sent: 0, closed: false };
+        const { error } = console;
+        console.error = () => {};
+        try {
+          expect(await _internal.ensureDownloadedExtensions(getPaths().mediaWikiPath)).to.deep.equal({ TwoColConflict: 'failed' });
+        } finally {
+          console.error = error;
+        }
+        await new Promise(resolve => setTimeout(resolve, 200));
+        const stream = endless['/TwoColConflict/REL9_9.tar.gz'];
+        expect(stream.closed).to.be.true;
+        expect(stream.sent).to.be.below(cap + 16 * 1024 * 1024);
+        expect(fs.readdirSync(path.join(getPaths().mediaWikiPath, 'extensions'))).to.deep.equal([]);
+        // The large downloads have no cap
+        files['/big.zip'] = Buffer.alloc(cap + 1024);
+        expect((await _internal.downloadFile(`${baseUrl}/big.zip`)).length).to.equal(cap + 1024);
+      });
+
+      it('should not download it while the window\'s tests run (HAMICHLOL_TEST_NO_EXTENSION_DOWNLOADS)', async function() {
+        files['/TwoColConflict/REL9_9.tar.gz'] = extensionArchive();
+        await downloadAsWindows();
+        fs.rmSync(extensionDir(), { recursive: true, force: true });
+        requests = [];
+        const restore = setEnv({ HAMICHLOL_TEST_NO_EXTENSION_DOWNLOADS: '1' });
+        try {
+          expect(await _internal.ensureDownloadedExtensions(getPaths().mediaWikiPath)).to.deep.equal({ TwoColConflict: 'skipped' });
+        } finally {
+          restore();
+        }
+        expect(requests).to.deep.equal([]);
+        // Any other value is not the switch
+        const other = setEnv({ HAMICHLOL_TEST_NO_EXTENSION_DOWNLOADS: 'true' });
+        try {
+          expect(await _internal.ensureDownloadedExtensions(getPaths().mediaWikiPath)).to.deep.equal({ TwoColConflict: 'downloaded' });
+        } finally {
+          other();
+        }
+      });
+
+      it('should read the MediaWiki versions extension.json asks for', function() {
+        const { meetsRequirement } = _internal;
+        expect(meetsRequirement('1.46.2', '>= 1.46')).to.be.true;
+        expect(meetsRequirement('1.46.2', '>= 1.46.0 < 1.47')).to.be.true;
+        expect(meetsRequirement('1.46.2', '>= 1.47')).to.be.false;
+        expect(meetsRequirement('1.46.2', '^1.46')).to.be.false;
+        expect(meetsRequirement('1.46.2', undefined)).to.be.false;
+      });
+    });
+
     describe('The newest MediaWiki release', function() {
       const { MEDIAWIKI_BRANCH } = require('../src/versions');
       const pinned = () => DOWNLOADS.mediawiki.version;

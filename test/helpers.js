@@ -5,6 +5,12 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 
+// The unit tests never download an extension from the real address; the tests
+// of those downloads set their own (see EXTENSION_DOWNLOADS in versions.js)
+for (const download of Object.values(require('../src/versions').EXTENSION_DOWNLOADS)) {
+  download.urls = () => [];
+}
+
 const FIXTURES = path.join(__dirname, 'fixtures');
 const FAKE_PHP = path.join(FIXTURES, 'fake-php.js');
 const FAKE_DB_SERVER = path.join(FIXTURES, 'fake-db-server.js');
@@ -135,6 +141,59 @@ require('../src/server-manager').setFetch((url, options) => {
   return fetch(url, options);
 });
 
+// A .tar.gz archive of `entries` (name -> content; a name ending in "/" is a
+// folder), shaped like the branch archives of Wikimedia's Gerrit (gitiles):
+// ustar headers, a global pax header first, names as given (so at the root
+// when they have no folder). A name longer than 100 bytes gets a pax "path"
+// record. `types`: name -> tar type flag, for entries of other kinds (links).
+// `end`: the zero bytes after the last entry (two blocks).
+function tarGzOf(entries, { types = {}, gzip = true, end = 1024 } = {}) {
+  const blocks = [];
+  const header = (name, size, type) => {
+    const block = Buffer.alloc(512);
+    block.write(name.slice(0, 100), 0, 'utf8');
+    block.write(type === '5' ? '0000755\0' : '0000644\0', 100, 'ascii');
+    block.write('0000000\0', 108, 'ascii');
+    block.write('0000000\0', 116, 'ascii');
+    block.write(`${size.toString(8).padStart(11, '0')}\0`, 124, 'ascii');
+    block.write('00000000000\0', 136, 'ascii');
+    block.write('        ', 148, 'ascii');
+    block.write(type, 156, 'ascii');
+    block.write('ustar\0', 257, 'ascii');
+    block.write('00', 263, 'ascii');
+    let sum = 0;
+    for (const byte of block) {
+      sum += byte;
+    }
+    block.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii');
+    return block;
+  };
+  const add = (name, content, type) => {
+    blocks.push(header(name, content.length, type), content);
+    const padding = (512 - (content.length % 512)) % 512;
+    blocks.push(Buffer.alloc(padding));
+  };
+  const paxRecord = (key, value) => {
+    const body = ` ${key}=${value}\n`;
+    let length = Buffer.byteLength(body) + 1;
+    while (String(length).length + Buffer.byteLength(body) !== length) {
+      length = String(length).length + Buffer.byteLength(body);
+    }
+    return Buffer.from(`${length}${body}`);
+  };
+  add('pax_global_header', paxRecord('comment', '0123456789abcdef0123456789abcdef01234567'), 'g');
+  for (const [name, content] of Object.entries(entries)) {
+    if (Buffer.byteLength(name) > 100) {
+      add('PaxHeader', paxRecord('path', name), 'x');
+    }
+    const type = types[name] || (name.endsWith('/') ? '5' : '0');
+    add(name, type === '0' ? Buffer.from(content) : Buffer.alloc(0), type);
+  }
+  blocks.push(Buffer.alloc(end));
+  const tar = Buffer.concat(blocks);
+  return gzip ? require('zlib').gzipSync(tar) : tar;
+}
+
 module.exports = {
   FAKE_PHP,
   FAKE_DB_SERVER,
@@ -151,5 +210,6 @@ module.exports = {
   occupyPort,
   closeServer,
   setEnv,
-  skipUnlessRequired
+  skipUnlessRequired,
+  tarGzOf
 };

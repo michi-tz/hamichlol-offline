@@ -47,6 +47,50 @@ function openExternally(url) {
   return true;
 }
 
+// The header Chromium sends with the request of a service worker's script
+// (registering or updating one)
+const SERVICE_WORKER_HEADER = 'service-worker';
+
+// No service workers for the wiki's session. Any script of a wiki page
+// (MediaWiki:Common.js, a gadget, an imported dump: not trusted) could
+// register one with scope "/" (MediaWiki serves a page as JavaScript with
+// action=raw), and it would then answer the app's own forms in the wiki's
+// place: change the text, add the button that uploads, pass the redirect on.
+// Clearing the workers before the form did not help: a page still alive
+// registered one again (the review of 7e7bcb2, 14 December 2026). The request
+// of the worker's script is refused, so register() fails. The wiki needs none.
+//
+// Electron keeps one listener per webRequest event of a session: nothing else
+// in the app listens on this session's onBeforeSendHeaders.
+function refuseServiceWorkers(session) {
+  session.webRequest.onBeforeSendHeaders((details, callback) => {
+    const headers = details.requestHeaders || {};
+    const worker = Object.keys(headers).some(name => name.toLowerCase() === SERVICE_WORKER_HEADER);
+    callback(worker ? { cancel: true } : { cancel: false });
+  });
+}
+
+// Each session of the wiki, guarded once: service workers refused, and those
+// stored before (by an older version of the app) removed with their caches,
+// before any page of the wiki loads. Resolves when done.
+const guardedSessions = new WeakMap();
+function guardSession(session) {
+  if (!session) {
+    return Promise.resolve();
+  }
+  if (!guardedSessions.has(session)) {
+    if (session.webRequest) {
+      refuseServiceWorkers(session);
+    }
+    const cleared = session.clearStorageData
+      ? Promise.resolve(session.clearStorageData({ storages: ['serviceworkers', 'cachestorage'] }))
+        .catch(error => console.error('Could not remove the service workers of the wiki:', error.message))
+      : Promise.resolve();
+    guardedSessions.set(session, cleared);
+  }
+  return guardedSessions.get(session);
+}
+
 function escapeHtml(text) {
   return String(text).replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`);
 }
@@ -77,11 +121,24 @@ function errorPage(homeUrl, description) {
 
 class WikiView {
   // `onChange` is called when the page shown in the view changes (title, history)
-  constructor({ onChange = () => {} } = {}) {
+  // `onNavigate(url)` when the main frame has gone to another page
+  // `onRedirect(event)` when a load is redirected to another page of the wiki
+  // (event.url; event.preventDefault() stops the load)
+  // `askToLeave()` when the page asks before it is left (its beforeunload: an
+  // edit page with changes not saved), whoever navigates; true lets it go
+  constructor({ onChange = () => {}, onNavigate = () => {}, onRedirect = () => {}, askToLeave = () => false } = {}) {
     this.window = null;
     this.view = null;
     this.port = null;
     this.onChange = onChange;
+    this.onNavigate = onNavigate;
+    this.onRedirect = onRedirect;
+    this.askToLeave = askToLeave;
+    // While a load of load() starts: the page it leaves was submitted already
+    this.leaving = false;
+    // The address the main frame's current load started at (the request a
+    // redirect answers: a form's action, say)
+    this.startedUrl = null;
     this.layout = this.layout.bind(this);
   }
 
@@ -138,7 +195,27 @@ class WikiView {
       }
     };
     contents.on('will-navigate', keepInside);
-    contents.on('will-redirect', keepInside);
+    // Electron cancels a navigation the page's beforeunload objects to, with
+    // no question (MediaWiki's editWarning does on every edit page whose text
+    // was changed: the bar's buttons, links and the app's own loads did
+    // nothing there). Asked here as a browser would ask.
+    contents.on('did-start-navigation', event => {
+      if (this.view === view && event.isMainFrame && !event.isSameDocument) {
+        this.startedUrl = event.url;
+      }
+    });
+    contents.on('will-prevent-unload', event => {
+      if (this.view === view && (this.leaving || this.askToLeave())) {
+        event.preventDefault();
+      }
+    });
+    contents.on('will-redirect', event => {
+      if (!isWikiUrl(event.url, port)) {
+        keepInside(event);
+      } else if (this.view === view) {
+        this.onRedirect(event);
+      }
+    });
     contents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL, isMainFrame) => {
       if (isMainFrame && errorCode !== ERR_ABORTED && this.view === view) {
         contents.loadURL(errorPage(this.homeUrl(), `${errorDescription} (${errorCode})`));
@@ -152,6 +229,18 @@ class WikiView {
     for (const event of ['page-title-updated', 'did-navigate', 'did-navigate-in-page']) {
       contents.on(event, () => this.onChange());
     }
+    // Also within the page (history.pushState, as VisualEditor does): the
+    // address changes without a load
+    contents.on('did-navigate', () => {
+      if (this.view === view) {
+        this.onNavigate(contents.getURL());
+      }
+    });
+    contents.on('did-navigate-in-page', (event, url, isMainFrame) => {
+      if (this.view === view && isMainFrame) {
+        this.onNavigate(contents.getURL());
+      }
+    });
 
     view.setBackgroundColor('#ffffff');
     window.contentView.addChildView(view);
@@ -161,7 +250,12 @@ class WikiView {
     window.on('resize', this.layout);
     window.on('enter-full-screen', this.layout);
     window.on('leave-full-screen', this.layout);
-    contents.loadURL(this.homeUrl());
+    // No page of the wiki before its session is guarded
+    guardSession(contents.session).then(() => {
+      if (this.view === view && !contents.isDestroyed()) {
+        contents.loadURL(this.homeUrl());
+      }
+    });
     this.onChange();
   }
 
@@ -174,6 +268,7 @@ class WikiView {
     this.view = null;
     this.window = null;
     this.port = null;
+    this.startedUrl = null;
     if (window && !window.isDestroyed()) {
       window.removeListener('resize', this.layout);
       window.removeListener('enter-full-screen', this.layout);
@@ -194,6 +289,92 @@ class WikiView {
     }
     const [width, height] = this.window.getContentSize();
     this.view.setBounds({ x: 0, y: WIKI_BAR_HEIGHT, width, height: Math.max(0, height - WIKI_BAR_HEIGHT) });
+  }
+
+  // The local wiki's edit page of `title`, sent `fields` (a form, by POST, in
+  // the view's own session): the edit page as a submitted form shows it.
+  // Only to this computer's wiki; the text never goes in the address.
+  // Resolves when the page has loaded; rejects when it could not.
+  openEditForm(title, fields) {
+    if (!this.view) {
+      return Promise.reject(new Error('הוויקי אינו מוצג'));
+    }
+    const url = `${this.homeUrl()}index.php?${new URLSearchParams({ title, action: 'submit' })}`;
+    if (!isWikiUrl(url, this.port)) {
+      return Promise.reject(new Error('כתובת שאינה של הוויקי המקומי'));
+    }
+    const body = new URLSearchParams(fields).toString();
+    const contents = this.view.webContents;
+    return Promise.resolve(contents.loadURL(url, {
+      postData: [{ type: 'rawData', bytes: Buffer.from(body, 'utf8') }],
+      extraHeaders: 'Content-Type: application/x-www-form-urlencoded'
+    })).then(() => this.dropBlankEntry(contents));
+  }
+
+  // An empty page in place of the wiki's page (see main.js,
+  // resolveFromScreen): no page of the wiki, nor its scripts, is alive in the
+  // view when the app's form is posted. The page shown may ask before it is
+  // left (askToLeave); staying rejects (ERR_ABORTED).
+  blank() {
+    if (!this.view) {
+      return Promise.reject(new Error('הוויקי אינו מוצג'));
+    }
+    return Promise.resolve(this.view.webContents.loadURL('about:blank'));
+  }
+
+  // The empty page of blank(), just before the page now shown, taken out of
+  // the history: "back" goes to the page before it
+  dropBlankEntry(contents) {
+    const history = contents.isDestroyed() ? null : contents.navigationHistory;
+    if (!history || typeof history.removeEntryAtIndex !== 'function') {
+      return;
+    }
+    const index = history.getActiveIndex() - 1;
+    const entry = index >= 0 ? history.getEntryAtIndex(index) : null;
+    if (entry && entry.url === 'about:blank') {
+      history.removeEntryAtIndex(index);
+    }
+  }
+
+  // What the app's edit form needs from the local wiki, as its API gives it to
+  // the view's own session (its cookies): { token, hooks }. token: the edit
+  // token of whoever uses the wiki in the view (logged in or not), or null.
+  // hooks: whether the hooks of a resolution are loaded (`flag` in siteinfo,
+  // at `version`). The token never goes through the page, never in an
+  // address that is shown or kept, and is never logged: the errors do not
+  // say what came back.
+  async resolveState(flag, version) {
+    if (!this.view) {
+      throw new Error('הוויקי אינו מוצג');
+    }
+    const url = `${this.homeUrl()}api.php?${new URLSearchParams({ action: 'query', meta: 'tokens|siteinfo', siprop: 'general', type: 'csrf', format: 'json', formatversion: '2' })}`;
+    const response = await this.view.webContents.session.fetch(url, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(15000) });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    let answer;
+    try {
+      answer = await response.json();
+    } catch (error) {
+      throw new Error('the answer is not JSON');
+    }
+    const query = (answer && answer.query) || {};
+    const token = query.tokens && query.tokens.csrftoken;
+    const hooks = Boolean(query.general) && query.general[flag] === version;
+    // MediaWiki's tokens end with "+\\"
+    return { token: typeof token === 'string' && token.endsWith('+\\') && token.length <= 200 ? token : null, hooks };
+  }
+
+  // Load `url`, a page of the local wiki, in place of the page a submitted
+  // form is leaving (see main.js, wikiRedirected): without asking
+  load(url) {
+    if (this.view && isWikiUrl(url, this.port)) {
+      this.leaving = true;
+      // A load replaced by another one rejects; nothing waits for it
+      Promise.resolve(this.view.webContents.loadURL(url)).catch(() => {}).finally(() => {
+        this.leaving = false;
+      });
+    }
   }
 
   // Navigation for the menu and the bar
@@ -251,4 +432,4 @@ class WikiView {
   }
 }
 
-module.exports = { WikiView, WIKI_BAR_HEIGHT, WIKI_PARTITION, isWikiUrl, openExternally, errorPage };
+module.exports = { WikiView, WIKI_BAR_HEIGHT, WIKI_PARTITION, isWikiUrl, openExternally, errorPage, refuseServiceWorkers };
