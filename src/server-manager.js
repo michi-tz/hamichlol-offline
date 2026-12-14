@@ -4,6 +4,7 @@ const os = require('os');
 const { EventEmitter } = require('events');
 const net = require('net');
 const path = require('path');
+const zlib = require('zlib');
 const { execFile, spawn } = require('child_process');
 const AdmZip = require('adm-zip');
 const portfinder = require('portfinder');
@@ -119,10 +120,11 @@ function setFetch(implementation) {
   fetchImpl = implementation;
 }
 
-// Sent with downloads from Wikimedia's servers (MediaWiki's releases), which
-// refused a request that looked automated (HTTP 429) when it carried the
-// browser's User-Agent: their User-Agent policy asks a program to name itself
-// (a name and a version, and a way to reach its authors). Other servers get
+// Sent with downloads from Wikimedia's servers (MediaWiki's releases, and
+// TwoColConflict from gerrit.wikimedia.org), which refused a request that
+// looked automated (HTTP 429) when it carried the browser's User-Agent: their
+// User-Agent policy asks a program to name itself (a name and a version, and
+// a way to reach its authors). Other servers get
 // the browser's, which they accepted.
 let downloadUserAgent = null;
 const NAMED_DOWNLOAD_HOSTS = /(^|\.)wikimedia\.org$/;
@@ -1096,9 +1098,9 @@ async function downloadFirstAvailable(urls) {
   throw lastError;
 }
 
-// Download a zip and extract it into `targetDir`. Work happens in temporary
-// paths and the result is renamed into place only when complete, so an
-// interrupted download is never mistaken for a finished one.
+// Download an archive (zip, or tar.gz) and extract it into `targetDir`. Work
+// happens in temporary paths and the result is renamed into place only when
+// complete, so an interrupted download is never mistaken for a finished one.
 // On Windows a scanner (antivirus, internet filter) that checks files which
 // were just written keeps them locked for a while; moving or deleting them, or
 // a folder holding them, then fails with EPERM, EBUSY or EACCES. Such
@@ -1141,8 +1143,151 @@ async function removeQuietly(target) {
   }
 }
 
+// Unpack a .tar.gz archive (`data`, in memory) into the existing folder `dir`.
+// Written for the branch archives of Wikimedia's Gerrit (gitiles' +archive),
+// which hold only folders and files; links of either kind are not created, and
+// an entry whose name would land outside `dir` (absolute, "..", a drive or a
+// backslash) rejects the whole archive. Understands the long names of POSIX
+// (pax) and GNU tar. An archive that arrives already unpacked from gzip (a
+// server that sent it with Content-Encoding: gzip) is read as it is.
+const TAR_BLOCK = 512;
+
+function tarString(block, start, length) {
+  const field = block.subarray(start, start + length);
+  const end = field.indexOf(0);
+  return field.subarray(0, end === -1 ? field.length : end).toString('utf8');
+}
+
+function tarNumber(block, start, length) {
+  const text = tarString(block, start, length).trim();
+  if (!/^[0-7]*$/.test(text)) {
+    throw new Error('the archive is damaged (a number in a tar header is not octal)');
+  }
+  return text ? parseInt(text, 8) : 0;
+}
+
+// The "path" record of a pax extended header, or null
+function paxPath(data) {
+  let found = null;
+  let at = 0;
+  // Records are "<length> <key>=<value>\n", the length in bytes and counting itself
+  while (at < data.length && data[at] !== 0) {
+    const space = data.indexOf(0x20, at);
+    const length = space === -1 ? NaN : Number(data.subarray(at, space).toString('ascii'));
+    if (!Number.isInteger(length) || length <= space - at + 1 || at + length > data.length) {
+      throw new Error('the archive is damaged (a pax header cannot be read)');
+    }
+    const record = data.subarray(space + 1, at + length).toString('utf8').replace(/\n$/, '');
+    if (record.startsWith('path=')) {
+      found = record.slice('path='.length);
+    }
+    at += length;
+  }
+  return found;
+}
+
+// The path of entry `name` under `dir`, or null for the folder itself; throws
+// for a name that would leave it
+function tarEntryPath(dir, name) {
+  const parts = name.split('/').filter(part => part !== '' && part !== '.');
+  if (name.startsWith('/') || parts.some(part => part === '..' || part.includes('\\') || part.includes(':'))) {
+    throw new Error(`the archive has an entry outside its folder (${name})`);
+  }
+  if (parts.length === 0) {
+    return null;
+  }
+  const root = path.resolve(dir);
+  const target = path.resolve(root, ...parts);
+  if (!target.startsWith(root + path.sep)) {
+    throw new Error(`the archive has an entry outside its folder (${name})`);
+  }
+  return target;
+}
+
+function extractTarGz(data, dir) {
+  let tar = data;
+  if (data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b) {
+    try {
+      tar = zlib.gunzipSync(data);
+    } catch (error) {
+      throw new Error(`the archive is not a valid .tar.gz file (${error.message})`);
+    }
+  }
+  let offset = 0;
+  let longName = null;
+  let sawEnd = false;
+  let entries = 0;
+  while (offset + TAR_BLOCK <= tar.length) {
+    const header = tar.subarray(offset, offset + TAR_BLOCK);
+    offset += TAR_BLOCK;
+    if (header.every(byte => byte === 0)) {
+      sawEnd = true;
+      break;
+    }
+    // The checksum counts its own field as spaces
+    let sum = 0;
+    for (let i = 0; i < TAR_BLOCK; i++) {
+      sum += i >= 148 && i < 156 ? 0x20 : header[i];
+    }
+    if (sum !== tarNumber(header, 148, 8)) {
+      throw new Error('the archive is not a valid tar file (a header checksum does not match)');
+    }
+    const size = tarNumber(header, 124, 12);
+    const type = String.fromCharCode(header[156] || 0x30);
+    const content = tar.subarray(offset, offset + size);
+    if (content.length < size) {
+      throw new Error('the archive is cut off');
+    }
+    offset += Math.ceil(size / TAR_BLOCK) * TAR_BLOCK;
+
+    if (type === 'x') {
+      longName = paxPath(content) || longName;
+      continue;
+    }
+    if (type === 'L') {
+      longName = tarString(content, 0, content.length);
+      continue;
+    }
+    if (type === 'g') {
+      // Global header (git archive writes the commit there)
+      continue;
+    }
+    let name = longName;
+    longName = null;
+    if (name === null) {
+      name = tarString(header, 0, 100);
+      const prefix = tarString(header, 257, 6) === 'ustar' ? tarString(header, 345, 155) : '';
+      if (prefix) {
+        name = `${prefix}/${name}`;
+      }
+    }
+    const target = tarEntryPath(dir, name);
+    entries += 1;
+    if (target === null) {
+      continue;
+    }
+    if (type === '5') {
+      fs.mkdirSync(target, { recursive: true });
+    } else if (type === '0' || type === '7') {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content);
+    } else if (type === '1' || type === '2') {
+      console.warn(`Not unpacking the link ${name}`);
+    } else {
+      throw new Error(`the archive has an entry of a kind that is not unpacked (${name}, type ${type})`);
+    }
+  }
+  if (!sawEnd && offset !== tar.length) {
+    throw new Error('the archive is cut off');
+  }
+  if (entries === 0) {
+    throw new Error('the archive is empty');
+  }
+}
+
 // With `sha256`, an archive whose checksum differs is rejected before anything is unpacked.
-async function downloadAndExtract(urls, targetDir, { stripRootFolder = false, prepare, sha256 } = {}) {
+// `format`: 'zip' (the default) or 'tar.gz'.
+async function downloadAndExtract(urls, targetDir, { stripRootFolder = false, prepare, sha256, format = 'zip' } = {}) {
   const partialDir = `${targetDir}.partial`;
   // Left behind by earlier versions, which saved the archive before extracting it
   await removeQuietly(`${targetDir}.zip`);
@@ -1154,7 +1299,11 @@ async function downloadAndExtract(urls, targetDir, { stripRootFolder = false, pr
     if (sha256 && crypto.createHash('sha256').update(zipData).digest('hex') !== sha256) {
       throw new Error('הקובץ שהורד אינו תואם לסכום הביקורת (SHA-256) שפורסם');
     }
-    new AdmZip(zipData).extractAllTo(partialDir, true);
+    if (format === 'tar.gz') {
+      extractTarGz(zipData, partialDir);
+    } else {
+      new AdmZip(zipData).extractAllTo(partialDir, true);
+    }
 
     let root = partialDir;
     if (stripRootFolder) {
@@ -1481,6 +1630,9 @@ async function ensureDownloadedExtensions(mediaWikiDir, { throttled = false, fro
       console.log(`Downloading the ${name} extension (${branch})...`);
       try {
         await downloadAndExtract(urls, target, {
+          format: download.format,
+          // Gerrit's archive has the files at its root; one with a single top
+          // folder (as GitHub's had) is read too
           stripRootFolder: true,
           prepare: root => {
             checkDownloadedExtension(root, name, version);
@@ -3194,6 +3346,7 @@ module.exports = {
     setPhpCheck,
     removeOlderPhp,
     downloadAndExtract,
+    extractTarGz,
     copyMediaWiki,
     lockRetry,
     identifyProcess,

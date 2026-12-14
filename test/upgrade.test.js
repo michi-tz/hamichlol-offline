@@ -26,7 +26,8 @@ const {
   waitFor,
   readJson,
   readLines,
-  setEnv
+  setEnv,
+  tarGzOf
 } = require('./helpers');
 const { DOWNLOADS, EXTENSION_DOWNLOADS, extensionBranch } = require('../src/versions');
 const serverManager = require('../src/server-manager');
@@ -398,16 +399,18 @@ describe('Upgrading an installed wiki', function() {
   describe('The downloaded TwoColConflict extension', function() {
     const oldBranch = extensionBranch(OLD_VERSION);
     const newBranch = extensionBranch(NEW_VERSION);
-    const extensionZip = (branch, requires) => zipOf({
-      [`mediawiki-extensions-TwoColConflict-${branch}/extension.json`]: JSON.stringify({ name: 'TwoColConflict', requires: { MediaWiki: requires } }),
-      [`mediawiki-extensions-TwoColConflict-${branch}/includes/Code.php`]: `<?php // ${branch}`
+    // As Gerrit's branch archive: a .tar.gz with the files at its root
+    const extensionArchive = (branch, requires) => tarGzOf({
+      'extension.json': JSON.stringify({ name: 'TwoColConflict', requires: { MediaWiki: requires } }),
+      'includes/': '',
+      'includes/Code.php': `<?php // ${branch}`
     });
     const extensionDir = () => path.join(getPaths().mediaWikiPath, 'extensions', 'TwoColConflict');
     let savedExtensionUrls;
 
     beforeEach(function() {
       savedExtensionUrls = EXTENSION_DOWNLOADS.TwoColConflict.urls;
-      EXTENSION_DOWNLOADS.TwoColConflict.urls = branch => [`${baseUrl}/TwoColConflict/${branch}.zip`];
+      EXTENSION_DOWNLOADS.TwoColConflict.urls = branch => [`${baseUrl}/TwoColConflict/${branch}.tar.gz`];
       // The old wiki has the one of its own branch, as the app downloaded it
       fs.mkdirSync(extensionDir(), { recursive: true });
       fs.writeFileSync(path.join(extensionDir(), 'extension.json'), JSON.stringify({ name: 'TwoColConflict', requires: { MediaWiki: '>= 1.43' } }));
@@ -419,11 +422,11 @@ describe('Upgrading an installed wiki', function() {
     });
 
     it('should get the branch of the new release, and enable it in the settings the upgrade\'s update.php covers', async function() {
-      files[`/TwoColConflict/${newBranch}.zip`] = extensionZip(newBranch, `>= ${NEW_VERSION.split('.').slice(0, 2).join('.')}`);
+      files[`/TwoColConflict/${newBranch}.tar.gz`] = extensionArchive(newBranch, `>= ${NEW_VERSION.split('.').slice(0, 2).join('.')}`);
 
       await upgradeMediaWiki();
 
-      expect(requests).to.deep.equal(['/mediawiki.zip', `/TwoColConflict/${newBranch}.zip`]);
+      expect(requests).to.deep.equal(['/mediawiki.zip', `/TwoColConflict/${newBranch}.tar.gz`]);
       expect(fs.readFileSync(path.join(extensionDir(), 'includes', 'Code.php'), 'utf8')).to.equal(`<?php // ${newBranch}`);
       expect(readJson(path.join(extensionDir(), serverManager._internal.EXTENSION_STAMP_FILE)).branch).to.equal(newBranch);
       const { mediaWikiPath } = getPaths();
@@ -442,7 +445,7 @@ describe('Upgrading an installed wiki', function() {
     });
 
     it('should refuse an archive of another branch, and upgrade without it', async function() {
-      files[`/TwoColConflict/${newBranch}.zip`] = extensionZip(newBranch, '>= 99.0');
+      files[`/TwoColConflict/${newBranch}.tar.gz`] = extensionArchive(newBranch, '>= 99.0');
 
       await upgradeMediaWiki();
 
@@ -452,7 +455,7 @@ describe('Upgrading an installed wiki', function() {
     });
 
     it('should leave the old wiki with its own when the upgrade fails', async function() {
-      files[`/TwoColConflict/${newBranch}.zip`] = extensionZip(newBranch, `>= ${NEW_VERSION.split('.').slice(0, 2).join('.')}`);
+      files[`/TwoColConflict/${newBranch}.tar.gz`] = extensionArchive(newBranch, `>= ${NEW_VERSION.split('.').slice(0, 2).join('.')}`);
       const before = snapshot();
       process.env.FAKE_PHP_UPDATE_FAILS = '1';
 
