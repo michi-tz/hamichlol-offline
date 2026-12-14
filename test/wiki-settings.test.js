@@ -161,7 +161,7 @@ describe('App-managed wiki settings', function() {
       expect(notice).to.include('$editPage->isConflict').and.to.include("$GLOBALS['hamichlolResolveHeld']")
         .and.to.include("getService( 'TwoColConflictContext' )").and.to.include('editFormPageTop .=');
       const html = text => text.replace(/"/g, '&#34;');
-      for (const name of ['twoColumns', 'core', 'merge', 'overwrite']) {
+      for (const name of ['twoColumns', 'replace', 'core', 'merge', 'overwrite']) {
         expect(notice, name).to.include(`'${html(wikiSettings.RESOLVE_TEXTS[name])}'`);
       }
       // Only the software's own scripts and styles on the app's forms
@@ -188,6 +188,47 @@ describe('App-managed wiki settings', function() {
         // review of 7e7bcb2)
         expect(text, name).to.include('האפליקציה שואלת').and.to.not.include('בלי שאלה');
       }
+    });
+
+    // Its effect on a real MediaWiki, with TwoColConflict and without: the
+    // system test (real-software.system.js)
+    it('should answer with the user\'s text against the site\'s where MediaWiki would show its own conflict screen, and name the form in the address after the save', function() {
+      tree([]);
+      const source = buildSettings(mw);
+      const hook = name => {
+        const start = source.indexOf(`$wgHooks['${name}'][]`);
+        expect(start, name).to.not.equal(-1);
+        return source.slice(start, source.indexOf('\n};', start));
+      };
+      // Through the conflict screen's own extension point, where
+      // TwoColConflict's screen is not shown; MediaWiki's own only where
+      // another extension has the screen
+      const initial = hook('EditPage::showEditForm:initial');
+      expect(initial).to.include('$hamichlolReplaceScreen( $editPage );').and.to.include("[ $kind, $text ] = [ 'replace', ")
+        .and.to.include("[ $kind, $text ] = [ 'columns', ").and.to.include('catch ( \\Wikimedia\\Assert\\PreconditionException $e )')
+        .and.to.include("$GLOBALS['hamichlolResolveShown'] = $kind;");
+      const helper = source.slice(source.indexOf('$hamichlolReplaceScreen = static function'), source.indexOf('\n};', source.indexOf('$hamichlolReplaceScreen = static function')));
+      expect(helper).to.include('$editPage->setEditConflictHelperFactory(').and.to.include('extends \\MediaWiki\\EditPage\\TextConflictHelper')
+        // The box: the user's text; above it the differences from the current text
+        .and.to.include('$this->storedversion = $this->yourtext;').and.to.include('$engine->setContent( $make( $this->storedversion ), $make( $this->yourtext ) );')
+        .and.to.include('public function showEditFormTextAfterFooters(): void {\n\t\t\t}');
+      // The kind goes on in the form, as the screen shown makes it
+      expect(hook('EditPage::showEditForm:fields')).to.include("$mode = $GLOBALS['hamichlolResolveShown'] ?? $hamichlolResolveKind( $output->getRequest() );");
+      expect(source).to.include("return in_array( $kind, [ 'overwrite', 'replace', 'columns' ], true ) ? $kind : '1';");
+      // ... and to the address after a save with "save and upload", unless a merge
+      expect(hook('ArticleUpdateBeforeRedirect')).to.include("$value .= '-' . $hamichlolResolveKind( $request );");
+      const pattern = wikiSettings.RESOLVE_UPLOADED_PATTERN;
+      const code = 'f'.repeat(32);
+      expect([...pattern.exec(`${code}.17-replace`)].slice(1)).to.deep.equal([code, '17', 'replace']);
+      expect([...pattern.exec(`${code}-columns`)].slice(1)).to.deep.equal([code, undefined, 'columns']);
+      expect([...pattern.exec(`${code}.17`)].slice(1)).to.deep.equal([code, '17', undefined]);
+      for (const wrong of [`${code}.17-merge`, `${code}.17-`, `${code}.17-replace-columns`, `${code}-replace.17`]) {
+        expect(pattern.test(wrong), wrong).to.be.false;
+      }
+      // What the screen says: the box, the differences, and that saving
+      // replaces the site's text (the owner's decision, 14 December 2026)
+      expect(wikiSettings.RESOLVE_TEXTS.replace).to.include('בתיבה נמצא הטקסט שלכם').and.to.include('ההבדלים שמעליה')
+        .and.to.include('יחליף את הטקסט שבאתר').and.to.include('אם להחליף גם את הטקסט שבאתר');
     });
 
     it('should post a merge as a save attempt with the token, and an overwrite as "show changes"', function() {

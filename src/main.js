@@ -101,14 +101,21 @@ function askToLeaveWikiPage() {
 // resolveFromScreen): { title, localRev (of the conflict), againstCurrent,
 // siteCopy, seenForm, nonce (the one-time code of its form, until used),
 // upload (saved with the button that also uploads), savedRev (the revision
-// that save made, as the wiki's redirect said; null for none) }, or null
+// that save made, as the wiki's redirect said; null for none), savedKind (the
+// kind of the form saved from, as the redirect said: wikiSettings.RESOLVE_REPLACE
+// in place of MediaWiki's conflict screen, RESOLVE_COLUMNS on TwoColConflict's,
+// RESOLVE_OVERWRITE; null for a merge) }, or null
 let resolving = null;
 
 // What the bar says while a conflict is resolved. The edit page itself says
 // what to do and what each of its two save buttons does (HamichlolSettings.php,
 // wikiSettings.RESOLVE_TEXTS): its first answer is already the conflict screen,
 // the merge held back, or (overwrite) the changes. Planner's decision after the
-// owner's wet test, 14 December 2026, awaiting the owner's confirmation.
+// owner's wet test, 14 December 2026, awaiting the owner's confirmation. Where
+// MediaWiki's own conflict screen would come, the first answer is the user's
+// text against the site's, saved over it (the owner's decision of the same
+// day): the bar says the same, since it says nothing of merging and the page
+// says what saving does; the app learns of it only from the save (savedKind).
 const RESOLVE_NOTICE = 'פתרון התנגשות בוויקי המקומי. מה לעשות, ומה עושה כל אחד משני כפתורי השמירה, כתוב בראש הדף';
 // When the site's text was put on top of the page for the resolution (the
 // site's revision is older than the edit): what the page shows until it is saved
@@ -192,6 +199,7 @@ function wikiRedirected(event) {
     resolving.nonce = null;
     resolving.upload = true;
     resolving.savedRev = found[2] ? Number(found[2]) : null;
+    resolving.savedKind = found[3] || null;
   } else if (found && resolving && isEditFormOf(from, resolving.title)) {
     showNotUploaded('הטופס שממנו נשמר אינו של פתרון ההתנגשות שמתבצע עכשיו (למשל טופס ישן שנפתח שוב בכפתור "הקודם")');
   }
@@ -272,7 +280,14 @@ async function afterResolution(ended) {
     return;
   }
   // Taken before the screen opens: its opening imports nothing meanwhile
-  const started = uploadFromScreen([{ title: entry.title, localRev: ended.savedRev }], { overwrite: ended.againstCurrent });
+  // What the question adds: the site's text replaced, after an overwrite
+  // (decided before the form was posted) or a save from the form shown in
+  // place of MediaWiki's conflict screen (the owner's decision, 14 December
+  // 2026); the rows not chosen, after TwoColConflict's screen. The kind comes
+  // from the wiki's hooks alone, and can only add to the question
+  const overwrite = ended.againstCurrent || [wikiSettings.RESOLVE_OVERWRITE, wikiSettings.RESOLVE_REPLACE].includes(ended.savedKind);
+  const columns = ended.savedKind === wikiSettings.RESOLVE_COLUMNS;
+  const started = uploadFromScreen([{ title: entry.title, localRev: ended.savedRev }], { overwrite, columns });
   openOutbox();
   const outcome = await started;
   // Declined: the edit waits on the screen, chosen
@@ -1031,8 +1046,9 @@ async function resolveFromScreen(value) {
 // be uploaded, and may be, are taken (never a conflict), and only at the
 // revision chosen: the page may have been edited again since. `overwrite`:
 // the question says that the site's text is replaced (an edit saved over the
-// site's text, its base not known: see afterResolution).
-async function uploadFromScreen(chosen, { overwrite = false } = {}) {
+// site's text: see afterResolution); `columns`: that the rows of the site's
+// text not chosen on TwoColConflict's screen are not kept.
+async function uploadFromScreen(chosen, { overwrite = false, columns = false } = {}) {
   if (!Array.isArray(chosen) || chosen.length === 0 || chosen.length > 500) {
     return { success: false, error: 'לא נבחרו עריכות להעלאה' };
   }
@@ -1051,14 +1067,14 @@ async function uploadFromScreen(chosen, { overwrite = false } = {}) {
       items.push({ title, localRev });
     }
   }
-  return startUpload(items, { overwrite });
+  return startUpload(items, { overwrite, columns });
 }
 
 // Upload `items` ([{ title, localRev }], checked as above), after asking.
 // Refused while another upload or an import runs, or while logged out. The
 // question is asked with the upload taken: a second request meanwhile is
 // refused, not asked again.
-function startUpload(items, { overwrite }) {
+function startUpload(items, { overwrite, columns }) {
   if (outboxScreen.uploading) {
     return Promise.resolve({ success: false, error: 'העלאה אחרת עדיין מתבצעת' });
   }
@@ -1071,7 +1087,7 @@ function startUpload(items, { overwrite }) {
   }
   outboxScreen.uploading = true;
   sendOutbox();
-  return confirmAndUpload(items, username, { overwrite })
+  return confirmAndUpload(items, username, { overwrite, columns })
     .finally(() => {
       outboxScreen.uploading = false;
       sendOutbox();
@@ -1080,14 +1096,17 @@ function startUpload(items, { overwrite }) {
 
 // What the question adds after an overwrite: the site's text goes
 const UPLOAD_OVERWRITES = 'הטקסט שבאתר יוחלף בטקסט שנשמר בוויקי המקומי, ושינויים שנעשו באתר ואינם בו יימחקו.';
+// After TwoColConflict's screen: the text goes up as saved there
+const UPLOAD_COLUMNS = 'הטקסט יעלה כפי שנשמר: שורות מהטקסט שבאתר שלא נבחרו במסך ההתנגשות לא יישארו באתר.';
 
-async function confirmAndUpload(items, username, { overwrite = false } = {}) {
+async function confirmAndUpload(items, username, { overwrite = false, columns = false } = {}) {
+  const added = overwrite ? UPLOAD_OVERWRITES : columns ? UPLOAD_COLUMNS : null;
   const titles = items.map(item => item.title);
   const { response } = await showMessage({
     type: 'question',
     title: 'העלאה לאתר המכלול',
     message: titles.length === 1 ? 'להעלות עריכה אחת לאתר המכלול?' : `להעלות ${titles.length} עריכות לאתר המכלול?`,
-    detail: `העריכות יעלו לאתר בשם המשתמש ${username}, ויופיעו בו מיד.${overwrite ? ` ${UPLOAD_OVERWRITES}` : ''}\n\n${titles.join('\n')}`,
+    detail: `העריכות יעלו לאתר בשם המשתמש ${username}, ויופיעו בו מיד.${added ? ` ${added}` : ''}\n\n${titles.join('\n')}`,
     buttons: ['העלה', 'ביטול'],
     defaultId: 1,
     cancelId: 1,

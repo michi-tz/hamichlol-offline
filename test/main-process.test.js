@@ -1731,9 +1731,10 @@ describe('Electron main process', function() {
       };
       // Saved from the form: redirected to the page, with the code (and the
       // revision the save made, 302 by default) when asked to upload
-      const saveWith = async (code, rev = 302) => {
+      // (and the kind of the form saved from, when not a merge)
+      const saveWith = async (code, rev = 302, kind = null) => {
         saved = true;
-        const query = code === undefined ? '' : `&hamichlolUploaded=${code}${rev ? `.${rev}` : ''}`;
+        const query = code === undefined ? '' : `&hamichlolUploaded=${code}${rev ? `.${rev}` : ''}${kind ? `-${kind}` : ''}`;
         if (redirect(pageUrl(query))) {
           await settle();
         } else {
@@ -1817,6 +1818,34 @@ describe('Electron main process', function() {
           detail: `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט שבאתר יוחלף בטקסט שנשמר בוויקי המקומי, ושינויים שנעשו באתר ואינם בו יימחקו.\n\n${EXPERIMENTS}`
         }]);
         expect(uploads).to.deep.equal([[{ title: EXPERIMENTS, localRev: 302 }]]);
+      });
+
+      // The kind of the form saved from, as the wiki's hooks name it in the
+      // address after the save: only adds to the question. After the form in
+      // place of MediaWiki's conflict screen (and an overwrite), the site's
+      // text is replaced; after TwoColConflict's screen, the rows not chosen
+      // are not kept
+      const OVERWRITES = `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט שבאתר יוחלף בטקסט שנשמר בוויקי המקומי, ושינויים שנעשו באתר ואינם בו יימחקו.\n\n${EXPERIMENTS}`;
+      for (const [kind, detail] of [
+        ['replace', OVERWRITES],
+        ['overwrite', OVERWRITES],
+        ['columns', `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט יעלה כפי שנשמר: שורות מהטקסט שבאתר שלא נבחרו במסך ההתנגשות לא יישארו באתר.\n\n${EXPERIMENTS}`]
+      ]) {
+        it(`should say what the upload does to the site's text after a save from a form of the kind "${kind}"`, async function() {
+          const loadsBefore = contents.loads.length;
+          await saveWith(nonce(), 302, kind);
+          // Not followed, nor kept: the page, without the parameter
+          expect(contents.loads.slice(loadsBefore).map(item => item.url)).to.deep.equal([pageUrl()]);
+          expect(fake.dialog.shown).to.deep.equal([{ ...UPLOAD_QUESTION, detail }]);
+          expect(uploads).to.deep.equal([[{ title: EXPERIMENTS, localRev: 302 }]]);
+        });
+      }
+
+      it('should take no address after a save that names a kind the hooks never name', async function() {
+        await saveWith(nonce(), 302, 'merge');
+        expect(fake.dialog.shown).to.deep.equal([]);
+        expect(uploads).to.deep.equal([]);
+        expect(contents.url).to.equal(pageUrl());
       });
 
       it('should upload only the revision that save made, and say so when the page is at another one', async function() {

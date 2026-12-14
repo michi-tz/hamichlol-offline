@@ -899,7 +899,9 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
       expect((await topOf(title)).revid).to.equal(current);
       const form = formOf(first.html);
       expect(form.found, first.html.slice(0, 500)).to.be.true;
-      expect(form.fields).to.include({ hamichlolResolve: '1', hamichlolNonce: NONCE, wpSummary: 'עריכה מקומית' });
+      expect(form.fields).to.include({ hamichlolNonce: NONCE, wpSummary: 'עריכה מקומית' });
+      // A merge; or, in a conflict, the form in place of MediaWiki's screen or TwoColConflict's
+      expect(form.fields.hamichlolResolve).to.be.oneOf(['1', wikiSettings.RESOLVE_REPLACE, wikiSettings.RESOLVE_COLUMNS]);
       expect(form.fields).not.to.have.property('hamichlolResolveFirst');
       expect(form.fields.wpEditToken).to.match(/[0-9a-f]{32,}\+\\$/);
       expect(form.fields.wpEdittime || '').to.equal('');
@@ -1004,7 +1006,42 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
       ...formOf(answer.html).fields, ...fields, ...(upload ? { [wikiSettings.RESOLVE_UPLOAD_BUTTON]: wikiSettings.RESOLVE_UPLOAD_LABEL } : { wpSave: '1' })
     });
 
-    return { submit, page, formOf, topOf, entryOf, lines, conflictOn, siteCopyOn, unknownBaseOn, importRevision, apiAs, csrftoken, outbox, saveFrom };
+    // In place of MediaWiki's conflict screen (two boxes, the site's text in
+    // the upper one), the answer is the edit form: the user's text `mine` in
+    // its one box, the differences from the site's text `theirs` above it,
+    // editRevId the current revision `current` (so saving replaces it), and
+    // the notice that says so (the owner's decision, 14 December 2026)
+    const replaced = (answer, mine, theirs, current) => {
+      expect(answer.status, answer.says()).to.equal(200);
+      const form = formOf(answer.html);
+      expect(form.found, answer.html.slice(0, 500)).to.be.true;
+      expect(form.conflict, 'no second box').to.be.false;
+      expect(answer.html).to.not.include('mw-explainconflict');
+      expect(says(answer.html, 'replace'), answer.html.slice(0, 3000)).to.be.true;
+      expect(says(answer.html, 'core')).to.be.false;
+      expect(form.fields.wpTextbox1.replace(/\n$/, '')).to.equal(mine);
+      expect(form.fields).to.include({ editRevId: String(current), hamichlolResolve: wikiSettings.RESOLVE_REPLACE, hamichlolNonce: NONCE });
+      expect(form.fields).to.not.have.property('hamichlolResolveFirst');
+      expect(form.fields.wpEdittime || '').to.equal('');
+      expect(form.fields.wpEditToken).to.match(/[0-9a-f]{32,}\+\\$/);
+      expect(form.fields.wpUnicodeCheck).to.equal(wikiSettings.UNICODE_CHECK);
+      // The differences, inside the form, above the box: from the site's
+      // text (deleted) to the user's (added)
+      const formHtml = (/<form[^>]*id=["']editform["'][\s\S]*?<\/form>/.exec(answer.html) || [''])[0];
+      const diff = formHtml.slice(formHtml.indexOf('id="wikiDiff"'), formHtml.indexOf('name="wpTextbox1"'));
+      expect(formHtml.indexOf('id="wikiDiff"'), 'the differences in the form').to.be.above(-1);
+      expect(diff).to.include('diff-deletedline').and.to.include('diff-addedline');
+      const changed = (text, other) => text.split('\n').find((line, i) => line !== other.split('\n')[i]);
+      for (const word of [...changed(theirs, mine).split(' '), ...changed(mine, theirs).split(' ')]) {
+        expect(diff, word).to.include(word);
+      }
+      expect(uploadButton(answer.html)).to.be.true;
+      expect(softwareOnly(answer.html), answer.html.slice(0, 3000)).to.be.true;
+      expect(answer.html).not.to.include(VE_INIT);
+      return form;
+    };
+
+    return { submit, page, formOf, topOf, entryOf, lines, conflictOn, siteCopyOn, unknownBaseOn, importRevision, apiAs, csrftoken, outbox, saveFrom, replaced };
   }
 
   // The one-time code of the resolutions here, and what the pages say
@@ -1035,7 +1072,7 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
   }
 
   it('should resolve a conflict in the local edit page, and take the result for an edit on the site\'s revision', async function() {
-    const { submit, page, formOf, topOf, entryOf, lines, conflictOn, outbox, saveFrom, apiAs, csrftoken } = await editPageKit();
+    const { submit, page, formOf, topOf, entryOf, lines, conflictOn, outbox, saveFrom, apiAs, csrftoken, replaced } = await editPageKit();
 
     // A site script that would press "save and upload" as the page loads:
     // never on the app's forms (softwareOnly, in firstPost), as on the login
@@ -1077,33 +1114,33 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
       expect(plain.location, step).to.not.include('x=1').and.to.not.include('hamichlolUploade');
     }
 
-    // Overlapping: MediaWiki's conflict screen, as the answer to the first
-    // post. Its upper box holds the site's text, the lower one the user's,
-    // and the notice says so
-    const overlap = await conflictOn('פתרון חופף', 96001, lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
-    const screen = formOf(overlap.first.html);
-    expect(screen.conflict).to.be.true;
-    expect(says(overlap.first.html, 'core'), overlap.first.html.slice(0, 3000)).to.be.true;
-    expect(screen.fields.wpTextbox1.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה באתר'));
-    expect(screen.fields.wpTextbox2.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה מקומית'));
-    expect(screen.fields.editRevId).to.equal(String(overlap.imported.revid));
+    // Overlapping: in place of MediaWiki's conflict screen, as the answer to
+    // the first post, the edit form with the user's text, the differences
+    // from the site's text above it, on the current revision (no TwoColConflict
+    // in this wiki yet)
+    const mineOverlap = lines(null, null, null, null, 'שורה ה מקומית');
+    const theirsOverlap = lines(null, null, null, null, 'שורה ה באתר');
+    const overlap = await conflictOn('פתרון חופף', 96001, mineOverlap, theirsOverlap);
+    replaced(overlap.first, mineOverlap, theirsOverlap, overlap.imported.revid);
     // The extension's and the core's own scripts still load there
     expect(pageModules(overlap.first.html)).to.include('ext.wikiEditor');
     // "Save and upload" on a save that does not go through (the form posted
-    // again on the old base: a conflict again): no redirect, no code
-    const again = await saveFrom('פתרון חופף', overlap.first, { editRevId: String(overlap.base), wpTextbox1: lines(null, null, null, null, 'שורה ה מקומית') }, { upload: true });
-    expect(again.status, again.says()).to.equal(200);
-    expect(formOf(again.html).conflict).to.be.true;
-    // Saved from the screen with "save and upload": the address after the
-    // save carries the code
+    // again on the old base: a conflict again): no redirect, no code, the
+    // same form again
+    const again = await saveFrom('פתרון חופף', overlap.first, { editRevId: String(overlap.base), wpTextbox1: mineOverlap }, { upload: true });
+    replaced(again, mineOverlap, theirsOverlap, overlap.imported.revid);
+    expect((await topOf('פתרון חופף')).revid).to.equal(overlap.imported.revid);
+    // Saved from it with "save and upload": saved at once, no second
+    // conflict, the text what the box held; the address after the save
+    // carries the code, the revision and the kind of the form
     const resolvedText = lines(null, null, null, null, 'שורה ה באתר ומקומית');
     // (and a field that asks MediaWiki to add the app's parameter to the
     // address after the save, as a script could add: dropped)
     const resolved = await saveFrom('פתרון חופף', overlap.first, { wpTextbox1: resolvedText, wpExtraQueryRedirect: `${wikiSettings.RESOLVE_UPLOADED_PARAM}=${NONCE}.1` }, { upload: true });
     expect(resolved.status, resolved.says()).to.equal(302);
     const top = await topOf('פתרון חופף');
-    // The code, and the revision that save made
-    expect(carried(resolved), resolved.location).to.equal(`${NONCE}.${top.revid}`);
+    // The code, the revision that save made, and the kind of the form
+    expect(carried(resolved), resolved.location).to.equal(`${NONCE}.${top.revid}-replace`);
     expect(new URL(resolved.location, 'http://127.0.0.1/').searchParams.getAll(wikiSettings.RESOLVE_UPLOADED_PARAM)).to.have.lengthOf(1);
     expect(top.parentid).to.equal(overlap.imported.revid);
     expect(top.slots.main.content).to.equal(resolvedText);
@@ -1128,7 +1165,7 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     console.log(`diff3 found by install.php: ${installerDiff3()}`);
     if (!installerDiff3()) {
       // No GNU diff3 on this computer: install.php left the merge off
-      expect(formOf(apart.first.html).conflict).to.be.true;
+      replaced(apart.first, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'), apart.imported.revid);
       return;
     }
     const held = formOf(apart.first.html);
@@ -1155,8 +1192,19 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     await new Promise(resolve => setTimeout(resolve, 3000));
     try {
       const without = await conflictOn('פתרון בלי diff3', 96003, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
-      expect(formOf(without.first.html).conflict).to.be.true;
-      expect(says(without.first.html, 'core')).to.be.true;
+      replaced(without.first, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'), without.imported.revid);
+      // Saved with "save": the box over the site's text, no second conflict,
+      // and pending on the site's revision
+      const saved = await saveFrom('פתרון בלי diff3', without.first);
+      expect(saved.status, saved.says()).to.equal(302);
+      expect(carriesCode(saved)).to.be.false;
+      const savedTop = await topOf('פתרון בלי diff3');
+      expect(savedTop).to.include({ parentid: without.imported.revid });
+      expect(savedTop.slots.main.content).to.equal(lines('שורה א מקומית'));
+      await outbox.scan();
+      expect(entryOf('פתרון בלי diff3')).to.deep.include({
+        localRev: savedTop.revid, base: { rev: without.siteRev, timestamp: '2030-01-01T10:00:00Z' }, baseLocalRev: without.imported.revid, status: 'pending', conflict: null
+      });
     } finally {
       fs.writeFileSync(settings, before);
     }
@@ -1179,14 +1227,12 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
   });
 
   it('should resolve a conflict with a revision of the site older than the local edit, on a copy of it put on top', async function() {
-    const { formOf, topOf, entryOf, lines, siteCopyOn, outbox, saveFrom } = await editPageKit();
+    const { formOf, topOf, entryOf, lines, siteCopyOn, outbox, saveFrom, replaced } = await editPageKit();
 
-    // Overlapping: the conflict screen at once, then the resolution saved from it
+    // Overlapping: the user's text against the site's (on the copy) at once,
+    // then the resolution saved from it
     const overlap = await siteCopyOn('-ישנה מהאתר, חופף', 96011, lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
-    const screen = formOf(overlap.saved.html);
-    expect(screen.conflict).to.be.true;
-    expect(screen.fields.wpTextbox1.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה באתר'));
-    expect(screen.fields.editRevId).to.equal(String(overlap.copy));
+    replaced(overlap.saved, lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, null, 'שורה ה באתר'), overlap.copy);
     const resolvedText = lines(null, null, null, null, 'שורה ה באתר ומקומית');
     const resolved = await saveFrom('-ישנה מהאתר, חופף', overlap.saved, { wpTextbox1: resolvedText });
     expect(resolved.status, resolved.says()).to.equal(302);
@@ -1202,7 +1248,7 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     // A line apart: held back, then merged, where install.php found a diff3
     const apart = await siteCopyOn('ישנה מהאתר, מרוחק', 96012, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
     if (!installerDiff3()) {
-      expect(formOf(apart.saved.html).conflict).to.be.true;
+      replaced(apart.saved, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'), apart.copy);
       return;
     }
     expect(apart.saved.html).to.include('עדיין לא נשמר דבר');
@@ -1218,7 +1264,7 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
   });
 
   it('should merge an edit whose base was not known from the local revision it was made on', async function() {
-    const { formOf, topOf, entryOf, lines, unknownBaseOn, outbox, saveFrom } = await editPageKit();
+    const { formOf, topOf, entryOf, lines, unknownBaseOn, outbox, saveFrom, replaced } = await editPageKit();
 
     // A line apart: merged into the site's revision where install.php found
     // a diff3 (held back first), not saved over it
@@ -1236,14 +1282,13 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
         localRev: merged.revid, base: { rev: apart.siteRev, timestamp: '2030-01-01T10:00:00Z' }, baseUnknown: false, baseLocalRev: apart.imported.revid, status: 'pending', conflict: null
       });
     } else {
-      expect(formOf(apart.saved.html).conflict).to.be.true;
+      replaced(apart.saved, lines('שורה א מקומית'), lines(null, null, null, null, 'שורה ה באתר'), apart.imported.revid);
     }
 
-    // Overlapping: MediaWiki's conflict screen, not a save over the site's text
+    // Overlapping: the user's text against the site's, not a save over it
+    // before the user saw it
     const overlap = await unknownBaseOn('בסיס לא ידוע, חופף', 96022, lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, null, 'שורה ה באתר'));
-    const screen = formOf(overlap.saved.html);
-    expect(screen.conflict).to.be.true;
-    expect(screen.fields.wpTextbox1.replace(/\n$/, '')).to.equal(lines(null, null, null, null, 'שורה ה באתר'));
+    replaced(overlap.saved, lines(null, null, null, null, 'שורה ה מקומית'), lines(null, null, null, null, 'שורה ה באתר'), overlap.imported.revid);
     expect((await topOf('בסיס לא ידוע, חופף')).revid).to.equal(overlap.imported.revid);
     const resolved = await saveFrom('בסיס לא ידוע, חופף', overlap.saved, { wpTextbox1: lines(null, null, null, null, 'שורה ה משניהם') });
     expect(resolved.status, resolved.says()).to.equal(302);
@@ -1323,7 +1368,7 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     expect(settings).to.include("wfLoadExtension( 'TwoColConflict' );").and.to.include('$wgTwoColConflictBetaFeature = false;');
     expect(getStatus().syncBlocked).to.be.null;
 
-    const { submit, formOf, topOf, entryOf, lines, conflictOn, siteCopyOn, outbox } = await editPageKit();
+    const { submit, formOf, topOf, entryOf, lines, conflictOn, siteCopyOn, outbox, saveFrom, replaced } = await editPageKit();
     const mine = lines(null, null, null, null, 'שורה ה מקומית');
     const theirs = lines(null, null, null, null, 'שורה ה באתר');
     const { saved, siteRev, imported } = await conflictOn('פתרון בשני טורים', 96004, mine, theirs);
@@ -1336,6 +1381,9 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     const screen = formOf(saved.html);
     expect(screen.conflict).to.be.false;
     expect(screen.fields.editRevId).to.equal(String(imported.revid));
+    // As it was, the kind of its form aside
+    expect(says(saved.html, 'replace')).to.be.false;
+    expect(screen.fields.hamichlolResolve).to.equal(wikiSettings.RESOLVE_COLUMNS);
     const rows = Object.keys(screen.fields).filter(name => /^mw-twocolconflict-split-content\[\d+\]\[(your|other|copy)\]$/.test(name));
     expect(rows.some(name => name.endsWith('[your]'))).to.be.true;
     expect(rows.some(name => name.endsWith('[other]'))).to.be.true;
@@ -1351,7 +1399,7 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     const resolved = await submit('פתרון בשני טורים', { ...screen.fields, ...choice, [wikiSettings.RESOLVE_UPLOAD_BUTTON]: wikiSettings.RESOLVE_UPLOAD_LABEL });
     expect(resolved.status, resolved.says()).to.equal(302);
     const top = await topOf('פתרון בשני טורים');
-    expect(carried(resolved), resolved.location).to.equal(`${NONCE}.${top.revid}`);
+    expect(carried(resolved), resolved.location).to.equal(`${NONCE}.${top.revid}-columns`);
     expect(top.parentid).to.equal(imported.revid);
     expect(top.slots.main.content).to.equal(mine);
     await outbox.scan();
@@ -1370,13 +1418,24 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     expect((await topOf('ישנה מהאתר, בשני טורים')).slots.main.content).to.equal(theirs);
 
     // A talk page: no "suggested resolution" ($wgTwoColConflictSuggestResolution
-    // off), so the extension leaves it to MediaWiki's screen, and the notice
-    // says that one
+    // off), so the extension leaves it to MediaWiki's screen, and in its place
+    // comes the user's text against the site's
     expect(settings).to.include('$wgTwoColConflictSuggestResolution = false;');
     const talk = await conflictOn('שיחה:פתרון בדף שיחה', 96014, mine, theirs, { ns: 1 });
     expect(talk.first.html).to.not.include('mw-twocolconflict-split-view');
-    expect(formOf(talk.first.html).conflict).to.be.true;
-    expect(says(talk.first.html, 'core'), talk.first.html.slice(0, 3000)).to.be.true;
+    replaced(talk.first, mine, theirs, talk.imported.revid);
+    // Saved with "save and upload": the box over the site's text, the kind
+    // in the address after the save, pending on the site's revision
+    const talkSaved = await saveFrom('שיחה:פתרון בדף שיחה', talk.first, {}, { upload: true });
+    expect(talkSaved.status, talkSaved.says()).to.equal(302);
+    const talkTop = await topOf('שיחה:פתרון בדף שיחה');
+    expect(carried(talkSaved), talkSaved.location).to.equal(`${NONCE}.${talkTop.revid}-replace`);
+    expect(talkTop.parentid).to.equal(talk.imported.revid);
+    expect(talkTop.slots.main.content).to.equal(mine);
+    await outbox.scan();
+    expect(entryOf('שיחה:פתרון בדף שיחה')).to.deep.include({
+      localRev: talkTop.revid, base: { rev: talk.siteRev, timestamp: '2030-01-01T10:00:00Z' }, baseLocalRev: talk.imported.revid, status: 'pending', conflict: null
+    });
   });
 
   it('should listen on the loopback interface only', async function() {

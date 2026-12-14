@@ -31,9 +31,18 @@ const SETTINGS_FILE = 'HamichlolSettings.php';
 // The field of the edit form the app posts to resolve a conflict (main.js):
 // no VisualEditor on that form. Its value is the kind of resolution: merged
 // from the edit's base ('1'), or saved over the current revision
-// (RESOLVE_OVERWRITE: where the base is not known)
+// (RESOLVE_OVERWRITE: where the base is not known). The hooks below set two
+// more kinds on the forms they answer with: RESOLVE_REPLACE where MediaWiki
+// would show its own conflict screen (the user's text in the box instead,
+// saved over the site's: the owner's decision, 14 December 2026), and
+// RESOLVE_COLUMNS on TwoColConflict's screen
 const RESOLVE_FIELD = 'hamichlolResolve';
 const RESOLVE_OVERWRITE = 'overwrite';
+const RESOLVE_REPLACE = 'replace';
+const RESOLVE_COLUMNS = 'columns';
+// The kinds the address after a save names (RESOLVE_UPLOADED_PATTERN): each
+// only adds to what the app's question before the upload says
+const RESOLVE_SAVED_KINDS = [RESOLVE_OVERWRITE, RESOLVE_REPLACE, RESOLVE_COLUMNS];
 // Sent with the first post of a merge alone (the save attempt), and not
 // carried on: a merge that succeeds there is held back, with a message,
 // instead of being saved before the user saw anything
@@ -50,8 +59,10 @@ const RESOLVE_UPLOADED_PARAM = 'hamichlolUploaded';
 const RESOLVE_HOOKS_FLAG = 'hamichlolresolve';
 const RESOLVE_HOOKS_VERSION = 2;
 // The value of RESOLVE_UPLOADED_PARAM: the code, and the revision the save
-// made ("<code>.<revision>"), or the code alone when it made none (a null edit)
-const RESOLVE_UPLOADED_PATTERN = /^([0-9a-f]{32})(?:\.([1-9][0-9]{0,14}))?$/;
+// made ("<code>.<revision>"), or the code alone when it made none (a null
+// edit); then the kind of the form saved from, when it is one of
+// RESOLVE_SAVED_KINDS ("<code>.<revision>-replace")
+const RESOLVE_UPLOADED_PATTERN = new RegExp(`^([0-9a-f]{32})(?:\\.([1-9][0-9]{0,14}))?(?:-(${RESOLVE_SAVED_KINDS.join('|')}))?$`);
 
 // What the edit page says while a conflict is resolved (Hebrew, plain text).
 // The label of the second button, and what each button does
@@ -64,7 +75,12 @@ const RESOLVE_TEXTS = {
   // HtmlSideSelectorComponent), so a save without a choice drops every change
   // of the site, also the ones the user did not touch
   twoColumns: `פתרון התנגשות: המיזוג האוטומטי לא הצליח. בכל שורה שבה הטקסט שבאתר שונה מהטקסט שלכם, בוחרים אחד מהם. מראש מסומן בכל שורה כזו הטקסט שלכם, ולכן שמירה בלי לבחור מוחקת את כל מה שהשתנה באתר בשורות האלה. ${RESOLVE_BUTTONS}`,
-  // MediaWiki's own conflict screen: the upper box is the current text, saved
+  // In place of MediaWiki's own conflict screen (RESOLVE_REPLACE): the box
+  // holds the user's text, above it the differences from the current text
+  // (the site's), and saving replaces the site's text with the box
+  replace: `פתרון התנגשות: המיזוג האוטומטי לא הצליח. בתיבה נמצא הטקסט שלכם. ההבדלים שמעליה מראים מה ישתנה באתר. העתיקו לתיבה מהטקסט שבאתר את מה שאתם רוצים לשמור ממנו: בשמירה, הטקסט שבתיבה יחליף את הטקסט שבאתר. ${RESOLVE_BUTTONS_OVERWRITE}`,
+  // MediaWiki's own conflict screen, where it could not be replaced (another
+  // extension took the screen over): the upper box is the current text, saved
   core: `פתרון התנגשות: המיזוג האוטומטי לא הצליח. התיבה העליונה מכילה את הטקסט שבאתר, והיא מה שיישמר. התיבה התחתונה מכילה את הטקסט שלכם, ובין שתיהן מוצגים ההבדלים. העתיקו לתיבה העליונה את מה שאתם רוצים לשמור מהטקסט שלכם, ואז שמרו. ${RESOLVE_BUTTONS}`,
   // The form before a save was tried (a session that failed, say)
   merge: `פתרון התנגשות: בשמירה, השינויים שלכם ימוזגו עם השינויים שבאתר. אם הם נוגעים באותן שורות או בשורות סמוכות, ייפתח מסך שבו בוחרים מה לשמור. ${RESOLVE_BUTTONS}`,
@@ -289,6 +305,52 @@ function resolveHooks() {
     `\treturn $request->wasPosted() && $request->getCheck( ${field} )`,
     `\t\t&& preg_match( '/^[0-9a-f]{32}$/D', (string)$request->getVal( ${nonce}, '' ) ) === 1;`,
     '};',
+    '# The kind of resolution the request came with (\'1\': a merge)',
+    '$hamichlolResolveKind = static function ( $request ) {',
+    `\t$kind = $request->getVal( ${field} );`,
+    `\treturn in_array( $kind, [ ${RESOLVE_SAVED_KINDS.map(phpString).join(', ')} ], true ) ? $kind : '1';`,
+    '};',
+    '# In place of MediaWiki\'s own conflict screen (two boxes, the current text in the upper one,',
+    '# which is what gets saved, and the user\'s at the bottom): the user\'s text in the box, and',
+    '# above it the differences from the current text, as "show changes" shows them. EditPage',
+    '# still sets editRevId to the current revision, so saving replaces it, with no merge and no',
+    '# conflict again. Through the screen\'s own extension point (a conflict helper, which',
+    '# TwoColConflict uses where it is shown)',
+    '$hamichlolReplaceScreen = static function ( $editPage ) {',
+    '\t$editPage->setEditConflictHelperFactory( static function ( $submitLabel ) use ( $editPage ) {',
+    '\t\t$services = \\MediaWiki\\MediaWikiServices::getInstance();',
+    '\t\treturn new class( $editPage->getTitle(), $editPage->getContext()->getOutput(), $services->getStatsFactory(),',
+    '\t\t\t$submitLabel, $services->getContentHandlerFactory() ) extends \\MediaWiki\\EditPage\\TextConflictHelper {',
+    '\t\t\t# The notice of the app says what the screen is',
+    '\t\t\tpublic function getExplainHeader(): string {',
+    "\t\t\t\treturn '';",
+    '\t\t\t}',
+    '\t\t\t# The differences: from the current text to the user\'s',
+    '\t\t\tpublic function getEditFormHtmlBeforeContent(): string {',
+    '\t\t\t\t$make = fn ( $text ) => \\MediaWiki\\Content\\ContentHandler::makeContent( $text, $this->title, $this->contentModel, $this->contentFormat );',
+    '\t\t\t\t$engine = \\MediaWiki\\MediaWikiServices::getInstance()->getContentHandlerFactory()',
+    '\t\t\t\t\t->getContentHandler( $this->contentModel )->createDifferenceEngine( $this->out );',
+    '\t\t\t\t$engine->setContent( $make( $this->storedversion ), $make( $this->yourtext ) );',
+    "\t\t\t\t$diff = $engine->getDiff( $this->out->msg( 'currentrev' )->parse(), $this->out->msg( 'yourtext' )->parse() );",
+    '\t\t\t\t$engine->showDiffStyle();',
+    "\t\t\t\treturn \\MediaWiki\\Html\\Html::rawElement( 'div', [ 'id' => 'wikiDiff' ], is_string( $diff ) ? $diff : '' );",
+    '\t\t\t}',
+    '\t\t\t# The box: the user\'s text (MediaWiki\'s puts the current one there)',
+    '\t\t\tpublic function getEditConflictMainTextBox( array $customAttribs = [] ): string {',
+    '\t\t\t\t$stored = $this->storedversion;',
+    '\t\t\t\t$this->storedversion = $this->yourtext;',
+    '\t\t\t\ttry {',
+    '\t\t\t\t\treturn parent::getEditConflictMainTextBox( $customAttribs );',
+    '\t\t\t\t} finally {',
+    '\t\t\t\t\t$this->storedversion = $stored;',
+    '\t\t\t\t}',
+    '\t\t\t}',
+    '\t\t\t# No second box, nor differences below it',
+    '\t\t\tpublic function showEditFormTextAfterFooters(): void {',
+    '\t\t\t}',
+    '\t\t};',
+    '\t} );',
+    '};',
     '# The app asks the local API whether these hooks are there',
     "$wgHooks['APIQuerySiteInfoGeneralInfo'][] = static function ( $module, &$results ) {",
     `\t$results[${phpString(RESOLVE_HOOKS_FLAG)}] = ${RESOLVE_HOOKS_VERSION};`,
@@ -300,11 +362,12 @@ function resolveHooks() {
     '};',
     '# The kind of resolution and the one-time code go on in the form, through the conflict',
     '# screen to the save (the field of the first post does not)',
-    "$wgHooks['EditPage::showEditForm:fields'][] = static function ( $editPage, $output ) use ( $hamichlolResolving ) {",
+    '# (the kind as the screen shown makes it: see EditPage::showEditForm:initial below)',
+    "$wgHooks['EditPage::showEditForm:fields'][] = static function ( $editPage, $output ) use ( $hamichlolResolving, $hamichlolResolveKind ) {",
     '\tif ( !$hamichlolResolving( $output->getRequest() ) ) {',
     '\t\treturn;',
     '\t}',
-    `\t$mode = $output->getRequest()->getVal( ${field} ) === ${phpString(RESOLVE_OVERWRITE)} ? ${phpString(RESOLVE_OVERWRITE)} : '1';`,
+    "\t$mode = $GLOBALS['hamichlolResolveShown'] ?? $hamichlolResolveKind( $output->getRequest() );",
     `\t$output->addHTML( \\MediaWiki\\Html\\Html::hidden( ${field}, $mode ) );`,
     `\t$output->addHTML( \\MediaWiki\\Html\\Html::hidden( ${nonce}, $output->getRequest()->getVal( ${nonce} ) ) );`,
     '};',
@@ -325,25 +388,40 @@ function resolveHooks() {
     `\t$status->fatal( new \\MediaWiki\\Language\\RawMessage( ${phpString(RESOLVE_TEXTS.held)} ) );`,
     '\treturn false;',
     '};',
-    '# Only the software\'s own scripts and styles on the app\'s forms; and what the screen',
-    '# shows and what saving does, at its top (not with the message above)',
-    "$wgHooks['EditPage::showEditForm:initial'][] = static function ( $editPage, $output ) use ( $hamichlolResolving ) {",
+    '# Only the software\'s own scripts and styles on the app\'s forms; in a conflict, the user\'s',
+    '# text against the site\'s where MediaWiki would show its own screen; and what the screen',
+    '# shows and what saving does, at its top (not with the message above). The kind of the',
+    '# screen goes on in the form (hamichlolResolveShown), and from there to the address after',
+    '# the save, for the app\'s question before the upload',
+    "$wgHooks['EditPage::showEditForm:initial'][] = static function ( $editPage, $output ) use ( $hamichlolResolving, $hamichlolResolveKind, $hamichlolReplaceScreen ) {",
     '\tif ( !$hamichlolResolving( $output->getRequest() ) ) {',
     '\t\treturn;',
     '\t}',
     '\t$output->reduceAllowedModules( \\MediaWiki\\ResourceLoader\\Module::TYPE_SCRIPTS, \\MediaWiki\\ResourceLoader\\Module::ORIGIN_CORE_INDIVIDUAL );',
     '\t$output->reduceAllowedModules( \\MediaWiki\\ResourceLoader\\Module::TYPE_STYLES, \\MediaWiki\\ResourceLoader\\Module::ORIGIN_CORE_INDIVIDUAL );',
-    "\tif ( !empty( $GLOBALS['hamichlolResolveHeld'] ) ) {",
-    '\t\treturn;',
-    '\t}',
+    '\t$kind = $hamichlolResolveKind( $output->getRequest() );',
+    '\t$text = null;',
     '\tif ( $editPage->isConflict ) {',
     "\t\t$twoColumns = \\MediaWiki\\Registration\\ExtensionRegistry::getInstance()->isLoaded( 'TwoColConflict' )",
     "\t\t\t&& \\MediaWiki\\MediaWikiServices::getInstance()->getService( 'TwoColConflictContext' )",
     '\t\t\t\t->shouldTwoColConflictBeShown( $editPage->getContext()->getUser(), $editPage->getTitle() );',
-    `\t\t$text = $twoColumns ? ${notice('twoColumns')} : ${notice('core')};`,
-    '\t} else {',
-    `\t\t$text = $output->getRequest()->getVal( ${field} ) === ${phpString(RESOLVE_OVERWRITE)} ? ${notice('overwrite')} : ${notice('merge')};`,
+    '\t\tif ( $twoColumns ) {',
+    `\t\t\t[ $kind, $text ] = [ ${phpString(RESOLVE_COLUMNS)}, ${notice('twoColumns')} ];`,
+    '\t\t} else {',
+    '\t\t\ttry {',
+    '\t\t\t\t$hamichlolReplaceScreen( $editPage );',
+    `\t\t\t\t[ $kind, $text ] = [ ${phpString(RESOLVE_REPLACE)}, ${notice('replace')} ];`,
+    '\t\t\t} catch ( \\Wikimedia\\Assert\\PreconditionException $e ) {',
+    '\t\t\t\t# Another extension has the conflict screen: MediaWiki\'s own',
+    `\t\t\t\t[ $kind, $text ] = [ '1', ${notice('core')} ];`,
+    '\t\t\t}',
+    '\t\t}',
     '\t}',
+    "\t$GLOBALS['hamichlolResolveShown'] = $kind;",
+    "\tif ( !empty( $GLOBALS['hamichlolResolveHeld'] ) ) {",
+    '\t\treturn;',
+    '\t}',
+    `\t$text ??= [ ${phpString(RESOLVE_OVERWRITE)} => ${notice('overwrite')}, ${phpString(RESOLVE_REPLACE)} => ${notice('replace')} ][ $kind ] ?? ${notice('merge')};`,
     "\t$editPage->editFormPageTop .= \\MediaWiki\\Html\\Html::noticeBox( $text, 'hamichlol-resolve-notice' );",
     '};',
     '# A second button next to "save": saves the same, and the app then uploads the edit',
@@ -378,9 +456,9 @@ function resolveHooks() {
     '\t}',
     '};',
     '# Saved with that button: the address MediaWiki goes to after the save carries the',
-    '# one-time code and the revision saved (only after a successful save of an existing',
-    '# page, AS_SUCCESS_UPDATE)',
-    "$wgHooks['ArticleUpdateBeforeRedirect'][] = static function ( $article, &$sectionanchor, &$extraq ) use ( $hamichlolResolving ) {",
+    '# one-time code, the revision saved, and the kind of the form saved from, unless a merge',
+    '# (only after a successful save of an existing page, AS_SUCCESS_UPDATE)',
+    "$wgHooks['ArticleUpdateBeforeRedirect'][] = static function ( $article, &$sectionanchor, &$extraq ) use ( $hamichlolResolving, $hamichlolResolveKind ) {",
     `\t$request = ${request};`,
     `\tif ( !$hamichlolResolving( $request ) || !$request->getCheck( ${upload} ) ) {`,
     '\t\treturn;',
@@ -389,9 +467,12 @@ function resolveHooks() {
     "\tif ( !empty( $GLOBALS['hamichlolSavedRevision'] ) ) {",
     "\t\t$value .= '.' . (int)$GLOBALS['hamichlolSavedRevision'];",
     '\t}',
+    '\tif ( $hamichlolResolveKind( $request ) !== \'1\' ) {',
+    "\t\t$value .= '-' . $hamichlolResolveKind( $request );",
+    '\t}',
     `\t$extraq .= ( $extraq === '' ? '' : '&' ) . ${phpString(`${RESOLVE_UPLOADED_PARAM}=`)} . $value;`,
     '};',
-    'unset( $hamichlolResolving );',
+    'unset( $hamichlolResolving, $hamichlolResolveKind, $hamichlolReplaceScreen );',
     RESOLVE_BLOCK_END
   ];
 }
@@ -789,6 +870,9 @@ module.exports = {
   settingsHash,
   RESOLVE_FIELD,
   RESOLVE_OVERWRITE,
+  RESOLVE_REPLACE,
+  RESOLVE_COLUMNS,
+  RESOLVE_SAVED_KINDS,
   RESOLVE_FIRST_FIELD,
   RESOLVE_NONCE_FIELD,
   RESOLVE_UPLOAD_BUTTON,

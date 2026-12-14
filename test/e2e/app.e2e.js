@@ -932,7 +932,8 @@ describe('Application window (dev mode)', function() {
         return view ? {
           url: view.webContents.getURL(),
           text: await view.webContents.executeJavaScript("document.getElementById('wpTextbox1') ? document.getElementById('wpTextbox1').value : null"),
-          editRevId: await view.webContents.executeJavaScript("document.querySelector('input[name=editRevId]') ? document.querySelector('input[name=editRevId]').value : null")
+          editRevId: await view.webContents.executeJavaScript("document.querySelector('input[name=editRevId]') ? document.querySelector('input[name=editRevId]').value : null"),
+          posted: await view.webContents.executeJavaScript("document.getElementById('editform') ? document.getElementById('editform').dataset.postedEditRevId : null")
         } : null;
       });
       let shown = null;
@@ -945,8 +946,11 @@ describe('Application window (dev mode)', function() {
       expect(shown.url).to.not.include(encodeURIComponent('תל אביב-יפו'));
       // Which revision of the site its base is was not known, but the local
       // revision it was made on is (500): MediaWiki merges from that one
-      // (the owner's decision, 8 December 2026)
-      expect(shown.editRevId).to.equal('500');
+      // (the owner's decision, 8 December 2026). The fake never merges: the
+      // answer is the form in place of MediaWiki's conflict screen, on the
+      // page's current revision
+      expect(shown.posted).to.equal('500');
+      expect(shown.editRevId).to.not.equal('500');
       // The guidance, in the bar, in place of the title
       await page.waitForSelector('#wikiNotice', { state: 'visible' });
       expect(await page.textContent('#wikiNoticeText')).to.equal('פתרון התנגשות בוויקי המקומי. מה לעשות, ומה עושה כל אחד משני כפתורי השמירה, כתוב בראש הדף');
@@ -1068,15 +1072,19 @@ describe('Application window (dev mode)', function() {
     // with one of its two buttons
     // The experiments page resolved in the edit page, up to its form:
     // { code (the form's one-time code), wiki(script) (the view's address,
-    // history and the script's result) }
-    async function openResolveForm() {
+    // history and the script's result) }. The first post is a conflict (on a
+    // revision older than the page's current one), which the fake wiki
+    // answers as the hooks do in place of MediaWiki's conflict screen (the
+    // kind "replace"), or, with FAKE_PHP_CONFLICT_SCREEN=columns in
+    // `extraEnv`, as TwoColConflict's screen
+    async function openResolveForm(extraEnv = {}) {
       fs.writeFileSync(path.join(dataDir, 'sync-pages.json'), JSON.stringify({
         'ירושלים': { rev: 5000, timestamp: '2026-11-01T10:00:00Z' },
         [EXPERIMENTS]: { rev: 7000, timestamp: '2026-11-02T11:00:00Z' },
         'תל אביב': { rev: 9001, timestamp: '2026-11-04T12:00:00Z' }
       }));
       site.pages[EXPERIMENTS] = { revid: 7005, timestamp: '2026-12-06T09:00:00Z', text: 'ניסוי באתר, אחרי שינוי באתר' };
-      await launch(env(), [RESOLVE]);
+      await launch({ ...env(), ...extraEnv }, [RESOLVE]);
       await page.click('#startServersBtn');
       for (let i = 0; i < 200 && !/בהתנגשות/.test(((await menuItem('outbox')) || {}).label || ''); i++) {
         await page.waitForTimeout(100);
@@ -1105,7 +1113,9 @@ describe('Application window (dev mode)', function() {
       }
       expect(shown.result).to.match(/^[0-9a-f]{32}$/);
       expect(shown.url).to.match(/action=submit$/);
+      expect((await wiki("document.querySelector('input[name=hamichlolResolve]').value")).result).to.equal(extraEnv.FAKE_PHP_CONFLICT_SCREEN || 'replace');
       await page.waitForSelector('#wikiNotice', { state: 'visible' });
+      // The same whatever the screen: what to do is at the top of the page
       expect(await page.textContent('#wikiNoticeText')).to.equal('פתרון התנגשות בוויקי המקומי. מה לעשות, ומה עושה כל אחד משני כפתורי השמירה, כתוב בראש הדף');
       expect(site.edits).to.deep.equal([]);
       return { code: shown.result, wiki };
@@ -1113,8 +1123,8 @@ describe('Application window (dev mode)', function() {
 
     // The same, then saved with `button`: the screen of the edits waiting
     // to be uploaded opens again
-    async function resolveExperiments(button) {
-      const { code, wiki } = await openResolveForm();
+    async function resolveExperiments(button, extraEnv = {}) {
+      const { code, wiki } = await openResolveForm(extraEnv);
       await wiki(`document.getElementById('${button}').click()`);
       // The screen of the edits waiting to be uploaded, again
       for (let i = 0; i < 150 && !(await screenInfo()); i++) {
@@ -1209,7 +1219,9 @@ describe('Application window (dev mode)', function() {
     // The app's question before an upload of the experiments page
     const uploadQuestions = async () => (await app.evaluate(() => global.messages)).filter(message => message.title === 'העלאה לאתר המכלול')
       .map(message => [message.message, message.detail, message.buttons]);
-    const ASKED = [['להעלות עריכה אחת לאתר המכלול?', `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד.\n\n${EXPERIMENTS}`, ['העלה', 'ביטול']]];
+    // A save from the form in place of MediaWiki's conflict screen replaces
+    // the site's text (the owner's decision, 14 December 2026): the question says so
+    const ASKED = [['להעלות עריכה אחת לאתר המכלול?', `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט שבאתר יוחלף בטקסט שנשמר בוויקי המקומי, ושינויים שנעשו באתר ואינם בו יימחקו.\n\n${EXPERIMENTS}`, ['העלה', 'ביטול']]];
 
     it('should upload the edit saved with "save and upload" in the edit page, on the site\'s revision, after the app\'s question', async function() {
       const { code, wiki, screen } = await resolveExperiments('hamichlolUpload');
@@ -1222,6 +1234,14 @@ describe('Application window (dev mode)', function() {
       expect(after.url).to.not.include(code);
       expect(after.history.join('\n')).to.not.include(code);
       expect(await page.textContent('#wikiBar')).to.not.include(code);
+    });
+
+    it('should say after TwoColConflict\'s screen that the text goes up as saved there, and upload it', async function() {
+      const { screen } = await resolveExperiments('hamichlolUpload', { FAKE_PHP_CONFLICT_SCREEN: 'columns' });
+      await screen.waitForFunction(() => /הועלתה/.test(document.getElementById('resultList').textContent));
+      expect(await uploadQuestions()).to.deep.equal([['להעלות עריכה אחת לאתר המכלול?',
+        `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט יעלה כפי שנשמר: שורות מהטקסט שבאתר שלא נבחרו במסך ההתנגשות לא יישארו באתר.\n\n${EXPERIMENTS}`, ['העלה', 'ביטול']]]);
+      expect(site.edits.map(edit => [edit.title, edit.baserevid])).to.deep.equal([[EXPERIMENTS, '7005']]);
     });
 
     it('should upload nothing when the question after "save and upload" is declined, and leave the edit waiting on the screen', async function() {

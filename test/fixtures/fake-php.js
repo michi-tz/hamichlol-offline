@@ -53,6 +53,8 @@
 //   FAKE_PHP_FAIL_SCRIPT     this maintenance script prints an error and exits with 1
 //   FAKE_PHP_HANG_SCRIPT     this maintenance script logs its start, then runs
 //                            until it is killed
+//   FAKE_PHP_CONFLICT_SCREEN  'columns': a conflict on the first post of a resolution
+//                            answers as TwoColConflict's screen (see the edit page)
 //   FAKE_PHP_WIKI            a JSON file holding the wiki's pages and
 //                            revisions, read at every request:
 //                            { pages: [{ id, ns, title (as the database has it:
@@ -83,6 +85,8 @@ const SYNC_SCRIPTS = ['importDump', 'initSiteStats', 'rebuildrecentchanges', 'sq
 const OUTBOX_SCAN = '-- outbox: local edits';
 const OUTBOX_CHAIN = '-- outbox: earlier local edits';
 // The local wiki's namespaces, as MediaWiki names them in Hebrew
+// The kinds of resolution the address after a save names (HamichlolSettings.php)
+const RESOLVE_KINDS = ['overwrite', 'replace', 'columns'];
 const NAMESPACES = { 0: '', 1: 'שיחה', 2: 'משתמש', 4: 'המכלול', 10: 'תבנית', 14: 'קטגוריה', 828: 'יחידה' };
 
 function readWiki() {
@@ -303,6 +307,18 @@ function editInWiki(title, text, summary) {
 // What a save from the edit page does to the wiki in $FAKE_PHP_WIKI: the
 // text becomes the page's new current revision, made here
 // Returns the revision made, or null
+// The current revision of `title` in the wiki in $FAKE_PHP_WIKI, or null
+function latestInWiki(title) {
+  const file = process.env.FAKE_PHP_WIKI;
+  if (!file || !fs.existsSync(file)) {
+    return null;
+  }
+  const wiki = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const names = { ...NAMESPACES, ...(wiki.namespaces || {}) };
+  const page = wiki.pages.find(entry => fullTitle(names, entry) === title.replace(/_/g, ' '));
+  return page ? page.latest : null;
+}
+
 function saveInWiki(title, text, summary) {
   const file = process.env.FAKE_PHP_WIKI;
   if (!file || !fs.existsSync(file)) {
@@ -509,7 +525,17 @@ if (args[0] === '-r') {
     // edit token, not the first post of a resolution, which MediaWiki answers
     // with its conflict screen or the merge held back) puts the text on top of
     // the page as a revision made here, and redirects to the page; with
-    // "save and upload", with the one-time code (HamichlolSettings.php)
+    // "save and upload", with the one-time code, the revision and the kind of
+    // the form (HamichlolSettings.php). The first post on a revision that is
+    // not the page's current one is a conflict, which the fake never merges
+    // (as a wiki without diff3): answered as the hooks answer in place of
+    // MediaWiki's conflict screen (the kind "replace", editRevId the current
+    // revision, the user's text in the box), or, with
+    // FAKE_PHP_CONFLICT_SCREEN=columns, with the kind of TwoColConflict's screen
+    // (not its rows). Otherwise the form comes back as it was posted (as the
+    // merge held back). Not as MediaWiki: no differences are drawn, and a later
+    // save is never a conflict. For the tests, the form says which editRevId
+    // was posted (data-posted-edit-rev-id)
     if (request.method === 'POST' && address.pathname === '/index.php' && address.searchParams.get('action') === 'submit') {
       let body = '';
       request.setEncoding('utf8');
@@ -522,18 +548,23 @@ if (args[0] === '-r') {
         if (!form.has('wpDiff') && !form.has('wpPreview') && session && form.get('wpEditToken') === tokenOf(session) && !form.has('hamichlolResolveFirst')) {
           // Line ends as MediaWiki keeps them (a browser sends \r\n)
           const saved = saveInWiki(title, (form.get('wpTextbox1') || '').replace(/\r\n/g, '\n'), form.get('wpSummary') || '');
-          const uploaded = form.has('hamichlolResolve') && form.has('hamichlolUpload') && nonce ? `&hamichlolUploaded=${nonce}${saved ? `.${saved}` : ''}` : '';
+          const kind = RESOLVE_KINDS.includes(form.get('hamichlolResolve')) ? `-${form.get('hamichlolResolve')}` : '';
+          const uploaded = form.has('hamichlolResolve') && form.has('hamichlolUpload') && nonce ? `&hamichlolUploaded=${nonce}${saved ? `.${saved}` : ''}${kind}` : '';
           // An absolute address, as MediaWiki's
           response.writeHead(302, { Location: `http://${request.headers.host}/index.php?${new URLSearchParams({ title })}${uploaded}` });
           response.end();
           return;
         }
         const hidden = (name, value) => (value === null || value === undefined ? '' : `<input type="hidden" name="${name}" value="${escapeHtml(value)}">\n`);
+        const latest = latestInWiki(title);
+        const conflict = form.has('hamichlolResolveFirst') && latest !== null && String(latest) !== form.get('editRevId');
+        const kind = conflict ? (process.env.FAKE_PHP_CONFLICT_SCREEN === 'columns' ? 'columns' : 'replace') : form.get('hamichlolResolve');
+        const editRevId = conflict ? String(latest) : form.get('editRevId');
         response.setHeader('Content-Type', 'text/html; charset=utf-8');
         response.end(`<!DOCTYPE html><html dir="rtl" lang="he"><head><meta charset="utf-8"><title>עריכת הדף "${escapeHtml(title)}"</title></head>
 <body style="font-family: Arial; padding: 16px"><h1>עריכת הדף "${escapeHtml(title)}"</h1>
-<form id="editform" method="post" action="/index.php?title=${encodeURIComponent(title)}&amp;action=submit">
-${hidden('editRevId', form.get('editRevId'))}${hidden('wpEditToken', session ? tokenOf(session) : '+\\')}${hidden('wpUnicodeCheck', form.get('wpUnicodeCheck'))}${hidden('hamichlolResolve', form.get('hamichlolResolve'))}${hidden('hamichlolNonce', nonce)}<input name="wpSummary" value="${escapeHtml(form.get('wpSummary'))}">
+<form id="editform" method="post" action="/index.php?title=${encodeURIComponent(title)}&amp;action=submit" data-posted-edit-rev-id="${escapeHtml(form.get('editRevId') || '')}">
+${hidden('editRevId', editRevId)}${hidden('wpEditToken', session ? tokenOf(session) : '+\\')}${hidden('wpUnicodeCheck', form.get('wpUnicodeCheck'))}${hidden('hamichlolResolve', kind)}${hidden('hamichlolNonce', nonce)}<input name="wpSummary" value="${escapeHtml(form.get('wpSummary'))}">
 <textarea id="wpTextbox1" name="wpTextbox1" rows="10" cols="60">${escapeHtml(form.get('wpTextbox1'))}</textarea>
 <input type="submit" id="wpSave" name="wpSave" value="שמירה">
 ${form.has('hamichlolResolve') ? '<input type="submit" id="hamichlolUpload" name="hamichlolUpload" value="שמירה והעלאה לאתר">' : ''}
