@@ -162,8 +162,12 @@ function resolutionNavigated(url) {
 // the history and the address. The code counts once, only while that title
 // is resolved, only from its edit page, and only if it is the one sent with
 // its form, posted to its edit page; whether the edit is uploaded is then up
-// to the scan (afterResolution). Saved from an edit page with a code that does not count
-// (an old form, opened again with "back"), the screen says nothing went up.
+// to the scan (afterResolution). Saved, while a resolution of that title is in
+// progress, from its edit page with a code that does not count (an old form,
+// opened again with "back"), the screen says nothing went up. With no
+// resolution in progress the parameter is taken out and nothing is said: a
+// page's script could otherwise open the screen (and take the focus) at will,
+// with a parameter MediaWiki was made to append (the review of 7e7bcb2).
 function wikiRedirected(event) {
   // A frame's redirect is the frame's own
   if (event.isMainFrame === false) {
@@ -188,19 +192,10 @@ function wikiRedirected(event) {
     resolving.nonce = null;
     resolving.upload = true;
     resolving.savedRev = found[2] ? Number(found[2]) : null;
-  } else if (found && isEditForm(from)) {
+  } else if (found && resolving && isEditFormOf(from, resolving.title)) {
     showNotUploaded('הטופס שממנו נשמר אינו של פתרון ההתנגשות שמתבצע עכשיו (למשל טופס ישן שנפתח שוב בכפתור "הקודם")');
   }
   wikiView.load(target.href);
-}
-
-// Whether `url` is an edit page of the wiki, as a submitted form
-function isEditForm(url) {
-  try {
-    return new URL(url).searchParams.get('action') === 'submit';
-  } catch (error) {
-    return false;
-  }
 }
 
 // Saved with "save and upload", and not uploaded: the screen says why
@@ -226,10 +221,14 @@ function endResolution() {
 // waiting to be uploaded, at a new revision of the page) or not (left without
 // saving: nothing changes). Saved, the screen of the edits waiting to be
 // uploaded opens again, the edit chosen (as every edit that can be uploaded);
-// saved with "save and upload", the edit is uploaded first, with the checks of
-// an upload from the screen but no question (the button said it), and the
-// screen shows how it went. Planner's decision after the owner's wet test
-// and the owner's decision, 14 December 2026.
+// saved with "save and upload", the app asks first, with the question of an
+// upload from the screen (and that the site's text is replaced, after an
+// overwrite), and the screen shows how it went; declined, the edit stays
+// waiting on the screen. Planner's decision after the owner's wet test and
+// the owner's decision, 14 December 2026; the question since the planner's
+// decision of the same day, after the review of 7e7bcb2: this path must be
+// no weaker than the screen's, and the question is the app's own window,
+// out of the reach of the wiki's pages and their scripts.
 //
 // What goes up is the revision that save made (savedRev), never another one:
 // when the edit of the title is not at it (edited again, still a conflict),
@@ -273,10 +272,11 @@ async function afterResolution(ended) {
     return;
   }
   // Taken before the screen opens: its opening imports nothing meanwhile
-  const started = uploadFromScreen([{ title: entry.title, localRev: ended.savedRev }], { confirm: false });
+  const started = uploadFromScreen([{ title: entry.title, localRev: ended.savedRev }], { overwrite: ended.againstCurrent });
   openOutbox();
   const outcome = await started;
-  if (!outcome.success) {
+  // Declined: the edit waits on the screen, chosen
+  if (!outcome.success && !outcome.cancelled) {
     showNotUploaded(outcome.error);
   }
 }
@@ -958,11 +958,25 @@ async function resolveFromScreen(value) {
       console.error('The hooks of a resolution are not loaded in the local wiki: its form shows the changes first');
     }
   }
-  // A service worker a page of the wiki left could answer the form instead
+  // The resolution whose form is shown, if any: it goes on if this one's
+  // form does not open (its page would not be left, say)
+  const previous = resolving;
+  const goOnWithPrevious = () => {
+    resolving = previous && wikiView.webContents && isEditFormOf(wikiView.webContents.getURL(), previous.title) ? previous : null;
+    sendToPage('wiki-changed', wikiInfo());
+  };
+  // No page of the wiki alive in the view when the form is posted: an empty
+  // page first (the review of 7e7bcb2). Leaving the previous form for it ends
+  // nothing to look at: this resolution takes its place.
+  resolving = null;
   try {
-    await wikiView.clearServiceWorkers();
+    await wikiView.blank();
   } catch (error) {
-    return { success: false, error: `לא הצלחתי להכין את טופס העריכה: ${error.message}` };
+    goOnWithPrevious();
+    if (error.code === 'ERR_ABORTED') {
+      return { success: false, error: 'טופס העריכה לא נפתח: הדף שמוצג בוויקי נשאר פתוח' };
+    }
+    return { success: false, error: `לא הצלחתי לפתוח את טופס העריכה: ${error.message}` };
   }
   closeOutbox({ refocus: false });
   const current = {
@@ -975,9 +989,6 @@ async function resolveFromScreen(value) {
     upload: false,
     savedRev: null
   };
-  // The resolution whose form is shown, if any: it goes on if this one's
-  // form does not open (its page would not be left, say)
-  const previous = resolving;
   resolving = current;
   sendToPage('wiki-changed', wikiInfo());
   try {
@@ -1015,12 +1026,13 @@ async function resolveFromScreen(value) {
   return { success: true };
 }
 
-// Upload the edits the user chose, after asking (unless `confirm` is false:
-// see afterResolution): `chosen` is
+// Upload the edits the user chose, after asking: `chosen` is
 // [{ title, localRev }], the revisions the screen showed. Only edits that can
 // be uploaded, and may be, are taken (never a conflict), and only at the
-// revision chosen: the page may have been edited again since.
-async function uploadFromScreen(chosen, { confirm = true } = {}) {
+// revision chosen: the page may have been edited again since. `overwrite`:
+// the question says that the site's text is replaced (an edit saved over the
+// site's text, its base not known: see afterResolution).
+async function uploadFromScreen(chosen, { overwrite = false } = {}) {
   if (!Array.isArray(chosen) || chosen.length === 0 || chosen.length > 500) {
     return { success: false, error: 'לא נבחרו עריכות להעלאה' };
   }
@@ -1039,15 +1051,14 @@ async function uploadFromScreen(chosen, { confirm = true } = {}) {
       items.push({ title, localRev });
     }
   }
-  return startUpload(items, { confirm });
+  return startUpload(items, { overwrite });
 }
 
-// Upload `items` ([{ title, localRev }], checked as above): after asking, or
-// with no question where the user already said so (confirm false: "save and
-// upload" in the edit page). Refused while another upload or an import runs,
-// or while logged out. The question is asked with the upload taken: a second
-// request meanwhile is refused, not asked again.
-function startUpload(items, { confirm }) {
+// Upload `items` ([{ title, localRev }], checked as above), after asking.
+// Refused while another upload or an import runs, or while logged out. The
+// question is asked with the upload taken: a second request meanwhile is
+// refused, not asked again.
+function startUpload(items, { overwrite }) {
   if (outboxScreen.uploading) {
     return Promise.resolve({ success: false, error: 'העלאה אחרת עדיין מתבצעת' });
   }
@@ -1060,20 +1071,23 @@ function startUpload(items, { confirm }) {
   }
   outboxScreen.uploading = true;
   sendOutbox();
-  return (confirm ? confirmAndUpload(items, username) : uploadNow(items))
+  return confirmAndUpload(items, username, { overwrite })
     .finally(() => {
       outboxScreen.uploading = false;
       sendOutbox();
     });
 }
 
-async function confirmAndUpload(items, username) {
+// What the question adds after an overwrite: the site's text goes
+const UPLOAD_OVERWRITES = 'הטקסט שבאתר יוחלף בטקסט שנשמר בוויקי המקומי, ושינויים שנעשו באתר ואינם בו יימחקו.';
+
+async function confirmAndUpload(items, username, { overwrite = false } = {}) {
   const titles = items.map(item => item.title);
   const { response } = await showMessage({
     type: 'question',
     title: 'העלאה לאתר המכלול',
     message: titles.length === 1 ? 'להעלות עריכה אחת לאתר המכלול?' : `להעלות ${titles.length} עריכות לאתר המכלול?`,
-    detail: `העריכות יעלו לאתר בשם המשתמש ${username}, ויופיעו בו מיד.\n\n${titles.join('\n')}`,
+    detail: `העריכות יעלו לאתר בשם המשתמש ${username}, ויופיעו בו מיד.${overwrite ? ` ${UPLOAD_OVERWRITES}` : ''}\n\n${titles.join('\n')}`,
     buttons: ['העלה', 'ביטול'],
     defaultId: 1,
     cancelId: 1,

@@ -549,9 +549,12 @@ describe('Application window (dev mode)', function() {
       await app.evaluate(({ shell, dialog }) => {
         global.messages = [];
         global.openedExternally = [];
+        // What the next message boxes answer, in turn (the first button,
+        // yes, when none is left)
+        global.messageAnswers = [];
         dialog.showMessageBox = async (...args) => {
           global.messages.push(args[args.length - 1]);
-          return { response: 0 };
+          return { response: global.messageAnswers.length ? global.messageAnswers.shift() : 0 };
         };
         // The questions asked at once (leaving a page with changes), and
         // what they answer, in turn (the second button when none is left)
@@ -1164,20 +1167,32 @@ describe('Application window (dev mode)', function() {
       expect(site.edits).to.deep.equal([]);
     });
 
-    it('should say that nothing went up when "save and upload" is pressed on a form whose resolution is over', async function() {
+    it('should save, upload nothing and say nothing when "save and upload" is pressed on a form whose resolution is over', async function() {
       const { wiki } = await openResolveForm();
       // The page leaves the form within itself (history.pushState, as
       // VisualEditor does): the resolution is over, the form still shown
       await wiki("history.pushState(null, '', location.pathname + '?title=x')");
       await page.waitForSelector('#wikiNotice', { state: 'hidden' });
       await wiki("document.getElementById('hamichlolUpload').click()");
-      for (let i = 0; i < 150 && !(await screenInfo()); i++) {
+      // Saved: the page, without the app's parameter. With no resolution in
+      // progress the app says nothing (the review of 7e7bcb2: a page's
+      // script could otherwise open the screen at will)
+      let shown = null;
+      for (let i = 0; i < 100 && !(shown && /title=/.test(shown.url) && !/action=submit/.test(shown.url)); i++) {
         await page.waitForTimeout(100);
+        shown = await wiki();
       }
-      const screen = await panelPage('outbox.html');
-      await screen.waitForFunction(() => /נשמר בוויקי המקומי, לא הועלה/.test(document.getElementById('problemNotice').textContent));
-      await page.waitForTimeout(500);
+      expect(shown.url).to.not.include('hamichlolUploaded');
+      await page.waitForTimeout(1000);
+      // The screen may open all the same: the scan after the resolution
+      // ended may already see the save (an edit saved opens it). It says
+      // nothing of "save and upload"
+      if (await screenInfo()) {
+        const screen = await panelPage('outbox.html');
+        expect(await screen.textContent('#problemNotice')).to.not.match(/לא הועלה/);
+      }
       expect(site.edits).to.deep.equal([]);
+      expect((await app.evaluate(() => global.messages)).filter(message => message.title === 'העלאה לאתר המכלול')).to.deep.equal([]);
     });
 
     it('should go back to the screen after "save" in the edit page, the edit chosen, and upload nothing', async function() {
@@ -1191,16 +1206,67 @@ describe('Application window (dev mode)', function() {
       expect(kept).to.deep.include({ status: 'pending', base: { rev: 7005, timestamp: '2026-12-06T09:00:00Z' } });
     });
 
-    it('should upload the edit saved with "save and upload" in the edit page, on the site\'s revision, with no question', async function() {
+    // The app's question before an upload of the experiments page
+    const uploadQuestions = async () => (await app.evaluate(() => global.messages)).filter(message => message.title === 'העלאה לאתר המכלול')
+      .map(message => [message.message, message.detail, message.buttons]);
+    const ASKED = [['להעלות עריכה אחת לאתר המכלול?', `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד.\n\n${EXPERIMENTS}`, ['העלה', 'ביטול']]];
+
+    it('should upload the edit saved with "save and upload" in the edit page, on the site\'s revision, after the app\'s question', async function() {
       const { code, wiki, screen } = await resolveExperiments('hamichlolUpload');
       await screen.waitForFunction(() => /הועלתה/.test(document.getElementById('resultList').textContent));
       expect(site.edits.map(edit => [edit.title, edit.text, edit.baserevid])).to.deep.equal([[EXPERIMENTS, 'ניסוי באתר\nשורה שנוספה בוויקי המקומי', '7005']]);
-      expect((await app.evaluate(() => global.messages)).filter(message => message.title === 'העלאה לאתר המכלול')).to.deep.equal([]);
+      // Asked once, as an upload from the screen
+      expect(await uploadQuestions()).to.deep.equal(ASKED);
       // The address with the code was never kept, nor shown
       const after = await wiki();
       expect(after.url).to.not.include(code);
       expect(after.history.join('\n')).to.not.include(code);
       expect(await page.textContent('#wikiBar')).to.not.include(code);
+    });
+
+    it('should upload nothing when the question after "save and upload" is declined, and leave the edit waiting on the screen', async function() {
+      const { code, wiki } = await openResolveForm();
+      await app.evaluate(() => global.messageAnswers.push(1));
+      await wiki("document.getElementById('hamichlolUpload').click()");
+      for (let i = 0; i < 150 && !(await screenInfo()); i++) {
+        await page.waitForTimeout(100);
+      }
+      const screen = await panelPage('outbox.html');
+      await screen.waitForSelector(`.entry[data-title="${EXPERIMENTS}"] input:not(:disabled)`);
+      expect(await uploadQuestions()).to.deep.equal(ASKED);
+      expect(await screen.$eval(`.entry[data-title="${EXPERIMENTS}"] input`, box => box.checked)).to.be.true;
+      expect(await screen.isDisabled('#uploadBtn')).to.be.false;
+      expect(await screen.textContent('#problemNotice')).to.not.match(/לא הועלה/);
+      await page.waitForTimeout(500);
+      expect(site.edits).to.deep.equal([]);
+      const kept = JSON.parse(fs.readFileSync(path.join(dataDir, 'sync-outbox.json'), 'utf8')).entries[EXPERIMENTS];
+      expect(kept).to.deep.include({ status: 'pending', base: { rev: 7005, timestamp: '2026-12-06T09:00:00Z' } });
+      expect((await wiki()).history.join('\n')).to.not.include(code);
+    });
+
+    it('should refuse service workers to the pages of the wiki', async function() {
+      await launch(env(), [RESOLVE]);
+      await startWithEdits();
+      await page.waitForFunction(() => document.body.classList.contains('wiki-mode'));
+      const script = '/index.php?title=MediaWiki:Sw.js&action=raw&ctype=text/javascript';
+      const attempt = await app.evaluate(async ({ BrowserWindow, WebContentsView }, url) => {
+        const view = BrowserWindow.getAllWindows()[0].contentView.children.find(child => child instanceof WebContentsView &&
+          child.webContents.getURL().startsWith('http://127.0.0.1:'));
+        return view.webContents.executeJavaScript(`(async () => {
+          // The script itself can be had (served as JavaScript)
+          const fetched = await fetch(${JSON.stringify(url)});
+          const type = fetched.headers.get('content-type');
+          let registered;
+          try {
+            await navigator.serviceWorker.register(${JSON.stringify(url)}, { scope: '/' });
+            registered = 'registered';
+          } catch (error) {
+            registered = 'refused';
+          }
+          return { status: fetched.status, type, registered, workers: (await navigator.serviceWorker.getRegistrations()).length };
+        })()`);
+      }, script);
+      expect(attempt).to.deep.equal({ status: 200, type: 'text/javascript; charset=utf-8', registered: 'refused', workers: 0 });
     });
 
     it('should rebuild a diff from its allowlist alone, whatever it holds', async function() {

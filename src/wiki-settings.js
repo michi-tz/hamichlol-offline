@@ -56,8 +56,8 @@ const RESOLVE_UPLOADED_PATTERN = /^([0-9a-f]{32})(?:\.([1-9][0-9]{0,14}))?$/;
 // What the edit page says while a conflict is resolved (Hebrew, plain text).
 // The label of the second button, and what each button does
 const RESOLVE_UPLOAD_LABEL = 'שמירה והעלאה לאתר';
-const RESOLVE_BUTTONS = 'כפתור השמירה הרגיל שומר בוויקי המקומי בלבד, ואחריו נפתח מסך העריכות הממתינות להעלאה; "שמירה והעלאה לאתר" שומר ומעלה את העריכה לאתר מיד, בלי שאלה נוספת.';
-const RESOLVE_BUTTONS_OVERWRITE = 'כפתור השמירה הרגיל שומר בוויקי המקומי בלבד, ואחריו נפתח מסך העריכות הממתינות להעלאה; "שמירה והעלאה לאתר" שומר ומחליף מיד גם את הטקסט שבאתר, בלי שאלה נוספת.';
+const RESOLVE_BUTTONS = 'כפתור השמירה הרגיל שומר בוויקי המקומי בלבד, ואחריו נפתח מסך העריכות הממתינות להעלאה; "שמירה והעלאה לאתר" שומר, ואז האפליקציה שואלת אם להעלות את העריכה לאתר, ומעלה אותה אם מאשרים.';
+const RESOLVE_BUTTONS_OVERWRITE = 'כפתור השמירה הרגיל שומר בוויקי המקומי בלבד, ואחריו נפתח מסך העריכות הממתינות להעלאה; "שמירה והעלאה לאתר" שומר, ואז האפליקציה שואלת אם להחליף גם את הטקסט שבאתר, ומחליפה אותו אם מאשרים.';
 const RESOLVE_TEXTS = {
   // TwoColConflict's screen: a two-way diff of the current text and the
   // user's, every row that differs preselected to the user's (its
@@ -272,9 +272,10 @@ function availableExtensions(mediaWikiDir) {
 // The pages of the local wiki, and their scripts (MediaWiki:Common.js,
 // gadgets, user scripts: imported from the site or from a dump), are not
 // trusted with "save and upload": on the app's forms only the software's own
-// scripts and styles load (as on the login page), and the address after the
+// scripts and styles load (as on the login page), and the address after a
 // save is made here alone (wpExtraQueryRedirect, which MediaWiki appends to
-// it from the request, is dropped).
+// it from the request as it comes, is dropped from every save: a filter on its
+// text missed a percent-encoded parameter, the review of 7e7bcb2).
 function resolveHooks() {
   const field = phpString(RESOLVE_FIELD);
   const nonce = phpString(RESOLVE_NONCE_FIELD);
@@ -307,12 +308,11 @@ function resolveHooks() {
     `\t$output->addHTML( \\MediaWiki\\Html\\Html::hidden( ${field}, $mode ) );`,
     `\t$output->addHTML( \\MediaWiki\\Html\\Html::hidden( ${nonce}, $output->getRequest()->getVal( ${nonce} ) ) );`,
     '};',
-    '# The address after the save is the app\'s alone: never extended from the request',
-    "$wgHooks['EditPage::attemptSave'][] = static function ( $editPage ) use ( $hamichlolResolving ) {",
-    '\t$request = $editPage->getContext()->getRequest();',
-    `\tif ( $hamichlolResolving( $request ) || str_contains( (string)$request->getVal( 'wpExtraQueryRedirect', '' ), ${phpString(RESOLVE_UPLOADED_PARAM)} ) ) {`,
-    "\t\t$request->unsetVal( 'wpExtraQueryRedirect' );",
-    '\t}',
+    '# The address after a save is never extended from the request (wpExtraQueryRedirect,',
+    '# which nothing in this wiki uses): a parameter of the app there comes from these hooks',
+    '# alone, however it is spelled (percent-encoded, say)',
+    "$wgHooks['EditPage::attemptSave'][] = static function ( $editPage ) {",
+    "\t$editPage->getContext()->getRequest()->unsetVal( 'wpExtraQueryRedirect' );",
     '};',
     '# The first post is a save attempt. It runs only after a merge succeeded (no conflict),',
     '# and holds it back with a message: nothing is saved before the user saw it. The next',

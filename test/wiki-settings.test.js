@@ -175,11 +175,18 @@ describe('App-managed wiki settings', function() {
       expect(hook('ArticleUpdateBeforeRedirect')).to.include("getCheck( 'hamichlolUpload' )").and.to.include("'hamichlolUploaded=' . $value")
         .and.to.include("$GLOBALS['hamichlolSavedRevision']");
       expect(hook('RevisionFromEditComplete')).to.include("$GLOBALS['hamichlolSavedRevision'] = $revisionRecord->getId();");
-      expect(hook('EditPage::attemptSave')).to.include("unsetVal( 'wpExtraQueryRedirect' )");
+      // Dropped from every save, not by what it holds: a filter on its text
+      // missed the parameter percent-encoded (the review of 7e7bcb2)
+      const attempt = hook('EditPage::attemptSave');
+      expect(attempt).to.include("->unsetVal( 'wpExtraQueryRedirect' );");
+      expect(attempt).to.not.match(/\bif\b|hamichlolResolving|str_contains/);
       expect(hook('APIQuerySiteInfoGeneralInfo')).to.include("$results['hamichlolresolve'] = 2;");
       // Plain Hebrew; each says what the two buttons do
       for (const [name, text] of Object.entries(wikiSettings.RESOLVE_TEXTS)) {
         expect(text, name).to.include('"שמירה והעלאה לאתר"').and.to.include('כפתור השמירה הרגיל');
+        // The app asks before it uploads (the planner's decision after the
+        // review of 7e7bcb2)
+        expect(text, name).to.include('האפליקציה שואלת').and.to.not.include('בלי שאלה');
       }
     });
 

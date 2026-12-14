@@ -1063,6 +1063,19 @@ ${page('עריכות רבות', 6001, 90040, editor, 'בסיס')}${page('עוג�
     const noCode = await submit('עמוד ראשי', { wpTextbox1: 'x', wpDiff: '1', hamichlolResolve: '1', hamichlolNonce: 'abc', wpUltimateParam: '1' });
     expect(uploadButton(noCode.html)).to.be.false;
     expect(says(noCode.html, 'merge')).to.be.false;
+    // An ordinary save (a page created, then edited) whose request asks
+    // MediaWiki to extend the address after it, the app's parameter
+    // percent-encoded (as a page's script could send): nothing is added, on
+    // any save (the review of 7e7bcb2)
+    const extended = `x=1&hamichlolUploade%64=${NONCE}.999`;
+    for (const step of ['created', 'edited']) {
+      const form = formOf(await page({ title: 'הפניה מורחבת', action: 'edit' }));
+      expect(form.fields.wpEditToken, step).to.be.a('string');
+      const plain = await submit('הפניה מורחבת', { ...form.fields, wpTextbox1: `טקסט ${step}`, wpSave: '1', wpExtraQueryRedirect: extended });
+      expect(plain.status, plain.says()).to.equal(302);
+      expect(carriesCode(plain), plain.location).to.be.false;
+      expect(plain.location, step).to.not.include('x=1').and.to.not.include('hamichlolUploade');
+    }
 
     // Overlapping: MediaWiki's conflict screen, as the answer to the first
     // post. Its upper box holds the site's text, the lower one the user's,

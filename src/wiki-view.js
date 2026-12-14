@@ -47,6 +47,50 @@ function openExternally(url) {
   return true;
 }
 
+// The header Chromium sends with the request of a service worker's script
+// (registering or updating one)
+const SERVICE_WORKER_HEADER = 'service-worker';
+
+// No service workers for the wiki's session. Any script of a wiki page
+// (MediaWiki:Common.js, a gadget, an imported dump: not trusted) could
+// register one with scope "/" (MediaWiki serves a page as JavaScript with
+// action=raw), and it would then answer the app's own forms in the wiki's
+// place: change the text, add the button that uploads, pass the redirect on.
+// Clearing the workers before the form did not help: a page still alive
+// registered one again (the review of 7e7bcb2, 14 December 2026). The request
+// of the worker's script is refused, so register() fails. The wiki needs none.
+//
+// Electron keeps one listener per webRequest event of a session: nothing else
+// in the app listens on this session's onBeforeSendHeaders.
+function refuseServiceWorkers(session) {
+  session.webRequest.onBeforeSendHeaders((details, callback) => {
+    const headers = details.requestHeaders || {};
+    const worker = Object.keys(headers).some(name => name.toLowerCase() === SERVICE_WORKER_HEADER);
+    callback(worker ? { cancel: true } : { cancel: false });
+  });
+}
+
+// Each session of the wiki, guarded once: service workers refused, and those
+// stored before (by an older version of the app) removed with their caches,
+// before any page of the wiki loads. Resolves when done.
+const guardedSessions = new WeakMap();
+function guardSession(session) {
+  if (!session) {
+    return Promise.resolve();
+  }
+  if (!guardedSessions.has(session)) {
+    if (session.webRequest) {
+      refuseServiceWorkers(session);
+    }
+    const cleared = session.clearStorageData
+      ? Promise.resolve(session.clearStorageData({ storages: ['serviceworkers', 'cachestorage'] }))
+        .catch(error => console.error('Could not remove the service workers of the wiki:', error.message))
+      : Promise.resolve();
+    guardedSessions.set(session, cleared);
+  }
+  return guardedSessions.get(session);
+}
+
 function escapeHtml(text) {
   return String(text).replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`);
 }
@@ -206,7 +250,12 @@ class WikiView {
     window.on('resize', this.layout);
     window.on('enter-full-screen', this.layout);
     window.on('leave-full-screen', this.layout);
-    contents.loadURL(this.homeUrl());
+    // No page of the wiki before its session is guarded
+    guardSession(contents.session).then(() => {
+      if (this.view === view && !contents.isDestroyed()) {
+        contents.loadURL(this.homeUrl());
+      }
+    });
     this.onChange();
   }
 
@@ -255,10 +304,36 @@ class WikiView {
       return Promise.reject(new Error('כתובת שאינה של הוויקי המקומי'));
     }
     const body = new URLSearchParams(fields).toString();
-    return this.view.webContents.loadURL(url, {
+    const contents = this.view.webContents;
+    return Promise.resolve(contents.loadURL(url, {
       postData: [{ type: 'rawData', bytes: Buffer.from(body, 'utf8') }],
       extraHeaders: 'Content-Type: application/x-www-form-urlencoded'
-    });
+    })).then(() => this.dropBlankEntry(contents));
+  }
+
+  // An empty page in place of the wiki's page (see main.js,
+  // resolveFromScreen): no page of the wiki, nor its scripts, is alive in the
+  // view when the app's form is posted. The page shown may ask before it is
+  // left (askToLeave); staying rejects (ERR_ABORTED).
+  blank() {
+    if (!this.view) {
+      return Promise.reject(new Error('הוויקי אינו מוצג'));
+    }
+    return Promise.resolve(this.view.webContents.loadURL('about:blank'));
+  }
+
+  // The empty page of blank(), just before the page now shown, taken out of
+  // the history: "back" goes to the page before it
+  dropBlankEntry(contents) {
+    const history = contents.isDestroyed() ? null : contents.navigationHistory;
+    if (!history || typeof history.removeEntryAtIndex !== 'function') {
+      return;
+    }
+    const index = history.getActiveIndex() - 1;
+    const entry = index >= 0 ? history.getEntryAtIndex(index) : null;
+    if (entry && entry.url === 'about:blank') {
+      history.removeEntryAtIndex(index);
+    }
   }
 
   // What the app's edit form needs from the local wiki, as its API gives it to
@@ -288,14 +363,6 @@ class WikiView {
     const hooks = Boolean(query.general) && query.general[flag] === version;
     // MediaWiki's tokens end with "+\\"
     return { token: typeof token === 'string' && token.endsWith('+\\') && token.length <= 200 ? token : null, hooks };
-  }
-
-  // Remove the service workers (and their caches) pages of the wiki left in
-  // the view's session: one could answer the app's form in the wiki's place
-  async clearServiceWorkers() {
-    if (this.view && this.view.webContents.session.clearStorageData) {
-      await this.view.webContents.session.clearStorageData({ storages: ['serviceworkers', 'cachestorage'] });
-    }
   }
 
   // Load `url`, a page of the local wiki, in place of the page a submitted
@@ -365,4 +432,4 @@ class WikiView {
   }
 }
 
-module.exports = { WikiView, WIKI_BAR_HEIGHT, WIKI_PARTITION, isWikiUrl, openExternally, errorPage };
+module.exports = { WikiView, WIKI_BAR_HEIGHT, WIKI_PARTITION, isWikiUrl, openExternally, errorPage, refuseServiceWorkers };

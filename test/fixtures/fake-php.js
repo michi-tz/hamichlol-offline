@@ -569,6 +569,13 @@ document.getElementById('editform').addEventListener('submit', () => { window.on
       });
       return;
     }
+    // A page served as JavaScript (action=raw), as MediaWiki serves
+    // MediaWiki:*.js: what a page's script could register as a service worker
+    if (request.method === 'GET' && address.searchParams.get('action') === 'raw' && address.searchParams.get('ctype') === 'text/javascript') {
+      response.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+      response.end("self.addEventListener('fetch', () => {});\n");
+      return;
+    }
     response.setHeader('Content-Type', 'application/json');
     let session = sessionOf(request);
     if (!session) {

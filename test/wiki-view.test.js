@@ -4,7 +4,7 @@
 const { describe, it } = require('mocha');
 const { expect } = require('chai');
 
-const { WikiView, WIKI_BAR_HEIGHT } = require('../src/wiki-view');
+const { WikiView, WIKI_BAR_HEIGHT, refuseServiceWorkers } = require('../src/wiki-view');
 const { PANEL_WIDTH, panelBounds, isRightToLeft } = require('../src/notifications-panel');
 
 describe('View layout', function() {
@@ -37,5 +37,34 @@ describe('View layout', function() {
     for (const locale of ['en-US', 'ru', 'hr', 'fr', '', undefined]) {
       expect(isRightToLeft(locale), String(locale)).to.be.false;
     }
+  });
+});
+
+describe('The wiki\'s session', function() {
+  // A session's onBeforeSendHeaders, as Electron calls it: the listener, and
+  // what it answers for a request with `requestHeaders`
+  const listen = () => {
+    const set = [];
+    refuseServiceWorkers({ webRequest: { onBeforeSendHeaders: listener => set.push(listener) } });
+    expect(set).to.have.lengthOf(1);
+    return requestHeaders => {
+      let answer = null;
+      set[0]({ url: 'http://127.0.0.1:8080/index.php', requestHeaders }, value => { answer = value; });
+      return answer;
+    };
+  };
+
+  it('should refuse the request of a service worker\'s script, so that none can be registered', function() {
+    const answer = listen();
+    expect(answer({ 'Service-Worker': 'script', Accept: '*/*' })).to.deep.equal({ cancel: true });
+    expect(answer({ 'service-worker': 'script' })).to.deep.equal({ cancel: true });
+  });
+
+  it('should let every other request go as it is', function() {
+    const answer = listen();
+    // Its headers untouched: the cookies of the session, a form's type
+    expect(answer({ Cookie: 'session=1', 'Content-Type': 'application/x-www-form-urlencoded' })).to.deep.equal({ cancel: false });
+    expect(answer({ 'Service-Worker-Navigation-Preload': 'true' })).to.deep.equal({ cancel: false });
+    expect(answer(undefined)).to.deep.equal({ cancel: false });
   });
 });

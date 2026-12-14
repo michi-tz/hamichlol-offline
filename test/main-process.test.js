@@ -47,9 +47,20 @@ class FakeWebContents extends EventEmitter {
     this.tokenAnswer = { batchcomplete: true, query: { tokens: { csrftoken: '0123456789abcdef0123456789abcdef+\\' }, general: { sitename: 'המכלול', hamichlolresolve: 2 } } };
     // What was cleared of the session's storage, in turn
     this.cleared = [];
+    // The session's listener of the headers of every request (Electron keeps
+    // one per session), and how many times one was set
+    this.beforeSendHeaders = null;
+    this.beforeSendHeadersSet = 0;
     this.session = {
       clearStorageData: async options => {
-        this.cleared.push(options);
+        this.cleared.push({ ...options, loadsBefore: (this.loads || []).length });
+      },
+      webRequest: {
+        onBeforeSendHeaders: listener => {
+          this.beforeSendHeaders = listener;
+          this.beforeSendHeadersSet += 1;
+          this.beforeSendHeadersLoadsBefore = (this.loads || []).length;
+        }
       },
       setPermissionRequestHandler: handler => {
         this.permissionHandler = handler;
@@ -106,7 +117,20 @@ class FakeWebContents extends EventEmitter {
       canGoBack: () => this.historyIndex > 0,
       canGoForward: () => this.historyIndex < this.history.length - 1,
       goBack: () => { this.historyIndex -= 1; this.url = this.history[this.historyIndex]; },
-      goForward: () => { this.historyIndex += 1; this.url = this.history[this.historyIndex]; }
+      goForward: () => { this.historyIndex += 1; this.url = this.history[this.historyIndex]; },
+      getActiveIndex: () => this.historyIndex,
+      getEntryAtIndex: index => (index >= 0 && index < this.history.length ? { url: this.history[index] } : null),
+      removeEntryAtIndex: index => {
+        if (index === this.historyIndex || index < 0 || index >= this.history.length) {
+          return false;
+        }
+        this.removedEntries = [...(this.removedEntries || []), index];
+        this.history.splice(index, 1);
+        if (index < this.historyIndex) {
+          this.historyIndex -= 1;
+        }
+        return true;
+      }
     };
   }
   reload() { this.reloaded = (this.reloaded || 0) + 1; }
@@ -811,6 +835,22 @@ describe('Electron main process', function() {
       expect(granted).to.be.false;
     });
 
+    it('should refuse service workers in the wiki\'s session, and remove stored ones, before the first page', function() {
+      const contents = view().webContents;
+      // Set once (Electron keeps one listener per session: nothing else of
+      // the app sets one there), before any load
+      expect(contents.beforeSendHeaders).to.be.a('function');
+      expect(contents.beforeSendHeadersSet).to.equal(1);
+      expect(contents.beforeSendHeadersLoadsBefore).to.equal(0);
+      expect(contents.loads.length).to.be.above(0);
+      expect(contents.cleared).to.deep.equal([{ storages: ['serviceworkers', 'cachestorage'], loadsBefore: 0 }]);
+      let answer = null;
+      contents.beforeSendHeaders({ requestHeaders: { 'Service-Worker': 'script' } }, value => { answer = value; });
+      expect(answer).to.deep.equal({ cancel: true });
+      // The permission handler of the session is still there
+      expect(contents.permissionHandler).to.be.a('function');
+    });
+
     it('should show a Hebrew error page when the wiki cannot be loaded', function() {
       const contents = view().webContents;
       contents.emit('did-fail-load', {}, -102, 'ERR_CONNECTION_REFUSED', contents.getURL(), true);
@@ -917,6 +957,8 @@ describe('Electron main process', function() {
       second.webContents.emit('did-finish-load');
       expect(second.shownView()).to.exist;
       expect(second.shownView()).to.not.equal(first);
+      // Loaded once its session is guarded (service workers)
+      await delay(0);
       expect(second.shownView().webContents.getURL()).to.equal(`http://127.0.0.1:${phpPort}/`);
     });
   });
@@ -1464,8 +1506,14 @@ describe('Electron main process', function() {
       expect(`${asked.origin}${asked.pathname}`).to.equal(`http://127.0.0.1:${port}/api.php`);
       expect(Object.fromEntries(asked.searchParams)).to.deep.equal({ action: 'query', meta: 'tokens|siteinfo', siprop: 'general', type: 'csrf', format: 'json', formatversion: '2' });
       expect(contents.fetches[0].options).to.include({ credentials: 'include' });
-      // Service workers a page of the wiki left could answer the form: gone first
-      expect(contents.cleared).to.deep.equal([{ storages: ['serviceworkers', 'cachestorage'] }]);
+      // Service workers stored before were removed once, before the wiki's
+      // first page (none can be registered since: see wiki-view.test.js)
+      expect(contents.cleared).to.deep.equal([{ storages: ['serviceworkers', 'cachestorage'], loadsBefore: 0 }]);
+      // No page of the wiki alive when the form is posted: an empty page
+      // first, left out of the history once the form is there
+      expect(contents.loads.slice(-2).map(item => item.url)).to.deep.equal(['about:blank', load.url]);
+      expect(contents.removedEntries).to.have.lengthOf(1);
+      expect(contents.history).to.not.include('about:blank');
       expect(logged.join('\n')).to.not.include('0123456789abcdef');
       const fields = postedFields(contents);
       expect(fields.hamichlolNonce).to.match(/^[0-9a-f]{32}$/);
@@ -1713,20 +1761,62 @@ describe('Electron main process', function() {
         expect(uploads).to.deep.equal([]);
       });
 
-      it('should upload the edit saved with "save and upload", with no question, and show how it went', async function() {
+      // The app's question before an upload, as from the screen
+      const UPLOAD_QUESTION = {
+        type: 'question',
+        title: 'העלאה לאתר המכלול',
+        message: 'להעלות עריכה אחת לאתר המכלול?',
+        detail: `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד.\n\n${EXPERIMENTS}`,
+        buttons: ['העלה', 'ביטול'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true
+      };
+
+      it('should upload the edit saved with "save and upload" after the app\'s question, and show how it went', async function() {
         const code = nonce();
         const loadsBefore = contents.loads.length;
         await saveWith(code);
         // The address with the code was not followed: the page, without it
         expect(contents.loads.slice(loadsBefore).map(item => item.url)).to.deep.equal([pageUrl()]);
         expect(contents.history.join('\n')).to.not.include(code);
+        // Asked first, as an upload from the screen (the planner's decision
+        // after the review of 7e7bcb2)
+        expect(fake.dialog.shown).to.deep.equal([UPLOAD_QUESTION]);
         expect(uploads).to.deep.equal([[{ title: EXPERIMENTS, localRev: 302 }]]);
-        expect(fake.dialog.shown).to.deep.equal([]);
         expect(view()).to.not.be.undefined;
         await settle();
         const state = await invoke('outbox-state');
         expect(state.results).to.deep.equal({ [EXPERIMENTS]: { title: EXPERIMENTS, result: 'uploaded', siteRev: 7006 } });
         expect(state).to.include({ uploading: false, error: null });
+      });
+
+      it('should upload nothing when the question is declined, and leave the edit waiting on the screen', async function() {
+        answerDialogs(1);
+        await saveWith(nonce());
+        expect(fake.dialog.shown).to.deep.equal([UPLOAD_QUESTION]);
+        expect(uploads).to.deep.equal([]);
+        expect(view()).to.not.be.undefined;
+        await settle();
+        const state = await invoke('outbox-state');
+        expect(state).to.include({ uploading: false, error: null, results: null });
+        expect(state.status.entries.find(item => item.title === EXPERIMENTS)).to.include({ uploadable: true, localRev: 302 });
+      });
+
+      it('should say in the question that the site\'s text is replaced, after an overwrite', async function() {
+        // Resolved again, its base not known
+        contents.loadURL(pageUrl());
+        await settle();
+        await reopen();
+        outbox.prepareResolution = async title => ({ title, text: 'טקסט', summary: '', editRevId: 300, againstCurrent: true });
+        expect(await invoke('outbox-resolve', EXPERIMENTS)).to.deep.equal({ success: true });
+        fake.dialog.shown.length = 0;
+        await saveWith(nonce());
+        expect(fake.dialog.shown).to.deep.equal([{
+          ...UPLOAD_QUESTION,
+          detail: `העריכות יעלו לאתר בשם המשתמש מוטי בוט, ויופיעו בו מיד. הטקסט שבאתר יוחלף בטקסט שנשמר בוויקי המקומי, ושינויים שנעשו באתר ואינם בו יימחקו.\n\n${EXPERIMENTS}`
+        }]);
+        expect(uploads).to.deep.equal([[{ title: EXPERIMENTS, localRev: 302 }]]);
       });
 
       it('should upload only the revision that save made, and say so when the page is at another one', async function() {
@@ -1862,11 +1952,31 @@ describe('Electron main process', function() {
         expect(contents.loads.slice(loadsBefore).map(item => item.url)).to.deep.equal([pageUrl()]);
         expect(uploads).to.deep.equal([]);
         expect(view()).to.be.undefined;
-        // From a form, with no resolution in progress: saved, not uploaded
+        // From a form, with no resolution in progress: stripped, and nothing
+        // to say either (a page's script could otherwise open the screen at
+        // will: the review of 7e7bcb2)
         expect(redirect(pageUrl(`&hamichlolUploaded=${code}.302`))).to.be.true;
         await settle();
         expect(uploads).to.deep.equal([]);
-        expect(await screenError()).to.match(/^נשמר בוויקי המקומי, לא הועלה: הטופס שממנו נשמר אינו/);
+        expect(view()).to.be.undefined;
+      });
+
+      it('should strip the parameter percent-encoded too, and say nothing with no resolution in progress', async function() {
+        // Left: the resolution is over
+        contents.loadURL(pageUrl());
+        await settle();
+        if (view()) {
+          await invoke('hide-outbox');
+        }
+        const loadsBefore = contents.loads.length;
+        // As MediaWiki appended it from a request (wpExtraQueryRedirect,
+        // which the wiki's settings now drop from every save)
+        expect(redirect(pageUrl(`&x=1&hamichlolUploade%64=${'0'.repeat(32)}.999`))).to.be.true;
+        await settle();
+        expect(contents.loads.slice(loadsBefore).map(item => item.url)).to.deep.equal([pageUrl('&x=1')]);
+        expect(view()).to.be.undefined;
+        expect(uploads).to.deep.equal([]);
+        expect(fake.dialog.shown).to.deep.equal([]);
       });
 
       it('should say why nothing went up when the scan finds no edit after the save', async function() {
